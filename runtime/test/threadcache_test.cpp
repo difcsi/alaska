@@ -46,9 +46,13 @@ TEST_F(ThreadCacheTest, Halloc) {
 }
 
 
-TEST_F(ThreadCacheTest, HallocZeroIsNull) {
-  void *h = t1->halloc(0);
-  ASSERT_EQ(h, nullptr);
+// As malloc(0) from glibc: an object, and not the same one twice.
+TEST_F(ThreadCacheTest, HallocZeroIsAnObject) {
+  void *h1 = t1->halloc(0);
+  void *h2 = t1->halloc(0);
+  ASSERT_NE(h1, nullptr);
+  ASSERT_NE(h2, nullptr);
+  ASSERT_NE(h1, h2);
 }
 
 TEST_F(ThreadCacheTest, HallocUnique) {

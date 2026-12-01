@@ -193,7 +193,11 @@ namespace alaska {
   // Stub out the methods of ThreadCache
   void *ThreadCache::halloc(size_t size, bool zero) {
 
-    if (unlikely(size == 0)) return NULL;
+    // A request for no bytes gets an object, as it does from glibc's malloc: a
+    // real handle, distinct from every other, that can be freed or reallocated.
+    // C lets an allocator answer null instead, but code written against malloc
+    // takes null to mean the allocation failed. Nothing below needs a special
+    // case: the request lands in the smallest size class.
 
     if (unlikely(alaska::should_be_huge_object(size))) {
       log_debug("ThreadCache::halloc huge size=%zu\n", size);
