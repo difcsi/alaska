@@ -39,6 +39,10 @@ static __thread alaska::ThreadCache *g_tc = nullptr;
 extern "C" void __liballocs_notify_alaska_alloc(void *backing_base, unsigned long requested_size)
     __attribute__((weak));
 extern "C" void __liballocs_notify_alaska_free(void *backing_base) __attribute__((weak));
+// A handle kept its identity across hrealloc but has a new backing and size:
+// liballocs' record of the object (keyed by backing base) has to follow it.
+extern "C" void __liballocs_notify_alaska_realloc(void *old_base, void *new_base,
+    unsigned long requested_size) __attribute__((weak));
 
 #if ALASKA_ENABLE_REFCOUNT
 // Defined in refcount.cpp: on free, decrement the reference counts of the handles
@@ -174,6 +178,13 @@ void *hrealloc(void *handle, size_t new_size) {
     void *new_base = alaska_liballocs_backing_base(handle);
     if (old_base != nullptr && old_base != new_base) alaska_liballocs_notify_free_base(old_base);
     alaska_liballocs_notify_alloc_base(new_base, new_size);
+  } else if (handle != NULL && __liballocs_notify_alaska_realloc != nullptr) {
+    // The pure handle->handle case. The insert went across with the data, so
+    // there is nothing to seed, but the object is now somewhere else and of
+    // another size. Left as it was, liballocs kept describing the old backing
+    // (which the allocator is free to hand out again) and knew nothing of the
+    // new one: no type, and for a size only the slot's.
+    __liballocs_notify_alaska_realloc(old_base, alaska_liballocs_backing_base(handle), new_size);
   }
   return handle;
 }
