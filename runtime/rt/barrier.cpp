@@ -487,15 +487,34 @@ static inline void present_scan_self(void*, ucontext_t*, bool) {}
 #endif  // ALASKA_ENABLE_REFCOUNT
 
 
-// Pin / unpin this participant's roots in the global handle table. The actual
-// stop-the-world wait is the rv_park()/rv_*() rendezvous above, so these are now
-// pure pin / unpin helpers (no barrier wait).
-static void participant_pin(const ck::set<void*>& ps) {
-  for (auto* p : ps) record_handle(p, true);
-}
-
-static void participant_unpin(const ck::set<void*>& ps) {
-  for (auto* p : ps) record_handle(p, false);
+// Pin (marked) or unpin the calling thread's own roots: what the orchestrator does
+// for itself at either end of a barrier, the participants having done the same
+// for themselves in the signal handler. And done the same way, by a conservative
+// scan of the thread's stack, for the reason given there and one more.
+//
+// This used to be get_pinned_handles(), the precise walk with libunwind. But the
+// world is stopped while it runs, and each parked thread was stopped wherever it
+// happened to be, holding whatever locks it happened to hold; the orchestrator
+// can wait for none of them. libunwind takes the dynamic loader's lock
+// (dl_iterate_phdr) and maps memory, and under liballocs that mmap is trapped,
+// handled under liballocs' own locks and traced to stderr. A thread parked inside
+// dlclose, inside liballocs, or halfway through an fprintf(stderr) then holds what
+// the orchestrator is waiting for, and waits itself to be released by it: the
+// process hangs, both threads asleep.
+//
+// A thread that is not a registered mutator has no stack top on record and no
+// roots; that is the periodic barrier thread, the usual orchestrator.
+__attribute__((noinline)) static void mark_own_roots(bool marked) {
+  void* sp_hi = alaska::thread_tracking::my_state.stack_top;
+  if (!sp_hi) return;
+  // Callee-saved registers may hold a caller's handles: have them all spilled
+  // into this frame, then scan from the bottom of it. The frames between here
+  // and the caller of begin()/end() differ from one call to the other, but a
+  // handle that is live across the barrier is in a frame above them or in a
+  // callee-saved register, and so is found both times.
+  __builtin_unwind_init();
+  void* sp_lo = __builtin_alloca(2 * sizeof(void*));
+  mark_conservative_range(sp_lo, sp_hi, marked);
 }
 
 
@@ -617,9 +636,7 @@ bool alaska::barrier::begin(void) {
   // Pin the orchestrator's own roots, then wait until every joined participant
   // has parked (and therefore pinned its roots) before returning to the caller,
   // which runs the stop-the-world callback.
-  ck::set<void*> locked;
-  alaska::barrier::get_pinned_handles(locked);  // TODO: slow!
-  participant_pin(locked);
+  mark_own_roots(/*pin*/ true);
   rv_wait_all_parked(joined);
 
   (void)retries;
@@ -638,9 +655,7 @@ void alaska::barrier::end(void) {
 
   // Unpin the orchestrator's own roots, then release every parked participant
   // and wait for them all to leave before letting the world run again.
-  ck::set<void*> locked;
-  alaska::barrier::get_pinned_handles(locked);  // TODO: slow!
-  participant_unpin(locked);
+  mark_own_roots(/*unpin*/ false);
   rv_release_all();
 
   // Unlock all the locks we took.
