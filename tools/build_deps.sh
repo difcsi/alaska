@@ -52,6 +52,10 @@ if [ ! -f ${PREFIX_GLLVM}/bin/gclang ]; then
 
 	GOPATH=${PREFIX_GLLVM} GO111MODULE=off ${ROOT}/opt/go/bin/go get -v github.com/SRI-CSL/gllvm/cmd/...
 
+	# The gllvm tools are self-contained binaries; the Go toolchain (~600 MB with
+	# its archive) was only needed to build them.
+	rm -rf go go.tar.gz
+
 fi
 
 
@@ -118,8 +122,13 @@ if [ ! -f "${PREFIX_LLVM}/bin/clang" ]; then
 		popd
 	fi
 
-	# rm -rf llvm.tar.xz
+	# Once LLVM is installed, drop what it was installed from: the downloaded
+	# archive (~900 MB) and, for a source build, the source and build trees. Kept
+	# when the install failed, so a re-run can pick up from them.
+	if [ -f "${PREFIX_LLVM}/bin/clang" ]; then
+		rm -rf llvm.tar.xz llvm-project-${LLVM_VERSION}.src
+	fi
 
-	
+
 
 fi
