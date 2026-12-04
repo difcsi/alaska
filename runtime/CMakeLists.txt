@@ -76,9 +76,9 @@ file(GLOB_RECURSE CORE_SOURCES CONFIGURE_DEPENDS
 # dev-rc: unported. main-rc sources (and gtests) that do not build on dev's
 # runtime yet; each port task removes its entries. rt/refcount.cpp,
 # rt/gc_bitmaps.cpp and rt/liballocs_export.cpp are kept out by not being
-# listed in ALASKA_RT_SOURCES.
+# listed in ALASKA_RT_SOURCES. swap_test is dev's: swap is compiled out.
 set(ALASKA_UNPORTED_REGEX
-  "/alaska/core/(CycleCollector|EventCounters|InternalOperators)\\.cpp$|/test/(cycle|reusecache)_test\\.cpp$")
+  "/alaska/core/(CycleCollector|EventCounters|InternalOperators)\\.cpp$|/test/(cycle|reusecache|swap)_test\\.cpp$")
 list(FILTER CORE_SOURCES EXCLUDE REGEX "${ALASKA_UNPORTED_REGEX}")
 
 
@@ -294,16 +294,28 @@ if (ALASKA_ENABLE_TESTING)
 	ELSE (${GTest_FOUND})
 		MESSAGE(STATUS "Could not locate Google Test - Installing with FetchContent.")
 		include(FetchContent)
+		# DOWNLOAD_EXTRACT_TIMESTAMP is CMake >= 3.24.
+		set(GTEST_TIMESTAMP "")
+		if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.24")
+			set(GTEST_TIMESTAMP DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+		endif()
 		FetchContent_Declare(
 		googletest
-		  URL https://github.com/google/googletest/archive/03597a01ee50ed33e9dfd640b249b4be3799d395.zip
-		  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+		  URL https://github.com/google/googletest/archive/refs/tags/v1.17.0.zip
+		  ${GTEST_TIMESTAMP}
 		)
 		# For Windows: Prevent overriding the parent project's compiler/linker settings
 		set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
 		set(INSTALL_GTEST OFF)
 
 		FetchContent_MakeAvailable(googletest)
+		# googletest builds itself with -Werror -Wconversion; clang 21 adds
+		# -Wcharacter-conversion to that, which its char8_t printer trips.
+		if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+			foreach(t gtest gtest_main gmock gmock_main)
+				target_compile_options(${t} PRIVATE -Wno-character-conversion)
+			endforeach()
+		endif()
 	ENDIF (${GTest_FOUND})
 
 
