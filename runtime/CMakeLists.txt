@@ -333,6 +333,8 @@ if (ALASKA_ENABLE_TESTING)
   enable_testing()
   include(GoogleTest)
   file(GLOB_RECURSE TEST_SOURCES CONFIGURE_DEPENDS "test/*.cpp")
+  # test/rt/ goes into alaska_rt_test below.
+  list(FILTER TEST_SOURCES EXCLUDE REGEX "/test/rt/")
   list(FILTER TEST_SOURCES EXCLUDE REGEX "${ALASKA_UNPORTED_REGEX}") # dev-rc: unported
   list(FILTER TEST_SOURCES EXCLUDE REGEX "${ALASKA_NO_SWAP_REGEX}") # dev-rc: swap is not supported
 
@@ -352,5 +354,19 @@ if (ALASKA_ENABLE_TESTING)
 	target_link_options(alaska_test PRIVATE -Wl,--disable-new-dtags)
 
 	gtest_discover_tests(alaska_test)
+
+
+  # The C API of libalaska, through the runtime its constructor sets up. Links
+  # translate after libalaska for what libalaska does not export from it.
+  if(NOT ALASKA_CORE_ONLY)
+    file(GLOB RT_TEST_SOURCES CONFIGURE_DEPENDS "test/rt/*.cpp")
+    add_executable(alaska_rt_test ${RT_TEST_SOURCES})
+    target_link_libraries(alaska_rt_test GTest::gtest_main alaska dl pthread)
+    if(ALASKA_CORE_BITCODE)
+      target_link_libraries(alaska_rt_test alaska_translate_native)
+    endif()
+    target_link_options(alaska_rt_test PRIVATE -Wl,--disable-new-dtags)
+    gtest_discover_tests(alaska_rt_test)
+  endif()
 
 endif(ALASKA_ENABLE_TESTING)
