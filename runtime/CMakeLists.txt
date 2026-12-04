@@ -76,9 +76,9 @@ file(GLOB_RECURSE CORE_SOURCES CONFIGURE_DEPENDS
 )
 
 # dev-rc: unported. main-rc sources (and gtests) that do not build on dev's
-# runtime yet; each port task removes its entries. rt/refcount.cpp,
-# rt/gc_bitmaps.cpp and rt/liballocs_export.cpp are kept out by not being
-# listed in ALASKA_RT_SOURCES.
+# runtime yet; each port task removes its entries. rt/refcount.cpp and
+# rt/liballocs_export.cpp are kept out by not being listed in
+# ALASKA_RT_SOURCES.
 set(ALASKA_UNPORTED_REGEX
   "/alaska/core/(CycleCollector|InternalOperators)\\.cpp$|/test/(cycle|reusecache)_test\\.cpp$")
 list(FILTER CORE_SOURCES EXCLUDE REGEX "${ALASKA_UNPORTED_REGEX}")
@@ -156,6 +156,9 @@ if(NOT ALASKA_CORE_ONLY) # -----------------------------------------------------
   target_link_libraries(alaska PRIVATE alaska_core_impl dl pthread)
   target_compile_options(alaska PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-nostdinc++>)
   target_link_options(alaska PRIVATE -Wl,-Bsymbolic-functions)
+  # Nothing in rt/ calls the gc side bitmaps (yet), so pull their object, and
+  # with it the alaska_gc_present_* C API, out of alaska_core_impl explicitly.
+  target_link_options(alaska PRIVATE -Wl,--undefined=alaska_gc_present_clear)
 
   if(ipo_supported)
     set_property(TARGET alaska PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)

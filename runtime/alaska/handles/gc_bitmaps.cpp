@@ -1,7 +1,7 @@
 /*
  * This file is part of the Alaska Handle-Based Memory Management System
  *
- * Stackscan "present" side bitmap -- see alaska/gc_bitmaps.hpp.
+ * Stackscan "present" side bitmap -- see alaska/handles/gc_bitmaps.hpp.
  *
  * One bit per handle-table slot, marking handles found on a thread's stack
  * during a stop-the-world barrier. The reclamation pass (see refcount.cpp,
@@ -12,10 +12,9 @@
  * callback while the world is stopped.
  */
 
-#include <alaska/gc_bitmaps.hpp>
-#include <alaska/Runtime.hpp>
-#include <alaska/HandleTable.hpp>
-#include <alaska/liballoc.h>
+#include <alaska/handles/gc_bitmaps.hpp>
+#include <alaska/core/Runtime.hpp>
+#include <alaska/handles/HandleTable.hpp>
 #include <ck/lock.h>
 #include <stdint.h>
 #include <string.h>
@@ -109,11 +108,14 @@ namespace alaska::gc {
   // cost to just the words actually touched, so the large virtual reservation is
   // free in practice.
   namespace {
-    // 2^28 slots -> 2^28/8 = 32 MiB of virtual address space, covering a handle
-    // table of 256Ki slabs (~134M handles). Out-of-range handles (a table that
-    // somehow grew past this) fall back to "untracked": set/clear no-op, so such a
+    // 2^28 slots -> 2^28/8 = 32 MiB of virtual address space, covering 2^28 / 2^18
+    // = 1Ki of dev's 2 MiB slabs (~268M handles), or the whole table if it can
+    // address fewer (HandleTable::handle_count). Out-of-range handles (a table that
+    // grew past this) fall back to "untracked": set/clear no-op, so such a
     // handle is simply never bitmap-reclaimed -- safe, just a missed reclaim.
-    constexpr size_t kNullcountSlots = 1UL << 28;
+    constexpr size_t kNullcountSlots = alaska::HandleTable::handle_count + 1 < (1UL << 28)
+                                           ? alaska::HandleTable::handle_count + 1
+                                           : 1UL << 28;
 
     struct NullcountBitmap {
       uint64_t *words = nullptr;  // published once, then never moved
@@ -206,17 +208,17 @@ namespace alaska::gc {
 // --- C entry points ---------------------------------------------------------
 extern "C" {
 
-void alaska_gc_present_clear(void) { alaska::gc::present_clear(); }
-void alaska_gc_present_mark(void *handle) {
+ALASKA_EXPORT void alaska_gc_present_clear(void) { alaska::gc::present_clear(); }
+ALASKA_EXPORT void alaska_gc_present_mark(void *handle) {
   auto *m = alaska::Mapping::from_handle_safe(handle);
   if (m) alaska::gc::present_mark(m);
 }
-int alaska_gc_present_test(void *handle) {
+ALASKA_EXPORT int alaska_gc_present_test(void *handle) {
   auto *m = alaska::Mapping::from_handle_safe(handle);
   return m ? (int)alaska::gc::present_test(m) : 1;  // non-handle: conservatively present
 }
 
-unsigned long alaska_gc_present_mark_count(void) {
+ALASKA_EXPORT unsigned long alaska_gc_present_mark_count(void) {
   return __atomic_load_n(&alaska::gc::g_mark_count, __ATOMIC_RELAXED);
 }
 
