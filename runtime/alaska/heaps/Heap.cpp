@@ -188,6 +188,9 @@ namespace alaska {
         return true;
       });
     }
+#if ALASKA_ENABLE_EVENT_COUNTERS
+    if (c > 0) alaska::events::compaction_event((uint64_t)c);
+#endif
     return bytes_saved;
   }
 

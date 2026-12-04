@@ -2,11 +2,13 @@
  * This file is part of the Alaska Handle-Based Memory Management System
  *
  * Storage for the runtime event counters and the exit-time dump that the
- * figure-7 sweep consumes. See alaska/EventCounters.hpp.
+ * figure-7 sweep consumes. See alaska/core/EventCounters.hpp.
  */
 
-#include <alaska/EventCounters.hpp>
-#include <alaska/Runtime.hpp>
+#if ALASKA_ENABLE_EVENT_COUNTERS || ALASKA_ENABLE_CACHE_PROBE  // else nothing is compiled in
+
+#include <alaska/core/EventCounters.hpp>
+#include <alaska/core/Runtime.hpp>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -22,6 +24,7 @@ namespace alaska::events {
   uint64_t g_objects_moved = 0;
   uint64_t g_halloc_count = 0;
   uint64_t g_hfree_count = 0;
+  uint64_t g_mid_size_allocs = 0;
 
   // Deferred reference counting (Levanoni-Petrank). See EventCounters.hpp.
   uint64_t g_rc_deferred = 0;
@@ -136,6 +139,7 @@ extern "C" void alaska_events_dump(void) {
   unsigned long moved = (unsigned long)__atomic_load_n(&g_objects_moved, __ATOMIC_RELAXED);
   unsigned long halloc = (unsigned long)__atomic_load_n(&g_halloc_count, __ATOMIC_RELAXED);
   unsigned long hfree = (unsigned long)__atomic_load_n(&g_hfree_count, __ATOMIC_RELAXED);
+  unsigned long mid_size = (unsigned long)__atomic_load_n(&g_mid_size_allocs, __ATOMIC_RELAXED);
   unsigned long rc_deferred = (unsigned long)__atomic_load_n(&g_rc_deferred, __ATOMIC_RELAXED);
   unsigned long rc_applied = (unsigned long)__atomic_load_n(&g_rc_applied, __ATOMIC_RELAXED);
   unsigned long rc_coalesced = (unsigned long)__atomic_load_n(&g_rc_coalesced, __ATOMIC_RELAXED);
@@ -170,10 +174,10 @@ extern "C" void alaska_events_dump(void) {
   }
 
   fprintf(f,
-      "halloc=%lu\nhfree=%lu\n"
+      "halloc=%lu\nhfree=%lu\nmid_size_allocs=%lu\n"
       "incref=%lu\ndecref=%lu\ngc_frees=%lu\ncompactions=%lu\nobjects_moved=%lu\n"
       "handles_total=%lu\nhandles_nonzero_rc=%lu\n",
-      halloc, hfree, incref, decref, gc_frees, passes, moved,
+      halloc, hfree, mid_size, incref, decref, gc_frees, passes, moved,
       handles_total, handles_nonzero_rc);
 
   // Deferred-RC tallies (Levanoni-Petrank). Zero in eager mode (ALASKA_DEFER_RC unset/0)
@@ -205,3 +209,5 @@ extern "C" void alaska_events_dump(void) {
     fflush(f);
   }
 }
+
+#endif

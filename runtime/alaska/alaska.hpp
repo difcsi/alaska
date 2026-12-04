@@ -30,6 +30,9 @@
 #include <ck/utility.h>
 #include <ck/template_lib.h> // for ck::move, mostly.
 #include <alaska/ftr/ftr.h>
+#if ALASKA_ENABLE_EVENT_COUNTERS || ALASKA_ENABLE_CACHE_PROBE
+#include <alaska/core/EventCounters.hpp>
+#endif
 
 
 
