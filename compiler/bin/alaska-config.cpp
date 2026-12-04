@@ -31,7 +31,6 @@ void includedir(void) {
 void ldflags(void) {
   printf("-T\n%s/share/alaska/ldscripts/alaska-%s.ld\n", local, arch);
   printf("-L%s/lib\n", local);
-  printf("%s/lib/alaska_translate.bc\n", local);
   // printf("%s/lib/libalaska_core.a\n", local);
   printf("-Wl,-rpath=%s/lib\n", local);
   printf("-Wl,-rpath-link=%s/lib\n", local);
