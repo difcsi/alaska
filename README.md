@@ -15,22 +15,27 @@ The `dev` branch is where most of the development is based.
 
 ## Building
 
-Alaska requires two main dependencies: `clang`, `llvm 16` and [`gclang`](https://github.com/SRI-CSL/gllvm).
+Alaska requires two main dependencies: `clang`, `llvm 21` and [`gclang`](https://github.com/SRI-CSL/gllvm).
 We provide both a nix flake, and tools to download these dependencies for you, but if you already have them in your path you don't need to worry.
 You can test this by simply running `make`, and you may get this output:
 
+```
+...
 -- Detecting CXX compile features
 -- Detecting CXX compile features - done
 CMake Error at CMakeLists.txt:36 (find_package):
   Could not find a configuration file for package "LLVM" that is compatible
-  with requested version "16".
+  with requested version "21.1.0".
 
   The following configuration files were considered but not accepted:
 
     /usr/lib/llvm-14/cmake/LLVMConfig.cmake, version: 14.0.0
     /lib/llvm-14/cmake/LLVMConfig.cmake, version: 14.0.0
 
-If this is the case, CMake was unable to find clang 16 in your environment, and you should use one of the following steps.
+...
+```
+
+If this is the case, CMake was unable to find clang 21 in your environment, and you should use one of the following steps.
 
 ### Dependencies with `nix`
 
@@ -47,24 +52,26 @@ Alternatively, you can run `nix shell .` to automatically compile alaska and inc
 
 ### Dependencies without `nix`
 
-Alaska can manage its own dependencies by running the `deps` target.
-This will download and install a copy of `clang-16` and `gclang` into `./local` automatically:
+Alaska can manage its own dependencies by running the `deps` target (`tools/build_deps.sh`).
+This will download and install a copy of `clang-21` into `./opt/llvm` and `gclang` into `./opt/gllvm` automatically:
 
 ```bash
 cmake -B build
 cmake --build build --target deps
 ```
 
-After `deps` completes, the default CMake preset picks up the local clang automatically:
+After `deps` completes, the CMake presets (defined in `CMakePresets.json`) build with that clang.
+Each preset picks a set of runtime features and installs into `opt/alaska-<preset>`:
 
 ```bash
-cmake --preset default
-cmake --build build --target sanity
+source opt/enable-toolchain   # puts opt/llvm and opt/gllvm on PATH
+cmake --preset refcount-gc-anchorage
+cmake --build --preset refcount-gc-anchorage --target install
+cmake --build --preset refcount-gc-anchorage --target sanity
 ```
 
-The `default` preset (defined in `CMakePresets.json`) sets `CMAKE_C_COMPILER` and
-`CMAKE_CXX_COMPILER` to `local/bin/clang` and `local/bin/clang++` respectively, so
-no extra `-D` flags are needed.
+`./build.sh` builds and installs every preset, and writes `opt/enable-alaska-<preset>`, a script to
+source for that install's `PATH`.
 
 ---
 
