@@ -55,6 +55,15 @@ TEST_F(CensusTest, ReallocGrowthIntoMidSizeCounts) {
   tc->hfree(h);
 }
 
+TEST_F(CensusTest, AlignedMidSizeAllocsCount) {
+  uint64_t m0 = load(g_mid_size_allocs);
+  void *a = tc->halloc_aligned(16, 4096);
+  void *b = tc->halloc_aligned(64, 100);
+  EXPECT_EQ(load(g_mid_size_allocs), m0 + 1);
+  tc->hfree(a);
+  tc->hfree(b);
+}
+
 static void halloc_hfree_in_child(void) {
   uint64_t a0 = load(g_halloc_count), f0 = load(g_hfree_count);
   void *a = alaska::halloc(32), *b = alaska::hcalloc(2, 32), *c = alaska::halloc(70000);
