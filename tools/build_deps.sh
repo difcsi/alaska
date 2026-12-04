@@ -62,12 +62,21 @@ fi
 
 
 # An opt/llvm of another version (e.g. the LLVM 16 older checkouts fetched) is
-# replaced, not kept: the build needs exactly this one.
+# replaced, not kept: the build needs exactly this one. A symlink (CI, a shared
+# toolchain) is someone else's tree: never delete or install through it.
+HAVE=""
 if [ -f "${PREFIX_LLVM}/bin/clang" ]; then
 	HAVE=$("${PREFIX_LLVM}/bin/clang" --version | sed -n 's/.*clang version \([0-9.]*\).*/\1/p' | head -n1)
-	if [ "${HAVE}" != "${LLVM_VERSION}" ]; then
-		echo "opt/llvm is LLVM ${HAVE:-unknown}, need ${LLVM_VERSION}: replacing"
-		rm -rf "${PREFIX_LLVM}"
+	HAVE=${HAVE:-unknown}
+fi
+if [ "${HAVE}" != "${LLVM_VERSION}" ]; then
+	if [ -L "$ROOT/opt/llvm" ] || [ "${PREFIX_LLVM}" != "$(realpath "$ROOT/opt")/llvm" ]; then
+		echo "opt/llvm is a symlink to ${PREFIX_LLVM} (LLVM ${HAVE:-none}), need ${LLVM_VERSION}: point it at an LLVM ${LLVM_VERSION} tree or remove the link and rerun" >&2
+		exit 1
+	fi
+	if [ -n "${HAVE}" ]; then
+		echo "opt/llvm is LLVM ${HAVE}, need ${LLVM_VERSION}: replacing"
+		rm -rf "$ROOT/opt/llvm"
 	fi
 fi
 
