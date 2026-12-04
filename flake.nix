@@ -38,6 +38,8 @@
 
 
             getconf
+            libevent
+            systemd.dev 
           ];
 
           buildInputs = with pkgs; runInputs ++ [

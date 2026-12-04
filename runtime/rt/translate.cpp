@@ -41,6 +41,30 @@ extern int __LLVM_StackMaps __attribute__((weak));
 
 
 
+// Pin/unpin a handle so the relocating GC will not move its backing object.
+// `set_pinned` is consulted by the barrier (see rt/barrier.cpp). Both are
+// no-ops on non-handles (from_handle_safe returns null), so callers may pass an
+// arbitrary pointer. Exposed as C symbols so header-only consumers can bind
+// them weakly (see stackscan handle_query.h: ss_pin/ss_unpin).
+extern "C" void alaska_pin(void *ptr) {
+  auto *m = alaska::Mapping::from_handle_safe(ptr);
+  if (m == nullptr) return;
+  m->set_pinned(true);
+}
+
+extern "C" void alaska_unpin(void *ptr) {
+  auto *m = alaska::Mapping::from_handle_safe(ptr);
+  if (m == nullptr) return;
+  m->set_pinned(false);
+}
+
+// Query whether a handle is currently pinned. Returns 0 on non-handles.
+extern "C" int alaska_is_pinned(void *ptr) {
+  auto *m = alaska::Mapping::from_handle_safe(ptr);
+  if (m == nullptr) return 0;
+  return m->is_pinned() ? 1 : 0;
+}
+
 // TODO: we don't use this anymore. Do we need it?
 void *alaska_translate_escape(void *ptr) {
   if (ptr == (void *)-1UL) {
@@ -129,3 +153,81 @@ extern "C" void alaska_safepoint(void) { alaska_barrier_poll(); }
 
 // TODO:
 extern "C" void *__alaska_leak(void *ptr) { return alaska_translate(ptr); }
+
+
+#if ALASKA_ENABLE_REFCOUNT
+// The reference-count INCREMENT barrier, which the compiler inserts on every heap
+// pointer store (see compiler/passes/RefcountInc.cpp). It lives here -- in the
+// translate bitcode that alaska-transform llvm-links --internalize into each
+// module -- rather than in refcount.cpp (which is only ever in libalaska.so) so
+// that each call site resolves to a LOCAL direct call with the whole-word CAS
+// (Mapping::inc_refcount, now inline in alaska.hpp) inlined, instead of a PLT call
+// into the shared library on every store. Only the rare bookkeeping case -- a
+// handle reaching refcount 1 while it is still on the zero-refcount nullcount list
+// -- is handed to an out-of-line slow path (it needs the lock-protected map, so it
+// is not worth inlining and only fires after a prior dec-to-zero).
+extern "C" void alaska_inc_refcount_nullcount(void *ptr);
+
+// Deferred reference counting (Levanoni-Petrank). DEFERRAL IS A COMPILE-TIME CHOICE
+// (ALASKA_ENABLE_DEFER_RC, set by the *-defer build preset): when on, the increment is appended
+// to a per-thread log (alaska_defer_inc) and applied in a FIFO batch at the barrier
+// (ThreadCache::drain_inc) instead of doing the scattered handle-table CAS here. alaska_defer_inc
+// lives in libalaska -- this file is internalized into every module, so it must only REFERENCE
+// it. When off, the barrier is byte-identical to the original eager path: no buffer, no branch.
+#if ALASKA_ENABLE_DEFER_RC
+extern "C" void alaska_defer_inc(alaska::Mapping *m);
+#endif
+
+// Validate-and-decode a word the compiler-inserted barriers hand us. The DEC
+// barrier's operand is the *loaded old value* of the store target -- for a
+// first store to an uninitialized slot (e.g. a caller-stack out-parameter,
+// which the passes cannot prove is stack) that is arbitrary garbage, and with
+// bit 63 set from_handle_safe would decode it to an out-of-table Mapping*
+// whose CAS faults (observed: xmlConvertUriToPath's first `*out` store under
+// the instrumented libxml2). Same filter as rt/refcount.cpp's
+// word_is_live_handle: the alignment invariant, then the handle table's
+// no-deref bounds/liveness check -- which also stops an in-range-garbage inc
+// from CAS-corrupting a free-list link.
+static ALASKA_INLINE alaska::Mapping *barrier_live_mapping(void *ptr) {
+  if (!alaska::Mapping::could_be_aligned_handle(ptr)) return nullptr;
+  auto *m = alaska::Mapping::from_handle(ptr);
+  if (!alaska::Runtime::get().handle_table.is_live_handle(m)) return nullptr;
+  return m;
+}
+
+extern "C" void alaska_inc_refcount(void *ptr) {
+  auto *m = barrier_live_mapping(ptr);  // null / non-handle / garbage -> nullptr
+  if (m == nullptr) return;
+#if ALASKA_ENABLE_DEFER_RC
+  alaska_defer_inc(m);
+  return;
+#elif ALASKA_ENABLE_CYCLE_COLLECTION
+  bool resurrected;
+  m->inc_refcount_gc(&resurrected);
+  if (unlikely(resurrected)) alaska_inc_refcount_nullcount(ptr);
+#else
+  m->inc_refcount();
+#endif
+}
+
+// The reference-count DECREMENT barrier (compiler-inserted on pointer overwrites:
+// the old value at the store target is decremented before the store). Same inlining
+// rationale as the increment above -- a local direct call with the CAS inlined
+// rather than a PLT call into libalaska on every overwrite. The overwhelmingly
+// common case in store-heavy code is decrementing the freshly-zeroed (null) slot
+// before a first store, which returns inline here without touching the library.
+// Routing a real decrement to the GC (nullcount list / cycle-candidate set) only
+// happens in GC builds and is handed to an out-of-line slow path.
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+extern "C" void alaska_dec_refcount_slow(void *ptr, int new_count);
+#endif
+
+extern "C" void alaska_dec_refcount(void *ptr) {
+  auto *m = barrier_live_mapping(ptr);  // null / non-handle / garbage -> nullptr
+  if (m == nullptr) return;
+  auto new_count = m->dec_refcount();
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+  alaska_dec_refcount_slow(ptr, (int)new_count);
+#endif
+}
+#endif

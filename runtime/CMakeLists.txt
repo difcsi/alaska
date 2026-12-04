@@ -65,6 +65,14 @@ file(GLOB_RECURSE CORE_SOURCES CONFIGURE_DEPENDS
   "alaska/*.c"
 )
 
+# dev-rc: unported. main-rc sources (and gtests) that do not build on dev's
+# runtime yet; each port task removes its entries. rt/refcount.cpp,
+# rt/gc_bitmaps.cpp and rt/liballocs_export.cpp are kept out by not being
+# listed in ALASKA_RT_SOURCES.
+set(ALASKA_UNPORTED_REGEX
+  "/alaska/core/(CycleCollector|EventCounters|InternalOperators)\\.cpp$|/test/(cycle|reusecache)_test\\.cpp$")
+list(FILTER CORE_SOURCES EXCLUDE REGEX "${ALASKA_UNPORTED_REGEX}")
+
 
 # Static core library, compiled with hidden visibility.
 # Each product (yukon, yukon_stub, alaska) links this statically so LTO can
@@ -291,6 +299,7 @@ if (ALASKA_ENABLE_TESTING)
   enable_testing()
   include(GoogleTest)
   file(GLOB_RECURSE TEST_SOURCES CONFIGURE_DEPENDS "test/*.cpp")
+  list(FILTER TEST_SOURCES EXCLUDE REGEX "${ALASKA_UNPORTED_REGEX}") # dev-rc: unported
 
 
 	add_executable(

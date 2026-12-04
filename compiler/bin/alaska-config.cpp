@@ -31,6 +31,7 @@ void includedir(void) {
 void ldflags(void) {
   printf("-T\n%s/share/alaska/ldscripts/alaska-%s.ld\n", local, arch);
   printf("-L%s/lib\n", local);
+  printf("%s/lib/alaska_translate.bc\n", local);
   // printf("%s/lib/libalaska_core.a\n", local);
   printf("-Wl,-rpath=%s/lib\n", local);
   printf("-Wl,-rpath-link=%s/lib\n", local);
@@ -63,6 +64,18 @@ void defs(void) {
   printf("-D__STDC_CONSTANT_MACROS\n");
   printf("-D__STDC_FORMAT_MACROS\n");
   printf("-D__STDC_LIMIT_MACROS\n");
+  // Mirror the runtime's configure-time feature settings so the installed headers
+  // (alaska.h) expose each feature's API -- and instrumented programs / tests can
+  // self-gate -- only when the runtime was built with that feature.
+#if ALASKA_ENABLE_REFCOUNT
+  printf("-DALASKA_ENABLE_REFCOUNT=1\n");
+#endif
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+  printf("-DALASKA_ENABLE_CYCLE_COLLECTION=1\n");
+#endif
+#if ALASKA_ENABLE_ANCHORAGE
+  printf("-DALASKA_ENABLE_ANCHORAGE=1\n");
+#endif
 }
 
 
