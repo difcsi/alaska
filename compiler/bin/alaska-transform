@@ -8,6 +8,10 @@ import shutil
 from pathlib import Path
 
 local = Path(os.path.realpath(os.path.dirname(__file__))).parent
+# The LLVM tools/build_deps.sh put next to this install (opt/llvm), if any,
+# goes before whatever opt/llvm-link is on PATH: the passes are built against it.
+if (local.parent / "llvm" / "bin").is_dir():
+    os.environ["PATH"] = f"{(local.parent / 'llvm' / 'bin').resolve()}:{os.environ['PATH']}"
 os.environ["PATH"] = f"{local}/bin:{os.environ['PATH']}"
 os.environ["LD_LIBRARY_PATH"] = f"{local}/lib:{os.environ.get('LD_LIBRARY_PATH', '')}"
 
