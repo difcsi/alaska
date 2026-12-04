@@ -1,34 +1,68 @@
 name: Continuous Integration
 
-
+# On the self-hosted runner on er-colo-inf01, in its alaska-ci image (Ubuntu 22.04 with Alaska's
+# LLVM 16 and gclang), which is defined and built on that machine. The runner only takes jobs from
+# difcsi or stephenrkell, so pull requests from forks don't run.
 on:
   pull_request:
   push:
+    branches: [main, main-rc]
+  workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  test:
-    runs-on: ubuntu-22.04
+  # The runtime alone, built with the image's gcc, and its unit tests.
+  runtime:
+    runs-on: [self-hosted, alaska]
+    container: localhost:5000/alaska-ci:1
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v2
-        with:
-          fetch-depth: 1
+      - uses: actions/checkout@v5
 
-      - name: Update APT
-        run: sudo apt-get update
-
-      - name: Install Dependencies
-        run: sudo xargs apt install -y < .github/workflows/apt-packages.txt
-
-      - run: |
-          mkdir -p build
-          cd build && cmake ../ -G Ninja \
-                              -DALASKA_ENABLE_COMPILER=OFF \
-                              -DALASKA_ENABLE_TESTING=ON \
-                              -DCMAKE_INSTALL_PREFIX:PATH=../local
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DALASKA_ENABLE_COMPILER=OFF -DALASKA_ENABLE_TESTING=ON
 
       - name: Compile
-        run: cd build && ninja
+        run: cmake --build build
 
       - name: Run Tests
-        run: build/runtime/alaska_test
+        run: ctest --test-dir build/runtime --output-on-failure --no-tests=error -j $(nproc)
+
+  # The compiler and the full runtime (refcount, cycle collection, anchorage), installed as
+  # build.sh would, then the unit tests and the programs it compiles that check themselves.
+  compiler:
+    needs: runtime
+    runs-on: [self-hosted, alaska]
+    container: localhost:5000/alaska-ci:1
+    timeout-minutes: 60
+    env:
+      PRESET: refcount-gc-anchorage
+    steps:
+      - uses: actions/checkout@v5
+
+      # The presets want the toolchain in opt/, as tools/build_deps.sh puts it; the image has it.
+      - name: Toolchain
+        run: |
+          mkdir -p opt
+          ln -sfn /opt/alaska-opt/llvm opt/llvm; ln -sfn /opt/alaska-opt/gllvm opt/gllvm
+          echo "$PWD/opt/llvm/bin" >> "$GITHUB_PATH"; echo "$PWD/opt/gllvm/bin" >> "$GITHUB_PATH"
+
+      - name: Configure
+        run: cmake --preset $PRESET -DALASKA_ENABLE_TESTING=ON
+
+      - name: Compile
+        run: cmake --build --preset $PRESET --target install -j $(nproc)
+
+      - name: Run Tests
+        run: ctest --test-dir build/$PRESET/runtime --output-on-failure --no-tests=error -j $(nproc)
+
+      - name: Run Compiled Tests
+        run: >
+          cmake --build --preset $PRESET --target
+          sanity heap-promote keep-raw refcount-collect refcount-collect-mt refcount-collect-cycle
+          refcount-reclaim-reuse refcount-elision refcount-huge-children
