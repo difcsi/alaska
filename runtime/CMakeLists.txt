@@ -209,6 +209,10 @@ if(NOT ALASKA_CORE_ONLY) # -----------------------------------------------------
 
 
   add_bitcode(alaska_translate SOURCES rt/translate.cpp)
+  # Installed for code that links translate without the alaska compiler, so
+  # machine code, not LTO bitcode.
+  set_property(TARGET alaska_translate_native PROPERTY INTERPROCEDURAL_OPTIMIZATION FALSE)
+  install(TARGETS alaska_translate_native ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
   add_bitcode(alaska_compat SOURCES rt/compat.c)
    add_bitcode(alaska_stub SOURCES
       stub/net.c
