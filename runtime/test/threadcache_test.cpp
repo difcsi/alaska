@@ -223,6 +223,36 @@ TEST_F(ThreadCacheTest, HreallocHugeToHandle) {
   ASSERT_NE(nullptr, alaska::Mapping::from_handle_safe(h2));
 }
 
+TEST_F(ThreadCacheTest, HreallocKeepsHandle) {
+  char *h = (char *)t1->halloc(16);
+  memcpy(alaska::Mapping::translate(h), "abcdefghijklmno", 16);
+  void *h2 = t1->hrealloc(h, 2000);
+  EXPECT_EQ(h2, (void *)h);
+  EXPECT_EQ(memcmp(alaska::Mapping::translate(h2), "abcdefghijklmno", 16), 0);
+  EXPECT_EQ(t1->hrealloc(h2, 24), h2);
+}
+
+TEST_F(ThreadCacheTest, HreallocAcrossHugeBoundary) {
+  char *h = (char *)t1->halloc(64);
+  memset(alaska::Mapping::translate(h), 0x5a, 64);
+  char *big = (char *)t1->hrealloc(h, 8192);
+  EXPECT_EQ(alaska::Mapping::from_handle_safe(big), nullptr);  // raw now
+  EXPECT_EQ(big[63], 0x5a);
+  char *big2 = (char *)t1->hrealloc(big, 100000);
+  EXPECT_EQ(big2[63], 0x5a);
+  char *small = (char *)t1->hrealloc(big2, 32);
+  EXPECT_NE(alaska::Mapping::from_handle_safe(small), nullptr);  // handle again
+  EXPECT_EQ(((char *)alaska::Mapping::translate(small))[31], 0x5a);
+}
+
+TEST_F(ThreadCacheTest, HreallocOverAlignedStaysUsable) {
+  char *p = (char *)t1->halloc_aligned(64, 128);  // raw: align > 8
+  memset(p, 7, 128);
+  char *q = (char *)t1->hrealloc(p, 256);
+  EXPECT_EQ(((char *)alaska::Mapping::translate(q))[127], 7);
+  t1->hfree(q);
+}
+
 
 
 TEST_F(ThreadCacheTest, MallocWorks) {

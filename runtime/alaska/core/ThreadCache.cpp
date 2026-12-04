@@ -169,6 +169,16 @@ namespace alaska {
 
   __attribute__((noinline)) alaska::ObjectHeader *ThreadCache::allocate_object_generic(
       size_t size, alaska::Mapping &m) {
+    auto *header = allocate_object_unmapped(size, m);
+    if (unlikely(header == nullptr)) return NULL;
+
+    m.set_pointer(header->data());
+
+    return header;
+  }
+
+
+  alaska::ObjectHeader *ThreadCache::allocate_object_unmapped(size_t size, alaska::Mapping &m) {
     int cls = alaska::size_to_class(size);
     if (cls == 0) return NULL;
 
@@ -185,8 +195,6 @@ namespace alaska {
     if (unlikely(ptr == nullptr)) {
       return NULL;
     }
-
-    m.set_pointer(ptr);
 
     return alaska::ObjectHeader::from(ptr);
   }
@@ -319,21 +327,63 @@ namespace alaska {
     }
 #endif
 
+    // As alaska::hrealloc: realloc(handle, 0) is free(handle).
+    if (unlikely(new_size == 0)) {
+      this->hfree(handle);
+      return nullptr;
+    }
+
     auto original_size = this->get_size(handle);
     // alaska::printf("ThreadCache::hrealloc: handle=%p, sz %zu -> %zu (%d -> %d)\n", handle,
     //                original_size, new_size, alaska::size_to_class(original_size),
     //                alaska::size_to_class(new_size));
 
-    void *new_handle = this->halloc(new_size);
-
     // We should copy the minimum of the two sizes between the allocations.
     size_t copy_size = original_size > new_size ? new_size : original_size;
+
+    // handle -> handle: the handle stays, and its mapping is re-pointed at a new
+    // object (refcount and pin bits survive set_pointer). Copy, re-point, then
+    // free the old object, so the mapping never names freed memory.
+    if (m != nullptr && !alaska::should_be_huge_object(new_size)) {
+      // Still fits the object's size class: nothing to move.
+      if (alaska::class_to_size(alaska::size_to_class(new_size)) == original_size) return handle;
+
+      void *old_data = m->get_pointer();
+      auto *header = this->allocate_object_unmapped(new_size, *m);
+      if (unlikely(header == nullptr)) return nullptr;
+      memcpy(header->data(), old_data, copy_size);
+      m->set_pointer(header->data());
+      this->free_object(*m, old_data);
+      return handle;
+    }
+
+    // handle -> huge, huge -> huge, huge -> handle: a new value, and the old one
+    // is freed (a handle through hfree, so it is released as any other).
+    void *new_handle = this->halloc(new_size);
+    if (unlikely(new_handle == nullptr)) return nullptr;
 
     handle_memcpy(new_handle, handle, copy_size);
 
     this->hfree(handle);
 
     return new_handle;
+  }
+
+
+
+  LTO_INLINE void ThreadCache::free_object(alaska::Mapping &m, void *ptr) {
+    // auto *header = alaska::ObjectHeader::from(ptr);
+    auto *heap_page = FTR_EXPR("GetPage", alaska::Heap::get_page(ptr));
+    bool heap_owned = FTR_EXPR("ChkOwner", heap_page->is_owned_by(this));
+
+    // Now the slow path.
+    if (likely(heap_owned)) {
+      FTR_SCOPE("LocalFree");
+      heap_page->release_local(m, ptr);
+    } else {
+      FTR_SCOPE("RemoteFree");
+      heap_page->release_remote(m, ptr);
+    }
   }
 
 
@@ -368,19 +418,7 @@ namespace alaska {
 #endif
 
     // --- Free the data allocation --- //
-    void *ptr = m->get_pointer();
-    // auto *header = alaska::ObjectHeader::from(ptr);
-    auto *heap_page = FTR_EXPR("GetPage", alaska::Heap::get_page(ptr));
-    bool heap_owned = FTR_EXPR("ChkOwner", heap_page->is_owned_by(this));
-
-    // Now the slow path.
-    if (likely(heap_owned)) {
-      FTR_SCOPE("LocalFree");
-      heap_page->release_local(*m, ptr);
-    } else {
-      FTR_SCOPE("RemoteFree");
-      heap_page->release_remote(*m, ptr);
-    }
+    this->free_object(*m, m->get_pointer());
 
     // Return the handle to the slab using thread-safe atomic operations.
     // This works correctly even if freed from a different thread than allocation.

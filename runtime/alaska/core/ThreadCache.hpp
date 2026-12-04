@@ -105,6 +105,10 @@ namespace alaska {
 
     alaska::ObjectHeader *allocate_object(size_t size, alaska::Mapping &mapping);
     alaska::ObjectHeader *allocate_object_generic(size_t size, alaska::Mapping &mapping);
+    // An object for `mapping`, which is not yet pointed at it.
+    alaska::ObjectHeader *allocate_object_unmapped(size_t size, alaska::Mapping &mapping);
+    // Return a handle's object to its page. The mapping is left alone.
+    void free_object(alaska::Mapping &mapping, void *ptr);
 
     // Handle allocation and deallocation routines.
     void *halloc(size_t size) alaska_attr_malloc;
@@ -112,7 +116,8 @@ namespace alaska {
     void *halloc_generic_empty_ht(size_t size) alaska_attr_malloc;
 
 
-    void *hrealloc(void *handle, size_t new_size) alaska_attr_malloc;
+    // Not alaska_attr_malloc: a handle that stays a handle is returned as is.
+    void *hrealloc(void *handle, size_t new_size);
     void hfree(void *handle);
 
 
