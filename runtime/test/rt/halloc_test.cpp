@@ -38,7 +38,8 @@ TEST(RtHalloc, LargeIsNotTouched) {
   constexpr size_t size = 64ul << 20;
   void *p = alaska_halloc(size);
   ASSERT_NE(p, nullptr);
-  EXPECT_LE(resident_pages(p, size), 2ul);  // the header's page at most
+  // a huge page may be faulted by the header write; the bug made every page resident
+  EXPECT_LT(resident_pages(p, size), size / 4096 / 8);
   alaska_hfree(p);
 }
 
@@ -47,6 +48,7 @@ TEST(RtHalloc, ReallocToLargeTouchesOnlyTheCopy) {
   void *h = alaska_halloc(32);
   void *p = alaska_hrealloc(h, size);
   ASSERT_NE(p, nullptr);
-  EXPECT_LE(resident_pages(p, size), 2ul);
+  // a huge page may be faulted by the header write; the bug made every page resident
+  EXPECT_LT(resident_pages(p, size), size / 4096 / 8);
   alaska_hfree(p);
 }
