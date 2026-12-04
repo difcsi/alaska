@@ -43,14 +43,14 @@ namespace alaska {
     inline Block *pop(void) { return pop(local_free); }
     inline Block *pop(Block *b) {
       if (unlikely(b != nullptr)) {
-        local_free = local_free->next;
+        local_free = local_free->getNext();
       }
       b->markAllocated();
       return b;
     }
 
     inline Block *pop_unchecked(Block *b) {
-      local_free = b->next;
+      local_free = b->getNext();
       b->markAllocated();
       return b;
     }
@@ -72,7 +72,7 @@ namespace alaska {
 
     inline void free_local(void *p) {
       auto *b = (Block *)p;
-      b->next = local_free;
+      b->setNext(local_free);
       b->markFreed();
       local_free = b;
     }
@@ -82,10 +82,11 @@ namespace alaska {
     __attribute__((noinline)) inline void free_local_atomic(void *p) {
       auto *block = (Block *)p;
       Block **list = &local_free;
+      Block *head = __atomic_load_n(list, __ATOMIC_RELAXED);
       // Use atomic CAS to safely push onto the local free list
       do {
-        block->next = *list;
-      } while (!__atomic_compare_exchange_n(list, &block->next, block, 1, __ATOMIC_RELEASE,
+        block->setNext(head);
+      } while (!__atomic_compare_exchange_n(list, &head, block, 1, __ATOMIC_RELEASE,
                                             __ATOMIC_RELAXED));
 
       block->markFreed();
@@ -94,10 +95,11 @@ namespace alaska {
     __attribute__((noinline)) inline void free_remote(void *p) {
       auto *block = (Block *)p;
       Block **list = &remote_free;
+      Block *head = __atomic_load_n(list, __ATOMIC_RELAXED);
 
       do {
-        block->next = *list;
-      } while (!__atomic_compare_exchange_n(list, &block->next, block, 1, __ATOMIC_RELEASE,
+        block->setNext(head);
+      } while (!__atomic_compare_exchange_n(list, &head, block, 1, __ATOMIC_RELEASE,
                                             __ATOMIC_RELAXED));
 
       block->markFreed();
