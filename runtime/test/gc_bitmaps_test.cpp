@@ -3,6 +3,14 @@
 #include <alaska/core/Runtime.hpp>
 #include <alaska/handles/gc_bitmaps.hpp>
 
+// The core defines these in every build; alaska.h declares them only where
+// libalaska exports them (ALASKA_ENABLE_REFCOUNT).
+extern "C" {
+void alaska_gc_present_clear(void);
+void alaska_gc_present_mark(void *handle);
+int alaska_gc_present_test(void *handle);
+}
+
 
 
 class GcBitmapsTest : public ::testing::Test {
