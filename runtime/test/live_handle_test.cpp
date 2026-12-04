@@ -47,3 +47,12 @@ TEST_F(LiveHandleTest, BackingInsideTheTableIsNotLive) {
   EXPECT_TRUE(rt.handle_table.is_live_handle(m));
   tc->hfree(h);
 }
+
+TEST_F(LiveHandleTest, SlabHeaderSlotIsNotLive) {
+  // Slot 0 of a slab holds its HandleSlab pointer; INT64_MIN decodes to slab 0's.
+  void *h = tc->halloc(32);
+  auto *slot0 = (alaska::Mapping *)rt.handle_table.get_base();
+  EXPECT_FALSE(rt.handle_table.is_live_handle(slot0));
+  EXPECT_EQ(alaska::Mapping::from_handle((void *)0x8000000000000000UL), slot0);
+  tc->hfree(h);
+}
