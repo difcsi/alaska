@@ -515,6 +515,9 @@ namespace alaska {
 
   void *ThreadCache::halloc_aligned(size_t align, size_t size) {
     if (align <= min_object_align) return this->halloc(size);
+#if ALASKA_ENABLE_EVENT_COUNTERS
+    if (size >= alaska::max_large_size && size < 0x10000) alaska::events::mid_size_event();
+#endif
     return runtime.huge_allocator.alloc_aligned(size, align);
   }
 
