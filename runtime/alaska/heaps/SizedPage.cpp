@@ -122,10 +122,12 @@ namespace alaska {
     for (void *p = (void *)this->memory_start(); p < this->bump_next;
          p = (void *)((uintptr_t)p + real_object_size)) {
       auto obj = (ObjectHeader *)WORD_ALIGNED(p);
+#ifdef ALASKA_SWAP_SUPPORT
       auto m = obj->get_mapping();
       if (m) {
         m->set_fault_pending(false);
       }
+#endif
       count++;
     }
     return count;

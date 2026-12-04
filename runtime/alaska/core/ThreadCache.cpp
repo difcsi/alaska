@@ -312,10 +312,12 @@ namespace alaska {
     if (unlikely(m == nullptr && !runtime.huge_allocator.owns(handle))) {
       return __libc_realloc(handle, new_size);
     }
+#ifdef ALASKA_SWAP_SUPPORT
     if (m != nullptr && m->is_swapped_out()) {
       auto *swap = runtime.get_swap_space();
       if (swap == nullptr || !swap->handle_fault(m, this)) return nullptr;
     }
+#endif
 
     auto original_size = this->get_size(handle);
     // alaska::printf("ThreadCache::hrealloc: handle=%p, sz %zu -> %zu (%d -> %d)\n", handle,
@@ -353,6 +355,7 @@ namespace alaska {
     }
 
     auto *handle_slab = FTR_EXPR("GetSlab", this->runtime.handle_table.get_slab(m));
+#ifdef ALASKA_SWAP_SUPPORT
     if (unlikely(m->is_swapped_out())) {
       auto *swap = runtime.get_swap_space();
       if (swap != nullptr) {
@@ -362,6 +365,7 @@ namespace alaska {
       handle_slab->free(m);
       return;
     }
+#endif
 
     // --- Free the data allocation --- //
     void *ptr = m->get_pointer();
@@ -535,9 +539,11 @@ namespace alaska {
     alaska::Mapping *m = alaska::Mapping::from_handle_safe(handle);
 
     if (m) {
+#ifdef ALASKA_SWAP_SUPPORT
       if (m->is_swapped_out()) {
         return m->swapped_object_size();
       }
+#endif
       void *ptr = m->get_pointer();
       auto header = alaska::ObjectHeader::from(ptr);
       return header->object_size();

@@ -11,6 +11,10 @@
 
 #pragma once
 
+#ifdef ALASKA_SWAP_SUPPORT
+#error "swap is not supported on dev-rc"
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -91,6 +95,7 @@ namespace alaska {
 #define HTE_MASK_NO_READ (1UL << 62)
 #define HTE_MASK_PENDING (1UL << 63)
 
+#ifdef ALASKA_SWAP_SUPPORT
 #define ALASKA_SWAP_OFFSET_BITS 46
 #define ALASKA_SWAP_SIZE_BITS 12
 #define ALASKA_SWAP_TAG_BITS 1
@@ -103,6 +108,7 @@ namespace alaska {
 static_assert(ALASKA_SWAP_OFFSET_BITS + ALASKA_SWAP_SIZE_BITS + ALASKA_SWAP_TAG_BITS ==
                   HTE_PTR_BITS,
               "swap encoding must fit in the Mapping payload bits");
+#endif
 
 #define HTE_IS_PENDING(value) (((value)&HTE_MASK_PENDING) != 0)
 #define HTE_IS_TRACED(value) (((value)&HTE_MASK_TRACED) != 0)
@@ -137,7 +143,9 @@ static_assert(ALASKA_SWAP_OFFSET_BITS + ALASKA_SWAP_SIZE_BITS + ALASKA_SWAP_TAG_
       return (void *)((uint64_t)this->value & HTE_MASK_POINTER);
     }
     ALASKA_INLINE void *get_pointer_fast(void) const { return get_pointer(); }
+#ifdef ALASKA_SWAP_SUPPORT
     ALASKA_INLINE uint64_t payload_bits(void) const { return this->value & HTE_MASK_POINTER; }
+#endif
 
     inline void invalidate(void) {
 #if defined(__riscv) && !defined(ALASKA_YUKON_NO_HARDWARE)
@@ -200,6 +208,7 @@ static_assert(ALASKA_SWAP_OFFSET_BITS + ALASKA_SWAP_SIZE_BITS + ALASKA_SWAP_TAG_
 
     bool is_pinned(void) const { return HTE_IS_PINNED(value); }
     void set_pinned(bool to) { HTE_SET_MASK(this->value, HTE_MASK_PINNED, to); }
+#ifdef ALASKA_SWAP_SUPPORT
     bool fault_pending(void) const { return HTE_IS_PENDING(value); }
     void set_fault_pending(bool to) { HTE_SET_MASK(this->value, HTE_MASK_PENDING, to); }
     bool access_traced(void) const { return HTE_IS_TRACED(value); }
@@ -226,10 +235,12 @@ static_assert(ALASKA_SWAP_OFFSET_BITS + ALASKA_SWAP_SIZE_BITS + ALASKA_SWAP_TAG_
       set_fault_pending(true);
       invalidate();
     }
+#endif
 
     uint64_t get_raw_value(void) const { return value; }
 
 
+#ifdef ALASKA_SWAP_SUPPORT
     // Fault if any of bits 63:60 is set. Software translation does not know
     // if the access is a read or a write, so no read and no write fault on
     // each access. One shift and a branch, with no mask constant.
@@ -237,6 +248,7 @@ static_assert(ALASKA_SWAP_OFFSET_BITS + ALASKA_SWAP_SIZE_BITS + ALASKA_SWAP_TAG_
       static_assert(HTE_MASK_TRACED == (1UL << 60), "traced must be the lowest fault bit");
       return (value >> 60) != 0;
     }
+#endif
 
     void reset(void) {
       this->value = 0;

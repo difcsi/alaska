@@ -46,7 +46,7 @@ static void *barrier_thread_func(void *) {
   float toWait = 0.125;  // Seconds to wait before the first barrier.
   int iteration = 0;
 
-#ifdef ALASKA_FAULT_LOG
+#if defined(ALASKA_SWAP_SUPPORT) && defined(ALASKA_FAULT_LOG)
   FILE *log = fopen("faults.csv", "w");
   printf("Logging to faults.csv\n");
   fprintf(log,
@@ -60,6 +60,7 @@ static void *barrier_thread_func(void *) {
 
     continue;
 
+#ifdef ALASKA_SWAP_SUPPORT
     uint64_t old_heaps = 0;
     uint64_t total_heaps = 0;
     uint64_t young_heaps = 0;
@@ -187,6 +188,7 @@ static void *barrier_thread_func(void *) {
     auto duration_ns = end - start;
     // alaska::printf("Barrier took %10.2fms o:%lu y:%lu t:%lu\n", duration_ns / 1e6, old_heaps,
     //                young_heaps, total_heaps);
+#endif
   }
 
   return NULL;
@@ -311,8 +313,6 @@ static void *cmd_thread_function(void *arg) {
 
 void __attribute__((constructor(102))) alaska_init(void) {
   alaska::Configuration config;
-  config.swap_enabled = true;
-  config.swap_path = "alaska.swap";
 
   // Allocate the runtime simply by creating a new instance of it. Everywhere
   // we use it, we will use alaska::Runtime::get() to get the singleton instance.
