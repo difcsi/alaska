@@ -11,6 +11,8 @@
 #include <alaska/core/Runtime.hpp>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <errno.h>
 
 #if ALASKA_ENABLE_CACHE_PROBE
 #include <sys/mman.h>
@@ -170,6 +172,11 @@ extern "C" void alaska_events_dump(void) {
     if (opened != nullptr) {
       f = opened;
       to_file = true;
+    } else {
+      fprintf(stderr,
+          "alaska: cannot write ALASKA_EVENT_LOG=%s (%s); event counters go to stderr instead. "
+          "Point ALASKA_EVENT_LOG at a writable file.\n",
+          path, strerror(errno));
     }
   }
 
