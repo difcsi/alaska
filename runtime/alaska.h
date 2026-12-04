@@ -58,6 +58,15 @@ extern void *__alaska_leak(void *);
 
 void alaska_mark_for_fault_TEST(void *ptr);
 
+// Stackscan "present" side bitmap (see alaska/handles/gc_bitmaps.hpp). One bit per
+// handle-table slot. `present_mark` is async-signal-safe (atomic OR) so it runs in
+// the barrier signal handler; `present_clear`/`present_test` run on the barrier
+// thread. `present_test` returns 1 (conservatively present) for non-handles or
+// slots outside the current bitmap.
+void alaska_gc_present_clear(void);
+void alaska_gc_present_mark(void *handle);
+int  alaska_gc_present_test(void *handle);
+
 
 
 
