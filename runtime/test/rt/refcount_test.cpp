@@ -198,6 +198,29 @@ TEST(Refcount, NewObjectIsZeroToItsSlotEnd) {
   alaska_hfree(h);
 }
 
+TEST(Refcount, ReallocOfNullIsZeroToItsSlotEnd) {
+  // realloc(NULL, n) is malloc(n): a recycled slot must come back zeroed.
+  constexpr int n = 64;
+  void *stale = (void *)0x4141414141414141UL;
+  void *objs[n];
+  for (int i = 0; i < n; i++) {
+    objs[i] = alaska_halloc(32);
+    void **w = words_of(objs[i]);
+    for (size_t k = 0; k < alaska_usable_size(objs[i]) / sizeof(void *); k++) w[k] = stale;
+  }
+  for (int i = 0; i < n; i++) alaska_hfree(objs[i]);
+  ASSERT_TRUE(drain_deferred_frees());
+  int dirty = 0;
+  for (int i = 0; i < n; i++) {
+    objs[i] = alaska_hrealloc(nullptr, 32);
+    void **w = words_of(objs[i]);
+    for (size_t k = 0; k < alaska_usable_size(objs[i]) / sizeof(void *); k++)
+      if (w[k] != nullptr) dirty++;
+  }
+  EXPECT_EQ(dirty, 0);
+  for (int i = 0; i < n; i++) alaska_hfree(objs[i]);
+}
+
 TEST(Refcount, RecycledSlotStartsAtZero) {
   constexpr int n = 64;
   void *old[n];

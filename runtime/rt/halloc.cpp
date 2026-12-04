@@ -69,8 +69,10 @@ void *alaska_hrealloc(void *handle, size_t new_size) {
 #ifdef MALLOC_BYPASS
   return ::realloc(handle, new_size);
 #endif
+  // realloc(NULL, size) is alaska_halloc(size), zeroed as any new object.
+  if (handle == NULL) return alaska_halloc(new_size);
   // realloc(handle, 0) is free(handle), with the children dropped as on free.
-  if (handle != NULL && new_size == 0) {
+  if (new_size == 0) {
     alaska_hfree_now(handle);
     return NULL;
   }
