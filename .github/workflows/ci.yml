@@ -34,7 +34,8 @@ jobs:
         run: ctest --test-dir build/runtime --output-on-failure --no-tests=error -j $(nproc)
 
   # The compiler and the full runtime (refcount, cycle collection, anchorage), installed as
-  # build.sh would, then the unit tests and the programs it compiles that check themselves.
+  # build.sh would, then the unit tests, the programs it compiles that check themselves, and
+  # gcc's tests (test/unit) through alaska-transform.
   compiler:
     needs: runtime
     runs-on: [self-hosted, alaska]
@@ -66,3 +67,6 @@ jobs:
           cmake --build --preset $PRESET --target
           sanity heap-promote keep-raw refcount-collect refcount-collect-mt refcount-collect-cycle
           refcount-reclaim-reuse refcount-elision refcount-huge-children
+
+      - name: Run GCC Tests
+        run: cmake --build --preset $PRESET --target unit
