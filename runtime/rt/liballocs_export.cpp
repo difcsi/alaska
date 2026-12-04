@@ -54,7 +54,12 @@ extern "C" ALASKA_EXPORT void *alaska_object_base(void *backing) {
   return rt->heap.huge_allocator.object_base(backing);
 }
 
-// Inverse of alaska_translate. For debug puposes only, awfully slow.
+// Inverse of alaska_translate: the handle (with offset) by which the object
+// containing BACKING is reached, or NULL if it has none (a free slot, a huge
+// object, a locality page). For a sized object this is a page-table lookup and a
+// read of the slot's header. liballocs asks it for an object's base, and keys its
+// record of the object by the answer: unlike the base, the handle stays the same
+// when compaction or hrealloc moves the object.
 extern "C" ALASKA_EXPORT void *alaska_handle_for(void *backing) {
   if (!alaska::is_initialized()) return nullptr;
   auto *rt = alaska::Runtime::get_ptr();

@@ -162,6 +162,15 @@ void *hrealloc(void *handle, size_t new_size) {
   bool old_was_handle = alaska::Mapping::is_handle(handle);
   void *old_base = alaska_liballocs_backing_base(handle);
 
+  // A handle grown into a huge object loses its handle: the realloc frees it and
+  // returns the huge object's own address. liballocs keys its record of an object
+  // by handle, and finds the handle through the backing base, which stops leading
+  // to it once the slot is free. So the record is dropped here, before the realloc,
+  // and not after it with the other cases. (That realloc cannot fail half-way: it
+  // allocates, copies, then frees.)
+  bool leaves_handle = old_was_handle && alaska::should_be_huge_object(new_size);
+  if (leaves_handle) alaska_liballocs_notify_free_base(old_base);
+
   handle = get_tc()->hrealloc(handle, new_size);
 
   // Seed liballocs metadata for any realloc that touches a HUGE object on either
@@ -176,14 +185,14 @@ void *hrealloc(void *handle, size_t new_size) {
   bool new_is_handle = handle != NULL && alaska::Mapping::is_handle(handle);
   if (handle != NULL && !(old_was_handle && new_is_handle)) {
     void *new_base = alaska_liballocs_backing_base(handle);
-    if (old_base != nullptr && old_base != new_base) alaska_liballocs_notify_free_base(old_base);
+    if (!leaves_handle && old_base != nullptr && old_base != new_base)
+      alaska_liballocs_notify_free_base(old_base);
     alaska_liballocs_notify_alloc_base(new_base, new_size);
   } else if (handle != NULL && __liballocs_notify_alaska_realloc != nullptr) {
     // The pure handle->handle case. The insert went across with the data, so
-    // there is nothing to seed, but the object is now somewhere else and of
-    // another size. Left as it was, liballocs kept describing the old backing
-    // (which the allocator is free to hand out again) and knew nothing of the
-    // new one: no type, and for a size only the slot's.
+    // there is nothing to seed, and liballocs' record is keyed by the handle, so
+    // it is still the object's; but the object now has another size, which
+    // liballocs reports as the array's extent.
     __liballocs_notify_alaska_realloc(old_base, alaska_liballocs_backing_base(handle), new_size);
   }
   return handle;
