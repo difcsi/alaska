@@ -9,7 +9,7 @@ from pathlib import Path
 
 local = Path(os.path.realpath(os.path.dirname(__file__))).parent
 os.environ["PATH"] = f"{local}/bin:{os.environ['PATH']}"
-os.environ["LD_LIBRARY_PATH"] = f"{local}/lib:{os.environ['LD_LIBRARY_PATH']}"
+os.environ["LD_LIBRARY_PATH"] = f"{local}/lib:{os.environ.get('LD_LIBRARY_PATH', '')}"
 
 
 parser = argparse.ArgumentParser(
