@@ -48,9 +48,73 @@ alaska_switch(ALASKA_FAULT_LOG         OFF)
 # CSR 0xc4, 1 = control store and fence, 2 = control store only, 3 = none.
 alaska_option(ALASKA_YUKON_INVAL 0)
 
-alaska_option(ALASKA_SIZE_BITS 32)
+# The runtime services are independently gated so the presets can build any
+# combination (see CMakePresets.json). A preset's cacheVariables land in the
+# cache before these run, so alaska_switch picks them up and emits the -D.
+#
+#   ALASKA_ENABLE_REFCOUNT          reference counting: inc/dec passes, refcount
+#                                   storage, nullcount map, stackscan reclamation.
+#   ALASKA_ENABLE_CYCLE_COLLECTION  Bacon & Rajan cycle collector. Needs REFCOUNT.
+#   ALASKA_ENABLE_ANCHORAGE         heap defragmentation (in-barrier compaction).
+#   ALASKA_ENABLE_EVENT_COUNTERS    measurement-only event tallies (ALASKA_MEASURE=1).
+#   ALASKA_ENABLE_CACHE_PROBE       simulated-cache probe on the refcount hot path
+#                                   (ALASKA_PROBE=1); characterization builds only.
+#   ALASKA_ENABLE_DEFER_RC          deferred (Levanoni-Petrank) increments, applied
+#                                   in a batch at the barrier. Needs REFCOUNT.
+#   ALASKA_ENABLE_REUSE_CACHE       Perceus-style reuse of freed handles. Needs REFCOUNT.
+alaska_switch(ALASKA_ENABLE_REFCOUNT         ON)
+alaska_switch(ALASKA_ENABLE_CYCLE_COLLECTION ON)
+alaska_switch(ALASKA_ENABLE_ANCHORAGE        ON)
+alaska_switch(ALASKA_ENABLE_EVENT_COUNTERS   OFF)
+alaska_switch(ALASKA_ENABLE_CACHE_PROBE      OFF)
+alaska_switch(ALASKA_ENABLE_DEFER_RC         OFF)
+alaska_switch(ALASKA_ENABLE_REUSE_CACHE      OFF)
+
+if(ALASKA_ENABLE_CYCLE_COLLECTION AND NOT ALASKA_ENABLE_REFCOUNT)
+  message(FATAL_ERROR "ALASKA_ENABLE_CYCLE_COLLECTION requires ALASKA_ENABLE_REFCOUNT")
+endif()
+if(ALASKA_ENABLE_DEFER_RC AND NOT ALASKA_ENABLE_REFCOUNT)
+  message(FATAL_ERROR "ALASKA_ENABLE_DEFER_RC requires ALASKA_ENABLE_REFCOUNT")
+endif()
+if(ALASKA_ENABLE_REUSE_CACHE AND NOT ALASKA_ENABLE_REFCOUNT)
+  message(FATAL_ERROR "ALASKA_ENABLE_REUSE_CACHE requires ALASKA_ENABLE_REFCOUNT")
+endif()
+
+# dev-rc: a switch whose code is not ported yet is built as off (-D<OPT>=0),
+# whatever was asked for. Each port task deletes its line below.
+function(alaska_unported OPT)
+  if(${OPT})
+    message(WARNING "${OPT} was requested but is not ported to this runtime yet: building with it off")
+  endif()
+  get_directory_property(_defs COMPILE_DEFINITIONS)
+  list(REMOVE_ITEM _defs "${OPT}=1")
+  list(APPEND _defs "${OPT}=0")
+  set_directory_properties(PROPERTIES COMPILE_DEFINITIONS "${_defs}")
+  set(${OPT} OFF PARENT_SCOPE)
+endfunction()
+alaska_unported(ALASKA_ENABLE_REFCOUNT)          # dev-rc: unported — ALASKA_ENABLE_REFCOUNT is forced off until Task 7
+alaska_unported(ALASKA_ENABLE_CYCLE_COLLECTION)  # dev-rc: unported — ALASKA_ENABLE_CYCLE_COLLECTION is forced off until Task 8
+alaska_unported(ALASKA_ENABLE_DEFER_RC)          # dev-rc: unported — ALASKA_ENABLE_DEFER_RC is forced off until Task 9
+alaska_unported(ALASKA_ENABLE_REUSE_CACHE)       # dev-rc: unported — ALASKA_ENABLE_REUSE_CACHE is forced off until Task 9
+alaska_unported(ALASKA_ENABLE_ANCHORAGE)         # dev-rc: unported — ALASKA_ENABLE_ANCHORAGE is forced off until Task 10
+alaska_unported(ALASKA_ENABLE_EVENT_COUNTERS)    # dev-rc: unported — ALASKA_ENABLE_EVENT_COUNTERS is forced off until Task 6
+alaska_unported(ALASKA_ENABLE_CACHE_PROBE)       # dev-rc: unported — ALASKA_ENABLE_CACHE_PROBE is forced off until Task 6
+
+# A service config (configs/config.<service>.cmake, picked by the preset via
+# -DALASKA_CONFIG=...) may override ALASKA_SIZE_BITS, so its -D is emitted once,
+# after the config.
+alaska_option_nodef(ALASKA_SIZE_BITS 32)
 alaska_option(CMAKE_BUILD_TYPE Release)
 alaska_option_nodef(ALASKA_ENABLE_COMPONENTS "compiler;compiler-rts")
+
+if(ALASKA_CONFIG)
+  if(NOT EXISTS "${ALASKA_CONFIG}")
+    message(FATAL_ERROR "ALASKA_CONFIG does not exist: ${ALASKA_CONFIG}")
+  endif()
+  message(STATUS "${Purple}CONFIG${ColorReset} ${Green}${ALASKA_CONFIG}${ColorReset}")
+  include("${ALASKA_CONFIG}")
+endif()
+add_compile_definitions(ALASKA_SIZE_BITS=${ALASKA_SIZE_BITS})
 
 
 alaska_option(ALASKA_REVISION unknown)
@@ -141,3 +205,19 @@ if(ALASKA_ENABLE_COMPILER)
   include(AddLLVM)
   add_subdirectory(compiler)
 endif(ALASKA_ENABLE_COMPILER)
+
+
+# sanity: build and run test/sanity.c with the installed alaska compiler
+add_custom_target(sanity
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/sanity.c -o ${CMAKE_BINARY_DIR}/sanity
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska     ${CMAKE_SOURCE_DIR}/test/sanity.c -o ${CMAKE_BINARY_DIR}/sanity
+  COMMAND ${CMAKE_BINARY_DIR}/sanity
+  COMMENT "Building and running sanity test"
+)
+
+# unit: run the compiler unit-test suite via tools/unittest.py
+add_custom_target(unit
+  COMMAND ${CMAKE_SOURCE_DIR}/tools/unittest.py --prefix ${CMAKE_INSTALL_PREFIX} --llvm ${LLVM_TOOLS_BINARY_DIR}
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  COMMENT "Running compiler unit tests"
+)
