@@ -97,8 +97,6 @@ alaska_unported(ALASKA_ENABLE_CYCLE_COLLECTION 8) # dev-rc: unported — ALASKA_
 alaska_unported(ALASKA_ENABLE_DEFER_RC 9)         # dev-rc: unported — ALASKA_ENABLE_DEFER_RC is forced off until Task 9
 alaska_unported(ALASKA_ENABLE_REUSE_CACHE 9)      # dev-rc: unported — ALASKA_ENABLE_REUSE_CACHE is forced off until Task 9
 alaska_unported(ALASKA_ENABLE_ANCHORAGE 10)       # dev-rc: unported — ALASKA_ENABLE_ANCHORAGE is forced off until Task 10
-alaska_unported(ALASKA_ENABLE_EVENT_COUNTERS 6)   # dev-rc: unported — ALASKA_ENABLE_EVENT_COUNTERS is forced off until Task 6
-alaska_unported(ALASKA_ENABLE_CACHE_PROBE 6)      # dev-rc: unported — ALASKA_ENABLE_CACHE_PROBE is forced off until Task 6
 
 # A service config (configs/config.<service>.cmake, picked by the preset via
 # -DALASKA_CONFIG=...) may override ALASKA_SIZE_BITS, so its -D is emitted once,

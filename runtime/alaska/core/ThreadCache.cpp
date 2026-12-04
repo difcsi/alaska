@@ -256,6 +256,9 @@ namespace alaska {
     FTR_SCOPE("Halloc");
 
     if (unlikely(size >= alaska::max_large_size)) {
+#if ALASKA_ENABLE_EVENT_COUNTERS
+      if (size < 0x10000) alaska::events::mid_size_event();
+#endif
       return runtime.huge_allocator.alloc(size);
     }
 
@@ -719,6 +722,9 @@ namespace alaska {
 
   void *halloc(size_t size) noexcept {
     void *handle = ThreadCache::current()->halloc(size);
+#if ALASKA_ENABLE_EVENT_COUNTERS
+    if (handle != nullptr) alaska::events::halloc_event();
+#endif
     return handle;
   }
 
@@ -726,6 +732,9 @@ namespace alaska {
     void *handle = ThreadCache::current()->halloc(nmemb * size);
     if (handle != nullptr) {
       memset(alaska::Mapping::translate(handle), 0, nmemb * size);
+#if ALASKA_ENABLE_EVENT_COUNTERS
+      alaska::events::halloc_event();
+#endif
     }
     return handle;
   }
@@ -741,6 +750,9 @@ namespace alaska {
 
   void hfree(void *handle) noexcept {
     if (handle == nullptr) return;
+#if ALASKA_ENABLE_EVENT_COUNTERS
+    alaska::events::hfree_event();
+#endif
     g_current()->hfree(handle);
   }
 

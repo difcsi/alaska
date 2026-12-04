@@ -80,7 +80,7 @@ file(GLOB_RECURSE CORE_SOURCES CONFIGURE_DEPENDS
 # rt/gc_bitmaps.cpp and rt/liballocs_export.cpp are kept out by not being
 # listed in ALASKA_RT_SOURCES.
 set(ALASKA_UNPORTED_REGEX
-  "/alaska/core/(CycleCollector|EventCounters|InternalOperators)\\.cpp$|/test/(cycle|reusecache)_test\\.cpp$")
+  "/alaska/core/(CycleCollector|InternalOperators)\\.cpp$|/test/(cycle|reusecache)_test\\.cpp$")
 list(FILTER CORE_SOURCES EXCLUDE REGEX "${ALASKA_UNPORTED_REGEX}")
 
 # dev-rc: swap is not supported. The mapping word has no bits for dev's swap

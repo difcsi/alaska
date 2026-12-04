@@ -189,6 +189,22 @@ namespace alaska {
   }
 
 
+  HandleTable::HandleCensus HandleTable::census_handles() {
+    ck::scoped_lock lk(this->lock);
+
+    HandleCensus census;
+    for (auto *slab : m_slabs) {
+      slab->for_each([&](Mapping *m) {
+        census.total++;
+#if ALASKA_ENABLE_REFCOUNT
+        if (m->get_refcount() != 0) census.nonzero_refcount++;
+#endif
+      });
+    }
+    return census;
+  }
+
+
   //////////////////////
   // Handle Slab Queue
   //////////////////////

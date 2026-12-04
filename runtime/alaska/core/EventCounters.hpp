@@ -28,7 +28,7 @@
 
 namespace alaska::events {
 
-  // The raw counters. Defined once in core/EventCounters.cpp; libalaska's
+  // The raw counters. Defined once in alaska/core/EventCounters.cpp; libalaska's
   // refcount/anchorage code links against them via libalaska_core.
   extern uint64_t g_incref_count;
   extern uint64_t g_decref_count;
@@ -37,6 +37,7 @@ namespace alaska::events {
   extern uint64_t g_objects_moved;
   extern uint64_t g_halloc_count;
   extern uint64_t g_hfree_count;
+  extern uint64_t g_mid_size_allocs;
 
   // Deferred reference counting (Levanoni-Petrank; see ThreadCache::defer_inc /
   // drain_inc). g_rc_deferred = increments appended to a per-thread log; g_rc_applied
@@ -62,6 +63,13 @@ namespace alaska::events {
   // which is tallied separately by gc_free_event).
   static inline void hfree_event(void) {
     __atomic_fetch_add(&g_hfree_count, 1, __ATOMIC_RELAXED);
+  }
+
+  // An allocation request of 4096 <= size < 0x10000: a handle on main-rc, a raw
+  // (huge allocator) pointer under dev's 4 KiB handle limit. Counted where
+  // ThreadCache::halloc decides huge vs handle, so realloc growth counts too.
+  static inline void mid_size_event(void) {
+    __atomic_fetch_add(&g_mid_size_allocs, 1, __ATOMIC_RELAXED);
   }
 
   // A reference count was incremented on a real handle.
