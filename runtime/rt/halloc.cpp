@@ -34,12 +34,14 @@ alaska::LockedThreadCache get_tc(void) { return *alaska::ThreadCache::current();
 
 
 #if ALASKA_ENABLE_REFCOUNT
-// Zero new objects, to the end of the slot. The refcount dec write-barrier reads a
-// slot's old value before overwriting it and hands it to alaska_dec_refcount, and
-// dec-on-free scans the whole slot: an as-yet-unwritten word must read as null, not
-// as a stale handle.
+// Zero new handle objects, to the end of the slot. The refcount dec write-barrier
+// reads a slot's old value before overwriting it and hands it to alaska_dec_refcount,
+// and dec-on-free scans the whole slot: an as-yet-unwritten word must read as null,
+// not as a stale handle. A raw object is left alone: the huge allocator hands out
+// fresh or MADV_DONTNEED'd pages, already zero, and touching them costs their RSS.
 static void *zeroed(void *handle) {
-  if (handle != NULL) memset(alaska::Mapping::translate(handle), 0, alaska::halloc_usable_size(handle));
+  auto *m = alaska::Mapping::from_handle_safe(handle);
+  if (m != nullptr) memset(m->get_pointer(), 0, alaska::halloc_usable_size(handle));
   return handle;
 }
 #endif
