@@ -201,6 +201,21 @@ namespace alaska {
 
     bool valid_handle(alaska::Mapping *m) const;
 
+    // valid_handle for a word from a conservative scan (dec-on-free, copy-inc,
+    // the store barriers): also rejects a mapping whose backing lies inside the
+    // table, which a free-list link would.
+    inline bool is_live_handle(alaska::Mapping *m) const {
+      if (m == nullptr) return false;
+      if (!valid_handle(m)) return false;
+      if (m->is_free()) return false;
+      uintptr_t backing = (uintptr_t)m->get_pointer();
+      if (backing == 0) return false;
+      uintptr_t base = (uintptr_t)m_table;
+      uintptr_t end = base + (uintptr_t)m_slabs.size() * slab_size;
+      if (backing >= base && backing < end) return false;
+      return true;
+    }
+
     // A teardown snapshot of how many handles the table is holding: `total` live
     // (allocated, not free) handles, and how many of those have a nonzero
     // reference count. `nonzero_refcount` is always 0 when refcounting is
