@@ -11,7 +11,7 @@ touch $ROOT/opt/enable-toolchain
 
 
 
-LLVM_VERSION=16.0.3
+LLVM_VERSION=21.1.8
 
 PREFIX_LLVM=$(realpath "$ROOT/opt/llvm")
 PREFIX_GLLVM=$(realpath "$ROOT/opt/gllvm")
@@ -61,44 +61,35 @@ fi
 
 
 
+# An opt/llvm of another version (e.g. the LLVM 16 older checkouts fetched) is
+# replaced, not kept: the build needs exactly this one.
+if [ -f "${PREFIX_LLVM}/bin/clang" ]; then
+	HAVE=$("${PREFIX_LLVM}/bin/clang" --version | sed -n 's/.*clang version \([0-9.]*\).*/\1/p' | head -n1)
+	if [ "${HAVE}" != "${LLVM_VERSION}" ]; then
+		echo "opt/llvm is LLVM ${HAVE:-unknown}, need ${LLVM_VERSION}: replacing"
+		rm -rf "${PREFIX_LLVM}"
+	fi
+fi
+
 if [ ! -f "${PREFIX_LLVM}/bin/clang" ]; then
 	mkdir -p ${PREFIX_LLVM}
 
 	LLVM_FILE=""
 
-	if [ "$(uname)" == "Linux" ]; then
-		case $(uname -m) in
-			x86_64)
-				LLVM_FILE=clang+llvm-${LLVM_VERSION}-x86_64-linux-gnu-ubuntu-22.04.tar.xz
-				;;
-			arm)
-				LLVM_FILE=clang+llvm-${LLVM_VERSION}-aarch64-linux-gnu.tar.xz
-				# LLVM_FILE=clang+llvm-16.0.3-aarch64-linux-gnu.tar.xz
-				;;
-			aarch64)
-				LLVM_FILE=clang+llvm-${LLVM_VERSION}-aarch64-linux-gnu.tar.xz
-				# LLVM_FILE=clang+llvm-16.0.3-aarch64-linux-gnu.tar.xz
-				;;
-		esac
-	fi
-
-
-	if [ "$(uname)" == "Darwin" ]; then
-		case $(uname -m) in
-			arm64)
-		LLVM_FILE=clang+llvm-${LLVM_VERSION}-arm64-apple-darwin21.0.tar.xz
-				;;
-		esac
+	# Release binaries only for x86_64 Linux; elsewhere we build from source.
+	if [ "$(uname)" == "Linux" ] && [ "$(uname -m)" == "x86_64" ]; then
+		LLVM_FILE=LLVM-${LLVM_VERSION}-Linux-X64.tar.xz
 	fi
 
 	# LLVM_FILE=""
 
 	if [ "${LLVM_FILE}" != "" ]; then
 
-		if [ ! -f llvm.tar.xz ]; then
-			wget -O llvm.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/$LLVM_FILE
+		if [ ! -f llvm-${LLVM_VERSION}.tar.xz ]; then
+			wget -O llvm-${LLVM_VERSION}.tar.xz.part https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/$LLVM_FILE \
+				&& mv llvm-${LLVM_VERSION}.tar.xz.part llvm-${LLVM_VERSION}.tar.xz
 		fi
-		tar xvf llvm.tar.xz --strip-components=1 -C ${PREFIX_LLVM}
+		tar xf llvm-${LLVM_VERSION}.tar.xz --strip-components=1 -C ${PREFIX_LLVM}
 
 	else
 		echo "We have to compile LLVM from source on your platform..."
@@ -113,7 +104,8 @@ if [ ! -f "${PREFIX_LLVM}/bin/clang" ]; then
 				cmake ../llvm -G Ninja                                    \
 					-DCMAKE_INSTALL_PREFIX=${PREFIX_LLVM}                        \
 					-DCMAKE_BUILD_TYPE=Release                              \
-					-DLLVM_ENABLE_PROJECTS="clang;clang-tools-extra;openmp;compiler-rt" \
+					-DLLVM_ENABLE_PROJECTS="clang;clang-tools-extra;lld"      \
+					-DLLVM_ENABLE_RUNTIMES="openmp;compiler-rt"             \
 					-DLLVM_TARGETS_TO_BUILD="X86;AArch64;RISCV"
 					# -DLLVM_ENABLE_LLD=True
 
@@ -126,7 +118,7 @@ if [ ! -f "${PREFIX_LLVM}/bin/clang" ]; then
 	# archive (~900 MB) and, for a source build, the source and build trees. Kept
 	# when the install failed, so a re-run can pick up from them.
 	if [ -f "${PREFIX_LLVM}/bin/clang" ]; then
-		rm -rf llvm.tar.xz llvm-project-${LLVM_VERSION}.src
+		rm -rf llvm.tar.xz llvm-${LLVM_VERSION}.tar.xz* llvm-project-${LLVM_VERSION}.src
 	fi
 
 
