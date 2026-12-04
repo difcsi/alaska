@@ -29,6 +29,10 @@ extern void *alaska_hrealloc(void *handle, size_t sz);
 // Free a given handle. Is a no-op if ptr=null
 extern void alaska_hfree(void *ptr);
 
+// Free a handle's object now: the genuine backing free that alaska_hfree wraps,
+// for callers that must not be caught by an interposed alaska_hfree.
+extern void alaska_hfree_now(void *ptr);
+
 extern size_t alaska_usable_size(void *ptr);
 
 // "Go do something in the runtime", whatever that means in the active service.
@@ -66,6 +70,51 @@ void alaska_mark_for_fault_TEST(void *ptr);
 void alaska_gc_present_clear(void);
 void alaska_gc_present_mark(void *handle);
 int  alaska_gc_present_test(void *handle);
+// How many present_mark calls have hit a handle so far (diagnostic).
+unsigned long alaska_gc_present_mark_count(void);
+
+// Translate a handle to its backing pointer (with the handle's offset); returns
+// any non-handle unchanged. Writes through the result have no store barrier.
+extern void *alaska_translate(void *ptr);
+
+// Pin a handle so its object is not moved; no-ops (and 0) on non-handles.
+void alaska_pin(void *ptr);
+void alaska_unpin(void *ptr);
+int alaska_is_pinned(void *ptr);
+
+// Reference counting. Compiled out unless ALASKA_ENABLE_REFCOUNT is defined (set
+// by the toolchain via `alaska-config` when the runtime was built with it on).
+#if ALASKA_ENABLE_REFCOUNT
+
+// Called by the compiler's refcount passes. Both ignore anything that is not a
+// live handle.
+void alaska_inc_refcount(void *ptr);
+void alaska_dec_refcount(void *ptr);
+
+// The refcount of a handle, or 0 if ptr is NULL or not a handle.
+unsigned long alaska_get_refcount(void *ptr);
+
+int alaska_is_handle(void *ptr);
+
+// Decrement every live handle an object holds (dec-on-free). Off with
+// ALASKA_NO_FREE_DEC.
+void alaska_hfree_dec_children(void *ptr);
+// Increment every live handle in [base, base + bytes) after a byte copy
+// (copy-inc). Off with ALASKA_NO_COPY_INC.
+void alaska_inc_handles_in_range(void *base, size_t bytes);
+
+// The zero-refcount (nullcount) set.
+int alaska_nullcount_map_size();
+void alaska_nullcount_map_foreach(void (*fn)(void *ptr));
+// Copy the set into `out` (capacity `cap`); returns the total number of entries,
+// which may exceed `cap`, signalling the caller to grow the buffer and retry.
+size_t alaska_nullcount_snapshot(void **out, size_t cap);
+// Drop a handle from the set.
+void alaska_nullcount_forget(void *ptr);
+// Add a handle to the set.
+void alaska_nullcount_add(void *ptr);
+
+#endif  // ALASKA_ENABLE_REFCOUNT
 
 
 

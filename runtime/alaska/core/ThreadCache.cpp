@@ -29,6 +29,17 @@
 extern "C" void __libc_free(void *ptr);
 extern "C" void *__libc_realloc(void *ptr, size_t size);
 
+// The refcount runtime is in rt/refcount.cpp, only in libalaska -- the reverse of
+// the core->rt dependency -- so these are weak and every call is address-guarded.
+// Drop a freed handle from the zero-refcount nullcount set.
+extern "C" void alaska_nullcount_forget(void *handle) __attribute__((weak));
+#if ALASKA_ENABLE_REFCOUNT
+// Drop the references an object held, on free. A no-op if ALASKA_NO_FREE_DEC is set.
+extern "C" void alaska_hfree_dec_children(void *handle) __attribute__((weak));
+// The decrement barrier: drain_deferred replays the decs recorded at enqueue.
+extern "C" void alaska_dec_refcount(void *handle) __attribute__((weak));
+#endif
+
 
 namespace alaska {
 
@@ -355,6 +366,10 @@ namespace alaska {
       auto *header = this->allocate_object_unmapped(new_size, *m);
       if (unlikely(header == nullptr)) return nullptr;
       memcpy(header->data(), old_data, copy_size);
+#if ALASKA_ENABLE_REFCOUNT
+      // dec-on-free scans the whole slot: no stale handle past the copy.
+      memset((char *)header->data() + copy_size, 0, header->object_size() - copy_size);
+#endif
       m->set_pointer(header->data());
       this->free_object(*m, old_data);
       return handle;
@@ -366,6 +381,10 @@ namespace alaska {
     if (unlikely(new_handle == nullptr)) return nullptr;
 
     handle_memcpy(new_handle, handle, copy_size);
+#if ALASKA_ENABLE_REFCOUNT
+    memset((char *)alaska::Mapping::translate(new_handle) + copy_size, 0,
+           this->get_size(new_handle) - copy_size);
+#endif
 
     this->hfree(handle);
 
@@ -408,6 +427,21 @@ namespace alaska {
     }
 
     auto *handle_slab = FTR_EXPR("GetSlab", this->runtime.handle_table.get_slab(m));
+#if ALASKA_ENABLE_REFCOUNT
+    if (unlikely(m->get_refcount() > 1)) {
+      alaska::printf("Warning: Freeing handle %p with a > 1 refcount %lu\n", handle,
+                     m->get_refcount());
+    }
+#endif
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    // Drop this handle from the cycle collector before its slot can be recycled,
+    // so a later collection never traces a stale/reused mapping.
+    this->runtime.cycle_collector.forget(m);
+    // Likewise drop it from the zero-refcount nullcount set: a reused slot must not
+    // inherit a stale "on nullcount" entry and be wrongly reclaimed. Gated on the
+    // per-Mapping hint.
+    if (m->is_on_nullcount() && &alaska_nullcount_forget) alaska_nullcount_forget(handle);
+#endif
 #ifdef ALASKA_SWAP_SUPPORT
     if (unlikely(m->is_swapped_out())) {
       auto *swap = runtime.get_swap_space();
@@ -429,6 +463,79 @@ namespace alaska {
     handle_slab->free(m);
     return;
   }
+
+#if ALASKA_ENABLE_REFCOUNT
+  // Backpressure caps for deferred dec-on-free (see defer_free): how long freed
+  // memory and handle slots may sit undrained.
+  static constexpr size_t kDeferredMaxCount = 8192;
+  static constexpr size_t kDeferredMaxBytes = 8 * 1024 * 1024;  // 8 MiB queued objects
+
+  // Queue a program-freed handle: decide now, while the object is still coherent and
+  // no allocation has reused a just-freed sibling's slot, which of its words to
+  // decrement. A child freed earlier in this burst is still queued (its slot
+  // reserved), so it reads back live and is recorded; the whole queue drains at
+  // once, so a recorded child cannot be recycled before its dec is replayed.
+  //
+  // The handle leaves the GC's view now, as ThreadCache::hfree would take it out:
+  // otherwise a queued handle at refcount 0 lingers in the nullcount set and is
+  // reclaimed while it still sits in our queue -> double free.
+  void ThreadCache::defer_free(void *handle) {
+    alaska::Mapping *m = alaska::Mapping::from_handle_safe(handle);
+
+    // dev-rc: a raw object is never queued (it can be huge); its children are
+    // dropped and it is freed now.
+    if (unlikely(m == nullptr)) {
+      if (&alaska_hfree_dec_children) alaska_hfree_dec_children(handle);
+      this->hfree(handle);
+      return;
+    }
+    // Lenient skip for an already-freed handle. (Double free of a not-yet-drained
+    // handle is UB, as for malloc; this only catches the easy is_free() case.)
+    if (unlikely(m->is_free())) return;
+
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    this->runtime.cycle_collector.forget(m);
+    if (m->is_on_nullcount() && &alaska_nullcount_forget) alaska_nullcount_forget(handle);
+#endif
+
+    size_t size = this->get_size(handle);
+    void **words = (void **)m->get_pointer();
+    if (words != nullptr) {
+      size_t n = size / sizeof(void *);
+      for (size_t i = 0; i < n; i++) {
+        void *w = words[i];
+        if (w == nullptr) continue;
+        alaska::Mapping *cm = alaska::Mapping::from_handle_safe(w);
+        if (this->runtime.handle_table.is_live_handle(cm)) deferred_child_decs.push(w);
+      }
+    }
+
+    deferred_frees.push(handle);
+    deferred_bytes += size;
+
+    // Backpressure: past either cap, drain this thread's whole queue now.
+    if ((size_t)deferred_frees.size() >= kDeferredMaxCount || deferred_bytes >= kDeferredMaxBytes)
+      this->drain_deferred();
+  }
+
+  // Replay the child decrements recorded at enqueue, then free every queued handle.
+  // Decrement BEFORE freeing: a recorded child may itself be queued, and recycling
+  // its slot first would make its dec a free-list-link CAS. Skips a handle already
+  // freed elsewhere.
+  void ThreadCache::drain_deferred(void) {
+    for (auto *c : deferred_child_decs) {
+      if (&alaska_dec_refcount) alaska_dec_refcount(c);
+    }
+    deferred_child_decs.clear_with_capacity();
+    for (auto *h : deferred_frees) {
+      alaska::Mapping *m = alaska::Mapping::from_handle_safe(h);
+      if (m != nullptr && m->is_free()) continue;
+      this->hfree(h);
+    }
+    deferred_frees.clear_with_capacity();
+    deferred_bytes = 0;
+  }
+#endif
 
   // #define STUB_ALLOCATES_HANDLES
 
