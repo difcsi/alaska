@@ -11,15 +11,15 @@
 #endif
 
 int main() {
-  int *x = (int *)alaska_halloc(sizeof(int));
+  volatile int *x = (int *)alaska_halloc(sizeof(int));
   printf("&x=0x%zx, refcount=%lu\n", (uintptr_t)x, SANITY_REFCOUNT(x));
 
   printf("Important bit\n");
   int** y = alaska_halloc(sizeof(int*));
   printf("alloc'd\n");
-  *y = x;
+  *y = (int *)x;
   int* z;
-  z = x;
+  z = (int *)x;
   printf("Created alias y -> x\n");
   printf("y=%p, *y=%p\n", (void*)y, (void*)*y);  // Force compiler to keep the store
   // z is an int* alias of x, so *z is an int -- print it as one. Casting *z to
