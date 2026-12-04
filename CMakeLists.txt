@@ -616,7 +616,7 @@ add_custom_target(refcount-huge-children
 
 # unit: run the compiler unit-test suite via tools/unittest.py
 add_custom_target(unit
-  COMMAND ${CMAKE_SOURCE_DIR}/tools/unittest.py
+  COMMAND ${CMAKE_SOURCE_DIR}/tools/unittest.py --prefix ${CMAKE_INSTALL_PREFIX} --llvm ${LLVM_TOOLS_BINARY_DIR}
   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
   COMMENT "Running compiler unit tests"
 )
