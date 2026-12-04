@@ -39,13 +39,27 @@ namespace alaska {
 
 
 
+  // A free mapping links to the next one through its own word: set_next sets the
+  // invl bit, so is_free() holds for every mapping on a slab's free list.
+  struct MappingFreeListBlock {
+    alaska::Mapping m;
+
+    inline void setNext(MappingFreeListBlock *n) { m.set_next((alaska::Mapping *)n); }
+    inline MappingFreeListBlock *getNext(void) { return (MappingFreeListBlock *)m.get_next(); }
+
+    inline void markFreed(void) {}
+    inline void markAllocated(void) {}
+  };
+
+
+
   // A handle slab is a slice of the handle table that is used to allocate
   // mappings. It is a fixed size, and no two threads will allocate from the
   // same slab at the same time.
   struct HandleSlab final : public alaska::OwnedBy<alaska::ThreadCache>,
                             public alaska::PersistentAllocation {
    private:
-    alaska::ShardedFreeList<DefaultFreeListBlock> free_list;  // A free list for tracking releases
+    alaska::ShardedFreeList<MappingFreeListBlock> free_list;  // A free list for tracking releases
     alaska::Mapping *start;
     alaska::Mapping *end;
     alaska::Mapping *next_free;  // Bump allocator.
@@ -92,7 +106,7 @@ namespace alaska {
       // callback. There is an edge case with the first entry in the
       // table, but that is easy enough to special case.
       for (alaska::Mapping *m = start; m < end; m++) {
-        if (not m->is_free()) fn(m);
+        if (allocated(m)) fn(m);
       }
     }
 
@@ -102,12 +116,9 @@ namespace alaska {
       return (m >= start && m < end);
     }
 
+    // A never-allocated mapping is all zero: not invl, but no pointer either.
     bool allocated(alaska::Mapping *m) const {
-      void *ptr = m->get_pointer();
-      if (contains((alaska::Mapping *)ptr)) {
-        return false;
-      }
-      return !m->is_free();
+      return !m->is_free() && m->get_pointer() != nullptr;
     }
 
 

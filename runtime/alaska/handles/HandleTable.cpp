@@ -176,8 +176,11 @@ namespace alaska {
 
 
   bool HandleTable::valid_handle(Mapping *m) const {
+    // A word decoded by from_handle can land misaligned inside the table, and
+    // set_pinned's atomic OR on it would spill into the neighbouring mapping.
+    if ((uintptr_t)m & (sizeof(alaska::Mapping) - 1)) return false;
     auto idx = mapping_slab_idx(m);
-    if (idx > (slabidx_t)m_slabs.size()) {
+    if (idx >= (slabidx_t)m_slabs.size()) {
       return false;
     }
 
@@ -338,10 +341,11 @@ namespace alaska {
     if (m == nullptr || m > last_mapping) return false;
     // if m is not aligned to 8 (any of the low 3 bits are set to 1), skip it.
     if (not IS_WORD_ALIGNED(m)) return false;
-    // If it is free, skip it.
+    // If it is free (or was never allocated), skip it.
     if (m->is_free()) return false;
 
     data = m->get_pointer();
+    if (data == nullptr) return false;
     // okay, check the page is valid.
     if (!alaska::Heap::get_page(data)) {
       return false;
