@@ -382,8 +382,9 @@ namespace alaska {
 
     handle_memcpy(new_handle, handle, copy_size);
 #if ALASKA_ENABLE_REFCOUNT
-    memset((char *)alaska::Mapping::translate(new_handle) + copy_size, 0,
-           this->get_size(new_handle) - copy_size);
+    // Only a handle object needs it: raw memory is handed out zero.
+    if (auto *nm = alaska::Mapping::from_handle_safe(new_handle))
+      memset((char *)nm->get_pointer() + copy_size, 0, this->get_size(new_handle) - copy_size);
 #endif
 
     this->hfree(handle);

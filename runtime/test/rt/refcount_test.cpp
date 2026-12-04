@@ -133,6 +133,25 @@ TEST(Refcount, DecChildrenOfARawObject) {
   alaska_hfree(a);
 }
 
+TEST(Refcount, RecycledRawObjectIsZero) {
+  // dec-on-free scans a raw object too: one handed out again must not hold the
+  // last owner's words. (Dev's huge allocator gives fresh or MADV_DONTNEED'd pages.)
+  constexpr size_t size = 8192;
+  void *p = alaska_halloc(size);
+  void **w = (void **)p;
+  size_t n = alaska_usable_size(p) / sizeof(void *);
+  for (size_t k = 0; k < n; k++) w[k] = (void *)0x8000000200000000UL;  // looks like a handle
+  alaska_hfree(p);
+  void *q = alaska_halloc(size);
+  EXPECT_EQ(q, p);  // the same run, recycled
+  w = (void **)q;
+  size_t dirty = 0;
+  for (size_t k = 0; k < alaska_usable_size(q) / sizeof(void *); k++)
+    if (w[k] != nullptr) dirty++;
+  EXPECT_EQ(dirty, 0ul);
+  alaska_hfree(q);
+}
+
 TEST(Refcount, DeferredFreeDecsChildrenAtTheDrain) {
   void *a = alaska_halloc(16);
   void *parent = alaska_halloc(2 * sizeof(void *));
