@@ -207,6 +207,8 @@ namespace alaska {
     // table, which a free-list link would.
     inline bool is_live_handle(alaska::Mapping *m) const {
       if (m == nullptr) return false;
+      // Slot 0 of a slab holds its HandleSlab pointer (INT64_MIN decodes to slab 0's).
+      if (((uintptr_t)m & (slab_size - 1)) == 0) return false;
       if (!valid_handle(m)) return false;
       if (m->is_free()) return false;
       uintptr_t backing = (uintptr_t)m->get_pointer();
