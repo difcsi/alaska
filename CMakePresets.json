@@ -18,6 +18,8 @@
         "CMAKE_C_COMPILER": "${sourceDir}/opt/llvm/bin/clang",
         "CMAKE_CXX_COMPILER": "${sourceDir}/opt/llvm/bin/clang++",
         "LLVM_DIR": "${sourceDir}/opt/llvm/lib/cmake/llvm",
+        "CMAKE_C_FLAGS": "-fuse-ld=lld -Wno-unused-command-line-argument",
+        "CMAKE_CXX_FLAGS": "-fuse-ld=lld -Wno-unused-command-line-argument",
         "ALASKA_ENABLE_TESTING": "OFF",
         "ALASKA_CONFIG": "${sourceDir}/configs/config.alaska.cmake"
       }

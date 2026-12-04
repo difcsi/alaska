@@ -3,8 +3,16 @@
 
 set(WARNINGS "-Wall -Werror -Wno-multichar -Wno-unused -Wno-unused-function -Wno-attributes ")
 
+# The check links with CMAKE_<LANG>_FLAGS (the presets' -fuse-ld=lld) only
+# under CMP0138, new in CMake 3.24.
+if(POLICY CMP0138)
+  cmake_policy(SET CMP0138 NEW)
+endif()
 include(CheckIPOSupported)
-check_ipo_supported()  # Fails if unsupported
+check_ipo_supported(RESULT lto_ok OUTPUT lto_error)
+if(NOT lto_ok)
+  message(FATAL_ERROR "LTO needs a bitcode-aware linker: install lld (opt/llvm/bin/ld.lld) or run tools/build_deps.sh\n${lto_error}")
+endif()
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
 
 # Compile the runtime with some special flags
