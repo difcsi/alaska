@@ -45,7 +45,7 @@ def run_test(path):
     out = subprocess.run(f'local/bin/clang -O0 -emit-llvm -c -o {odir}/in.bc {path}', shell=True, capture_output=True)
     # print(out)
     if out.returncode != 0:
-        return (path, False)
+        return (path, False, time.time_ns() - start)
     os.system(f'cp {odir}/in.bc {odir}/out.bc')
     os.system(f'local/bin/llvm-dis {odir}/in.bc')
 
@@ -100,5 +100,8 @@ try:
             print("Slowest 10 tests:")
             for test, time in times[0:10]:
                 print(f'{time:5}ms: {test}')
-except:
-    pass
+except KeyboardInterrupt:
+    sys.exit(1)
+
+if fails > 0:
+    sys.exit(1)
