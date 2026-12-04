@@ -1,0 +1,60 @@
+.DEFAULT_GOAL := redis
+.PHONY: redis compilation
+
+PATCHES := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))../benchmarks/patches
+
+src:
+	git clone https://github.com/redis/redis.git --recursive src
+	cp $(PATCHES)/redis/src/threads_mngr.c src/src/threads_mngr.c
+
+src-ad:
+	git clone https://github.com/redis/redis.git --recursive src-ad
+
+compilation:
+	$(MAKE) -C src USE_JEMALLOC=no CC=gclang OPTIMIZATION=-O0 "CFLAGS=-gdwarf-4 -Wno-strict-prototypes $(shell alaska-config --cflags)" "LDFLAGS=$(shell alaska-config --ldflags)" redis-server
+
+bin/redis-server.bc: | src compilation
+	@mkdir -p bin
+	@echo " EX redis-server"
+	@get-bc -b -o bin/redis-server.bc src/src/redis-server
+	@llvm-dis bin/redis-server.bc
+
+
+
+bin/redis-server-alaska: bin/redis-server.bc
+	cp bin/redis-server.bc bin/alaska.bc
+	opt -strip-debug bin/alaska.bc -o bin/alaska.bc
+	opt -O3 bin/alaska.bc -o bin/alaska.bc
+	alaska-transform bin/alaska.bc -o bin/alaska-transformed.bc
+	llc -O3 bin/alaska-transformed.bc --relocation-model=pic --filetype=obj -o bin/alaska.o
+	clang bin/alaska.o $(shell alaska-config --ldflags --cflags | tr ' ' '\n' | grep -v '\.bc$$' | tr '\n' ' ') src/deps/fast_float/libfast_float.a -lm -ldl -lsystemd -o bin/redis-server-alaska
+
+
+bin/redis-server-ad: | src-ad
+	make -C src-ad MALLOC=jemalloc
+	cp src-ad/src/redis-server bin/redis-server-ad
+
+
+bin/redis-server-baseline: bin/redis-server.bc
+	cp bin/redis-server.bc bin/baseline.bc
+	opt -strip-debug bin/baseline.bc -o bin/baseline.bc
+	opt -O3 bin/baseline.bc -o bin/baseline.bc
+	alaska-transform --baseline bin/baseline.bc -o bin/baseline-transformed.bc
+	llc -O3 bin/baseline-transformed.bc --relocation-model=pic --filetype=obj -o bin/baseline.o
+	clang bin/baseline.o $(shell alaska-config --ldflags --cflags | tr ' ' '\n' | grep -v '\.bc$$' | tr '\n' ' ') src/deps/fast_float/libfast_float.a -lm -ldl -lsystemd -o bin/redis-server-baseline
+
+
+
+mesh:
+	git clone --recursive https://github.com/plasma-umass/Mesh.git mesh
+
+mesh/bazel-build/src/libmesh.so: mesh
+	make -C mesh
+
+redis: bin/redis-server-baseline bin/redis-server-alaska bin/redis-server-ad mesh/bazel-build/src/libmesh.so
+
+clean:
+	rm -rf bin mesh src src-ad
+
+
+FORCE:

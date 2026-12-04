@@ -6,6 +6,12 @@
 #include <stdlib.h>
 #include <alaska.h>
 
+#undef strstr
+#undef strpbrk
+#undef strchr
+#undef strrchr
+#undef memchr
+
 #define SS (sizeof(size_t))
 #define ALIGN (sizeof(size_t))
 #define ONES ((size_t)-1 / UCHAR_MAX)
@@ -253,4 +259,19 @@ static void __attribute__((constructor)) alaska_init(void) {
   cfg.code_end = (uintptr_t)__alaska_text_end;
   cfg.stackmap = &__LLVM_StackMaps;
   alaska_blob_init(&cfg);
+}
+
+// The other half: this module is being unloaded (dlclose, or the end of the
+// process), so the runtime must stop patching safepoints in it. Weak, so that a
+// module built with this stub still runs against a runtime from before
+// alaska_blob_fini existed.
+extern void alaska_blob_fini(struct alaska_blob_config *cfg) __attribute__((weak));
+
+static void __attribute__((destructor)) alaska_fini(void) {
+  if (!alaska_blob_fini) return;
+  struct alaska_blob_config cfg;
+  cfg.code_start = (uintptr_t)__alaska_text_start;
+  cfg.code_end = (uintptr_t)__alaska_text_end;
+  cfg.stackmap = &__LLVM_StackMaps;
+  alaska_blob_fini(&cfg);
 }
