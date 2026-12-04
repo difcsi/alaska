@@ -82,9 +82,9 @@ endif()
 
 # dev-rc: a switch whose code is not ported yet is built as off (-D<OPT>=0),
 # whatever was asked for. Each port task deletes its line below.
-function(alaska_unported OPT)
+function(alaska_unported OPT TASK)
   if(${OPT})
-    message(WARNING "${OPT} was requested but is not ported to this runtime yet: building with it off")
+    message(WARNING "${OPT} is forced off until it is ported (dev-rc Task ${TASK}); pass -D${OPT}=OFF to silence")
   endif()
   get_directory_property(_defs COMPILE_DEFINITIONS)
   list(REMOVE_ITEM _defs "${OPT}=1")
@@ -92,13 +92,13 @@ function(alaska_unported OPT)
   set_directory_properties(PROPERTIES COMPILE_DEFINITIONS "${_defs}")
   set(${OPT} OFF PARENT_SCOPE)
 endfunction()
-alaska_unported(ALASKA_ENABLE_REFCOUNT)          # dev-rc: unported — ALASKA_ENABLE_REFCOUNT is forced off until Task 7
-alaska_unported(ALASKA_ENABLE_CYCLE_COLLECTION)  # dev-rc: unported — ALASKA_ENABLE_CYCLE_COLLECTION is forced off until Task 8
-alaska_unported(ALASKA_ENABLE_DEFER_RC)          # dev-rc: unported — ALASKA_ENABLE_DEFER_RC is forced off until Task 9
-alaska_unported(ALASKA_ENABLE_REUSE_CACHE)       # dev-rc: unported — ALASKA_ENABLE_REUSE_CACHE is forced off until Task 9
-alaska_unported(ALASKA_ENABLE_ANCHORAGE)         # dev-rc: unported — ALASKA_ENABLE_ANCHORAGE is forced off until Task 10
-alaska_unported(ALASKA_ENABLE_EVENT_COUNTERS)    # dev-rc: unported — ALASKA_ENABLE_EVENT_COUNTERS is forced off until Task 6
-alaska_unported(ALASKA_ENABLE_CACHE_PROBE)       # dev-rc: unported — ALASKA_ENABLE_CACHE_PROBE is forced off until Task 6
+alaska_unported(ALASKA_ENABLE_REFCOUNT 7)         # dev-rc: unported — ALASKA_ENABLE_REFCOUNT is forced off until Task 7
+alaska_unported(ALASKA_ENABLE_CYCLE_COLLECTION 8) # dev-rc: unported — ALASKA_ENABLE_CYCLE_COLLECTION is forced off until Task 8
+alaska_unported(ALASKA_ENABLE_DEFER_RC 9)         # dev-rc: unported — ALASKA_ENABLE_DEFER_RC is forced off until Task 9
+alaska_unported(ALASKA_ENABLE_REUSE_CACHE 9)      # dev-rc: unported — ALASKA_ENABLE_REUSE_CACHE is forced off until Task 9
+alaska_unported(ALASKA_ENABLE_ANCHORAGE 10)       # dev-rc: unported — ALASKA_ENABLE_ANCHORAGE is forced off until Task 10
+alaska_unported(ALASKA_ENABLE_EVENT_COUNTERS 6)   # dev-rc: unported — ALASKA_ENABLE_EVENT_COUNTERS is forced off until Task 6
+alaska_unported(ALASKA_ENABLE_CACHE_PROBE 6)      # dev-rc: unported — ALASKA_ENABLE_CACHE_PROBE is forced off until Task 6
 
 # A service config (configs/config.<service>.cmake, picked by the preset via
 # -DALASKA_CONFIG=...) may override ALASKA_SIZE_BITS, so its -D is emitted once,
