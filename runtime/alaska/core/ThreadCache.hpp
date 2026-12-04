@@ -18,6 +18,7 @@
 #include <alaska/handles/ObjectHeader.hpp>
 #include <alaska/alaska.hpp>
 #include "ck/lock.h"
+#include <ck/vec.h>
 #include <alaska/util/RateCounter.hpp>
 
 
@@ -138,12 +139,27 @@ namespace alaska {
     int get_id(void) const { return this->id; }
     size_t get_size(void *handle);
 
+#if ALASKA_ENABLE_REFCOUNT
+    // Deferred dec-on-free. alaska_hfree_now queues a handle here (defer_free),
+    // recording the live handles it holds, instead of paying the dec-on-free scan
+    // and the free on its hot path; drain_deferred replays those decrements and
+    // frees the queue. Only this thread and a world-stopped barrier touch it.
+    void defer_free(void *handle);
+    void drain_deferred(void);
+#endif
+
 
     static ThreadCache *current() noexcept;
 
     void dump_info(FILE *f);
 
    private:
+#if ALASKA_ENABLE_REFCOUNT
+    ck::vec<void *> deferred_frees;        // handles queued by defer_free
+    ck::vec<void *> deferred_child_decs;   // the live children they held at enqueue
+    size_t deferred_bytes = 0;             // object bytes held by deferred_frees
+#endif
+
     alaska::Mapping *reverse_lookup(void *heap_ptr);
 
     void maybe_collect(size_t size);

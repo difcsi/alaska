@@ -78,7 +78,10 @@ namespace alaska {
     alaska::HtlbCache<8, 4> htlb_cache;
 
     // Return the singleton instance of the Runtime if it has been allocated. Abort otherwise.
-    static Runtime &get();
+    // Exported from libalaska despite the core's hidden visibility: the refcount
+    // store barriers in the translate bitcode (rt/translate.cpp) call it from
+    // every compiled module.
+    ALASKA_EXPORT static Runtime &get();
     static Runtime *get_ptr();
 
     Runtime(alaska::Configuration config = {});

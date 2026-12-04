@@ -21,6 +21,7 @@
 #include <ck/set.h>
 #include <alaska/core/Runtime.hpp>
 #include <alaska/core/ThreadCache.hpp>
+#include <alaska/core/EventCounters.hpp>
 #include <alaska.h>
 #include <errno.h>
 #include <stdlib.h>
@@ -32,9 +33,23 @@ alaska::LockedThreadCache get_tc(void) { return *alaska::ThreadCache::current();
 
 
 
+#if ALASKA_ENABLE_REFCOUNT
+// Zero new objects, to the end of the slot. The refcount dec write-barrier reads a
+// slot's old value before overwriting it and hands it to alaska_dec_refcount, and
+// dec-on-free scans the whole slot: an as-yet-unwritten word must read as null, not
+// as a stale handle.
+static void *zeroed(void *handle) {
+  if (handle != NULL) memset(alaska::Mapping::translate(handle), 0, alaska::halloc_usable_size(handle));
+  return handle;
+}
+#endif
+
 void *alaska_halloc(size_t sz) noexcept {
 #ifdef MALLOC_BYPASS
   return ::malloc(sz);
+#endif
+#if ALASKA_ENABLE_REFCOUNT
+  return zeroed(alaska::halloc(sz));
 #endif
   return alaska::halloc(sz);
 }
@@ -42,6 +57,9 @@ void *alaska_halloc(size_t sz) noexcept {
 void *alaska_hcalloc(size_t nmemb, size_t size) {
 #ifdef MALLOC_BYPASS
   return ::calloc(nmemb, size);
+#endif
+#if ALASKA_ENABLE_REFCOUNT
+  return zeroed(alaska::halloc(nmemb * size));
 #endif
   return alaska::hcalloc(nmemb, size);
 }
@@ -51,17 +69,51 @@ void *alaska_hrealloc(void *handle, size_t new_size) {
 #ifdef MALLOC_BYPASS
   return ::realloc(handle, new_size);
 #endif
+  // realloc(handle, 0) is free(handle), with the children dropped as on free.
+  if (handle != NULL && new_size == 0) {
+    alaska_hfree_now(handle);
+    return NULL;
+  }
   return alaska::hrealloc(handle, new_size);
 }
 
 
 
-void alaska_hfree(void *ptr) {
+// The genuine backing free, which alaska_hfree wraps.
+void alaska_hfree_now(void *ptr) {
 #ifdef MALLOC_BYPASS
   return ::free(ptr);
 #endif
-  return alaska::hfree(ptr);
+  if (unlikely(ptr == NULL)) return;
+
+#if ALASKA_ENABLE_REFCOUNT
+  // Deferred dec-on-free is the default: queue the handle, with the live children
+  // it holds, instead of scanning and freeing it on this hot path (see
+  // ThreadCache::defer_free). Opt out with ALASKA_NO_FREE_DEC_DEFER=1 (run the scan
+  // inline instead) or disable dec-on-free entirely with ALASKA_NO_FREE_DEC=1.
+  static int defer = -1;
+  if (defer < 0) {
+    bool free_dec_on = (getenv("ALASKA_NO_FREE_DEC") == nullptr);
+    bool defer_off = (getenv("ALASKA_NO_FREE_DEC_DEFER") != nullptr);
+    defer = (free_dec_on && !defer_off) ? 1 : 0;
+  }
+  if (defer) {
+#if ALASKA_ENABLE_EVENT_COUNTERS
+    alaska::events::hfree_event();
+#endif
+    alaska::ThreadCache::current()->defer_free(ptr);
+    return;
+  }
+
+  // Inline path: drop the references this object held while it is still readable.
+  // A no-op if ALASKA_NO_FREE_DEC=1.
+  alaska_hfree_dec_children(ptr);
+#endif
+
+  alaska::hfree(ptr);
 }
+
+void alaska_hfree(void *ptr) { alaska_hfree_now(ptr); }
 
 
 

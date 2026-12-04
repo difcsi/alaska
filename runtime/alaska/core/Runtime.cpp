@@ -121,6 +121,10 @@ namespace alaska {
 
   void Runtime::del_threadcache(ThreadCache *tc) {
     tcs_lock.lock();
+#if ALASKA_ENABLE_REFCOUNT
+    // A dying thread never drains its deferred frees again: do it now, or they leak.
+    tc->drain_deferred();
+#endif
     tcs.remove(tc);
     delete tc;
     tcs_lock.unlock();

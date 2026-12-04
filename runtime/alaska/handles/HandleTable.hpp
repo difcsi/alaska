@@ -199,7 +199,8 @@ namespace alaska {
     auto slab_count() const { return m_slabs.size(); }
     auto capacity() const { return m_capacity; }
 
-    bool valid_handle(alaska::Mapping *m) const;
+    // Exported like Runtime::get: the store barriers reach it via is_live_handle.
+    ALASKA_EXPORT bool valid_handle(alaska::Mapping *m) const;
 
     // valid_handle for a word from a conservative scan (dec-on-free, copy-inc,
     // the store barriers): also rejects a mapping whose backing lies inside the
