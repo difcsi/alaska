@@ -217,12 +217,15 @@ namespace alaska {
     return nullptr;
   }
 
-  // Clear the bitmap bits for this run and release the physical pages back to the OS.
+  // Release the physical pages back to the OS, then clear the bitmap bits for this run.
   // The virtual mapping remains so the pages can be reused without another mmap.
   void HugeAllocator::free_page_run(void *ptr, size_t total) {
     size_t offset = (char *)ptr - (char *)region_base;
     size_t start_page = offset / PAGE_SIZE;
     size_t pages = total / PAGE_SIZE;
+
+    // Zero the run while it is still marked in use: it must not be allocatable before.
+    madvise(ptr, total, MADV_DONTNEED);
 
     lock.lock();
 
@@ -237,8 +240,6 @@ namespace alaska {
     }
 
     lock.unlock();
-
-    madvise(ptr, total, MADV_DONTNEED);
   }
 
   // --- Direct mmap ---
