@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 #include <alaska/heaps/HugeAllocator.hpp>
 #include <string.h>
+#include <atomic>
+#include <chrono>
 #include <thread>
 #include <vector>
 
@@ -191,4 +193,34 @@ TEST_F(HugeAllocatorTest, ThreadedAllocFree) {
   for (auto &t : threads) {
     t.join();
   }
+}
+
+// A freed run must read as zero and keep its new owner's writes: no reuse before the madvise.
+TEST_F(HugeAllocatorTest, FreedRunIsZeroedBeforeReuse) {
+  constexpr int num_threads = 4;
+  constexpr size_t size = 128 * 1024;
+  std::atomic<bool> bad{false};
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+
+  auto worker = [&](int id) {
+    uint8_t pat = 0x10 + id;
+    while (std::chrono::steady_clock::now() < deadline && !bad) {
+      uint8_t *p = (uint8_t *)allocator.alloc(size);
+      if (p == nullptr) { bad = true; return; }
+      for (size_t i = 0; i < size; i += 64) {
+        if (p[i] != 0) { bad = true; break; }
+      }
+      memset(p, pat, size);
+      std::this_thread::yield();
+      for (size_t i = 0; i < size; i += 64) {
+        if (p[i] != pat) { bad = true; break; }
+      }
+      allocator.free(p);
+    }
+  };
+
+  std::vector<std::thread> threads;
+  for (int i = 0; i < num_threads; i++) threads.emplace_back(worker, i);
+  for (auto &t : threads) t.join();
+  EXPECT_FALSE(bad);
 }
