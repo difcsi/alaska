@@ -28,6 +28,7 @@ namespace alaska {
   static Runtime *g_runtime = nullptr;
   static volatile bool runtime_initialized = false;
 
+#ifdef ALASKA_SWAP_SUPPORT
   static ck::box<alaska::disk::BufferPool> make_swap_pool(const alaska::Configuration &config) {
     size_t pool_mb = config.swap_buffer_pool_mb;
     if (const char *env = getenv("ALASKA_SWAP_BUFFER_POOL_MB")) {
@@ -51,6 +52,7 @@ namespace alaska {
     return ck::box<alaska::disk::BufferPool>(new alaska::disk::BufferPool(
         ck::box<alaska::disk::Disk>(new alaska::disk::FileDisk(path)), pool_mb));
   }
+#endif
 
 
   Runtime::Runtime(alaska::Configuration config)
@@ -74,8 +76,10 @@ namespace alaska {
 
   Runtime::~Runtime() {
     log_debug("Destroying Alaska Runtime");
+#ifdef ALASKA_SWAP_SUPPORT
     delete swap_space;
     delete swap_pool;
+#endif
     // Unset the global instance so anoruntime can be allocated
     atomic_set(g_runtime, nullptr);
   }
@@ -93,6 +97,7 @@ namespace alaska {
     return this->handle_table.valid_handle(m);
   }
 
+#ifdef ALASKA_SWAP_SUPPORT
   alaska::disk::SwapSpace *Runtime::get_swap_space(void) {
     if (!config.swap_enabled) return nullptr;
     if (swap_space != nullptr) return swap_space;
@@ -104,6 +109,7 @@ namespace alaska {
     swap_space = new alaska::disk::SwapSpace(*this, *swap_pool);
     return swap_space;
   }
+#endif
 
   ThreadCache *Runtime::new_threadcache(void) {
     auto tc = new ThreadCache(next_thread_cache_id++, *this);
@@ -144,6 +150,7 @@ namespace alaska {
 
 
 
+#ifdef ALASKA_SWAP_SUPPORT
   ALASKA_EXPORT void *do_handle_fault_and_translate(uint64_t handle) {
     auto &rt = alaska::Runtime::get();
     rt.handle_fault(handle);
@@ -182,6 +189,7 @@ namespace alaska {
 
     return 0;
   }
+#endif
 
 
   bool is_initialized(void) { return atomic_get(runtime_initialized); }
@@ -410,12 +418,14 @@ extern "C" ALASKA_EXPORT AlaskaCtlResult __alaska_ctl(AlaskaCtlOperation op, uin
   auto &rt = alaska::Runtime::get();
 
   switch (op) {
+#ifdef ALASKA_SWAP_SUPPORT
     case ALASKA_CTL_MARK_FOR_FAULT: {
       auto m = CTRL_CHECK_HANDLE(arg);
       printf("Marking %p for fault\n", (void *)arg);
       m->set_fault_pending(true);
       return ALASKA_SUCCESS;
     }
+#endif
 
     case ALASKA_CTL_RUN_BARRIER: {
       auto cfg = (struct alaska_barrier_config *)arg;

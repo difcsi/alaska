@@ -16,8 +16,10 @@
 #include <alaska/core/ThreadCache.hpp>
 #include <alaska/heaps/Heap.hpp>
 #include <alaska/heaps/HugeAllocator.hpp>
+#ifdef ALASKA_SWAP_SUPPORT
 #include <alaska/disk/BufferPool.hpp>
 #include <alaska/disk/SwapSpace.hpp>
+#endif
 #include <alaska/alaska.hpp>
 #include <ck/box.h>
 #include <ck/set.h>
@@ -57,8 +59,10 @@ namespace alaska {
     // Huge object allocator for objects >= max_large_size (bypasses handle table)
     alaska::HugeAllocator huge_allocator;
 
+#ifdef ALASKA_SWAP_SUPPORT
     bool has_swap_space(void) const { return swap_space != nullptr; }
     alaska::disk::SwapSpace *get_swap_space(void);
+#endif
 
     // This is a set of all the active thread caches in the system
     ck::set<alaska::ThreadCache *> tcs;
@@ -87,8 +91,10 @@ namespace alaska {
     // Check if a pointer is a valid handle
     bool is_valid_handle(void *p);
     RateCounter handle_faults;
+#ifdef ALASKA_SWAP_SUPPORT
     // Deal with a handle fault on some handle pointer `handle`
     int handle_fault(uint64_t handle);
+#endif
 
 
     long barrier_work_count(void) {
@@ -185,9 +191,11 @@ namespace alaska {
     unsigned long last_barrier_time = 0;
     unsigned long min_barrier_interval = 0;  //  10 * 1000 * 1000;
 
+#ifdef ALASKA_SWAP_SUPPORT
     alaska::disk::BufferPool *swap_pool = nullptr;
     alaska::disk::SwapSpace *swap_space = nullptr;
     ck::mutex swap_init_lock;
+#endif
 
     void lock_all_thread_caches(void);
     void unlock_all_thread_caches(void);
@@ -213,10 +221,12 @@ namespace alaska {
   // promptly and not block (for too long). It is *not* called in an
   // environment where alaska barriers can be performed as an
   // optimization.
+#ifdef ALASKA_SWAP_SUPPORT
   __attribute__((preserve_all, pure)) void *do_handle_fault_and_translate(uint64_t handle) asm(
       "alaska.HF");
 
   __attribute__((preserve_all, pure)) void do_handle_access_trace(uint64_t handle) asm("alaska.AT");
+#endif
 
   struct LocalityReport {
     size_t out_pointers = 0;  // How many pointers point out of the block?

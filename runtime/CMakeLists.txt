@@ -78,10 +78,15 @@ file(GLOB_RECURSE CORE_SOURCES CONFIGURE_DEPENDS
 # dev-rc: unported. main-rc sources (and gtests) that do not build on dev's
 # runtime yet; each port task removes its entries. rt/refcount.cpp,
 # rt/gc_bitmaps.cpp and rt/liballocs_export.cpp are kept out by not being
-# listed in ALASKA_RT_SOURCES. swap_test is dev's: swap is compiled out.
+# listed in ALASKA_RT_SOURCES.
 set(ALASKA_UNPORTED_REGEX
-  "/alaska/core/(CycleCollector|EventCounters|InternalOperators)\\.cpp$|/test/(cycle|reusecache|swap)_test\\.cpp$")
+  "/alaska/core/(CycleCollector|EventCounters|InternalOperators)\\.cpp$|/test/(cycle|reusecache)_test\\.cpp$")
 list(FILTER CORE_SOURCES EXCLUDE REGEX "${ALASKA_UNPORTED_REGEX}")
+
+# dev-rc: swap is not supported. The mapping word has no bits for dev's swap
+# encoding or fault/trace flags (ALASKA_SWAP_SUPPORT is never defined).
+set(ALASKA_NO_SWAP_REGEX "/alaska/disk/SwapSpace\\.cpp$|/test/swap_test\\.cpp$")
+list(FILTER CORE_SOURCES EXCLUDE REGEX "${ALASKA_NO_SWAP_REGEX}")
 
 
 # Static core library, compiled with hidden visibility.
@@ -326,6 +331,7 @@ if (ALASKA_ENABLE_TESTING)
   include(GoogleTest)
   file(GLOB_RECURSE TEST_SOURCES CONFIGURE_DEPENDS "test/*.cpp")
   list(FILTER TEST_SOURCES EXCLUDE REGEX "${ALASKA_UNPORTED_REGEX}") # dev-rc: unported
+  list(FILTER TEST_SOURCES EXCLUDE REGEX "${ALASKA_NO_SWAP_REGEX}") # dev-rc: swap is not supported
 
 
 	add_executable(

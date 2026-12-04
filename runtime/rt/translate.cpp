@@ -99,7 +99,7 @@ extern "C" __attribute__((always_inline)) void *alaska_translate_uncond(void *pt
   auto m = alaska::Mapping::from_handle(ptr);
 
 
-#ifndef ALASKA_NO_HANDLE_FAULTS
+#if defined(ALASKA_SWAP_SUPPORT) && !defined(ALASKA_NO_HANDLE_FAULTS)
   // Check if any of the top four bits are set (pending, no read, no write, traced)
   bool shouldFault = m->should_software_fault();
   if (unlikely(shouldFault)) {
