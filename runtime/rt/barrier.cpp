@@ -8,11 +8,6 @@
  * This is free software.  You are permitted to use, redistribute,
  * and modify it as specified in the file "LICENSE".
  */
-#define UNW_LOCAL_ONLY
-
-#ifdef ALASKA_HAS_LIBUNWIND
-#include <libunwind.h>
-#endif
 #include "./StackMapParser.h"
 #include <alaska/config.h>
 
@@ -212,9 +207,46 @@ static StackState get_stack_state(uintptr_t return_address) {
 
 
 
+// --- Barrier pins -------------------------------------------------------------
+// A pin keeps compaction (Task 10) from moving an object a stopped thread may hold
+// a raw pointer into; the GC needs none, the present marks cover the same stacks
+// and registers. dev-rc: the pins were libunwind's precise walk of each frame's
+// pin set, run on every thread while the world is stopped. libunwind takes the
+// dynamic loader's lock (dl_iterate_phdr): a thread stopped inside dlopen holds it,
+// and the barrier hangs. So, as main-rc (a57948bb, cc8f8e04): a conservative scan
+// of the same stack and registers, and only in a build that compacts.
+static constexpr bool kBarrierPins = ALASKA_ENABLE_ANCHORAGE;
+
 static void record_handle(void* possible_handle, bool marked) {
-  alaska::Mapping* m = alaska::Mapping::from_handle_safe(possible_handle);
+  if (not alaska::Mapping::could_be_aligned_handle(possible_handle)) return;
+  alaska::Mapping* m = alaska::Mapping::from_handle(possible_handle);
+  // is_live_handle: a stale word can name a free slot or a slab's header slot,
+  // whose word set_pinned would corrupt.
+  if (not alaska::Runtime::get().handle_table.is_live_handle(m)) return;
   m->set_pinned(marked);
+}
+
+static void pin_range(void* lo, void* hi, bool marked) {
+  if (!lo || !hi || lo >= hi) return;
+  for (void** p = (void**)lo; p < (void**)hi; ++p)
+    record_handle(*p, marked);
+}
+
+static void pin_registers(ucontext_t* uc, bool marked) {
+#if defined(__amd64__)
+  for (int i = 0; i < NGREG; i++)
+    record_handle((void*)uc->uc_mcontext.gregs[i], marked);
+#endif
+}
+
+// The orchestrator's own roots, as present_scan_own finds them.
+__attribute__((noinline)) static void pin_own_roots(bool marked) {
+  if (!kBarrierPins) return;
+  void* sp_hi = alaska::thread_tracking::my_state.stack_top;
+  if (!sp_hi) return;
+  __builtin_unwind_init();
+  void* sp_lo = __builtin_alloca(2 * sizeof(void*));
+  pin_range(sp_lo, sp_hi, marked);
 }
 
 
@@ -401,68 +433,14 @@ static bool in_might_block_function(uintptr_t start_addr) {
   return false;
 }
 
-void alaska::barrier::get_pinned_handles(bool pin) {
-#ifdef ALASKA_HAS_LIBUNWIND
-  unw_cursor_t cursor;
-  unw_context_t uc;
-  unw_word_t pc, sp, reg;
-  unw_word_t prev_sp;
-  prev_sp = 0;
-
-  unw_getcontext(&uc);
-  unw_init_local(&cursor, &uc);
-
-
-  auto& rt = alaska::Runtime::get();
-
-  dump_lock.lock();
-  while (1) {
-    int res = unw_step(&cursor);
-    if (res == 0) {
-      break;
-    }
-    if (res < 0) {
-      printf("unknown libunwind error! %d\n", res);
-      break;
-    }
-    unw_get_reg(&cursor, UNW_REG_IP, &pc);
-    unw_get_reg(&cursor, UNW_REG_SP, &sp);
-
-    auto it = pin_map.find(pc);
-    if (it != pin_map.end()) {
-      auto& psi = it->value;
-      if (psi.count == 0) {
-        continue;
-      }
-      unw_get_reg(&cursor, psi.regNum, &reg);
-
-
-      void** localSet = (void**)(reg + psi.offset);
-      for (uint32_t i = 0; i < psi.count; i++) {
-        void* p = localSet[i];
-        // dev-rc: is_live_handle, not valid_handle: a stale word can name a slab's
-        // header slot, whose HandleSlab pointer set_pinned would corrupt.
-        if (not alaska::Mapping::could_be_aligned_handle(p)) continue;
-        auto* m = alaska::Mapping::from_handle(p);
-        if (rt.handle_table.is_live_handle(m)) m->set_pinned(pin);
-      }
-    }
-  }
-  dump_lock.unlock();
-#else
-  printf("No libunwind!\n");
-#endif
-}
-
-
-
 // A participant in barrier `e`: commit its state, sleep until the orchestrator
 // releases the world, clean up.
-static void participant_join_and_leave(int e) {
-  alaska::barrier::get_pinned_handles(true);
+static void participant_join_and_leave(int e, void* sp_lo, ucontext_t* uc) {
+  void* sp_hi = alaska::thread_tracking::my_state.stack_top;
+  if (kBarrierPins) pin_range(sp_lo, sp_hi, true), pin_registers(uc, true);
   __atomic_store_n(&alaska::thread_tracking::my_state.joined_epoch, e, __ATOMIC_RELEASE);
   rv_park(e);
-  alaska::barrier::get_pinned_handles(false);
+  if (kBarrierPins) pin_registers(uc, false), pin_range(sp_lo, sp_hi, false);
   __atomic_store_n(&alaska::thread_tracking::my_state.left_epoch, e, __ATOMIC_RELEASE);
 }
 
@@ -577,7 +555,7 @@ bool alaska::barrier::begin(void) {
   if (success) {
     present_scan_stopped();
     // The orchestrator's own commits, as a participant's.
-    alaska::barrier::get_pinned_handles(true);
+    pin_own_roots(true);
   }
 
   (void)signals_sent;
@@ -599,7 +577,7 @@ bool alaska::barrier::begin(void) {
 void alaska::barrier::end(void) {
   patchNop();
   if (barrier_open_epoch != 0) {
-    alaska::barrier::get_pinned_handles(false);
+    pin_own_roots(false);
     rv_release(barrier_open_epoch);
     barrier_open_epoch = 0;
   }
@@ -684,6 +662,7 @@ static void alaska_barrier_signal_handler(int sig, siginfo_t* info, void* ptr) {
 
   invalid_state_abort = false;
 
+  void* sp_lo = nullptr;
 #if defined(__amd64__)
   // Stackscan: conservatively mark this thread's stack+register handles present
   // (before joining, so all marks are committed before the reclaim callback runs).
@@ -692,12 +671,13 @@ static void alaska_barrier_signal_handler(int sig, siginfo_t* info, void* ptr) {
   // preserves the interrupted thread's red zone across signal delivery, so the
   // scan starts below it. Within the mapped stack, so this never faults.
   static constexpr long kRedZone = 128;
-  present_scan_self((char*)ucontext->uc_mcontext.gregs[REG_RSP] - kRedZone, ucontext);
+  sp_lo = (char*)ucontext->uc_mcontext.gregs[REG_RSP] - kRedZone;
+  present_scan_self(sp_lo, ucontext);
 #endif
 
   // Simply join the barrier, then leave immediately. This
   // will deal with all the synchronization that needs done.
-  participant_join_and_leave(epoch);
+  participant_join_and_leave(epoch, sp_lo, ucontext);
 
   clear_pending_signals();
 

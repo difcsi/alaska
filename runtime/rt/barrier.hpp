@@ -61,8 +61,5 @@ namespace alaska {
     // The calling thread holds no program roots (see barrier.cpp).
     void holds_no_roots(void);
 
-    // walk the stack and mark all pinned handles as `pin` if true. Clear them if not.
-    void get_pinned_handles(bool pin);
-
   }  // namespace barrier
 }  // namespace alaska
