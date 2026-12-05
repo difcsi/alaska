@@ -106,7 +106,20 @@ if not args.baseline:
         passes.append("alaska-tracking")
 
     passes.append("alaska-lower")
-    if not args.disable_inlining:
+
+    # The refcount barriers go in after lowering, on the alaska_translate calls.
+    # Whether reference counting is compiled in is decided at configure time
+    # (ALASKA_ENABLE_REFCOUNT, substituted by CMake); when it is off the passes
+    # are not registered in the plugin, so they must not be requested here.
+    ALASKA_ENABLE_REFCOUNT = @ALASKA_ENABLE_REFCOUNT_PY@
+    if ALASKA_ENABLE_REFCOUNT:
+        passes.append("alaska-refcount-inc")
+        passes.append("alaska-refcount-dec")
+        # Lower again, for any alaska.* marker a late pass introduced.
+        passes.append("alaska-lower")
+
+    # Inlining messes up reference counting (for now), so skip it there
+    if not args.disable_inlining and not ALASKA_ENABLE_REFCOUNT:
         passes.append("alaska-inline")
 
 

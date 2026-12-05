@@ -21,6 +21,18 @@ namespace alaska {
 // asymmetric elision (which would leak or prematurely free) is impossible.
 static constexpr const char *kRefcountElidedMD = "alaska.refcount.elided";
 
+// True if `cb` is a translation: the `alaska.translate` marker before AlaskaLowerPass, or
+// one of the alaska_translate* entry points it lowers to (the profile-selected _uncond /
+// _nop / _escape variants included) -- a pure address derivation that produces no new
+// heap reference and does not store to the slot we care about.
+inline bool isAlaskaTranslate(const llvm::CallBase *cb) {
+  auto *f = llvm::dyn_cast<llvm::Function>(cb->getCalledOperand()->stripPointerCasts());
+  if (!f || cb->arg_size() != 1) return false;
+  llvm::StringRef n = f->getName();
+  return n == "alaska.translate" || n == "alaska_translate" || n == "alaska_translate_uncond" ||
+         n == "alaska_translate_nop" || n == "alaska_translate_escape";
+}
+
 // Underlying object of `p`, looking through alaska_translate(). Plain
 // getUnderlyingObject stops at that opaque call and never reaches the alloca / sret
 // arg / global underneath; strip the translate wrapper(s) so callers see the real
@@ -29,8 +41,7 @@ inline llvm::Value *underlyingThroughTranslate(llvm::Value *p) {
   using namespace llvm;
   Value *u = getUnderlyingObject(p);
   while (auto *call = dyn_cast<CallInst>(u)) {
-    auto *callee = call->getCalledFunction();
-    if (callee && callee->getName() == "alaska_translate" && call->arg_size() == 1) {
+    if (isAlaskaTranslate(call)) {
       u = getUnderlyingObject(call->getArgOperand(0));
     } else {
       break;
@@ -51,21 +62,12 @@ inline llvm::Value *baseAndConstOffset(llvm::Value *p, const llvm::DataLayout &D
   while (true) {
     cur = cur->stripAndAccumulateConstantOffsets(DL, off, /*AllowNonInbounds=*/true);
     auto *call = dyn_cast<CallInst>(cur);
-    if (call && call->getCalledFunction() &&
-        call->getCalledFunction()->getName() == "alaska_translate" &&
-        call->arg_size() == 1) {
+    if (call && isAlaskaTranslate(call)) {
       cur = call->getArgOperand(0);
       continue;
     }
     return cur;
   }
-}
-
-// True if `cb` is alaska_translate(x) -- a pure address derivation that produces no new
-// heap reference and does not store to the slot we care about.
-inline bool isAlaskaTranslate(const llvm::CallBase *cb) {
-  auto *f = cb->getCalledFunction();
-  return f && f->getName() == "alaska_translate" && cb->arg_size() == 1;
 }
 
 // Tier 2: is store `S` a redundant self-copy `*P = *P` -- storing back into a slot the
