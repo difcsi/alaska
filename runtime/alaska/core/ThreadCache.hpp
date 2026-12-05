@@ -302,6 +302,15 @@ namespace alaska {
   // is a multiple of 16 bytes plus an 8-byte ObjectHeader, so only 8 is certain.
   static constexpr size_t min_object_align = 8;
 
+#ifndef ALASKA_LIBALLOCS_INSERT_RESERVE
+#define ALASKA_LIBALLOCS_INSERT_RESERVE 0
+#endif
+  // Bytes at the end of every halloc'd object (handle or raw) that hold
+  // liballocs' trailing insert, its per-object lifetime-policy mask: the object's
+  // size (get_size, alaska_object_size) includes them, and liballocs finds the
+  // insert at its end. 0 unless the build sets it. Not in stub_malloc objects.
+  static constexpr size_t insert_reserve = ALASKA_LIBALLOCS_INSERT_RESERVE;
+
 
 
 

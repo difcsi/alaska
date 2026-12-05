@@ -56,3 +56,17 @@ TEST_F(LiveHandleTest, SlabHeaderSlotIsNotLive) {
   EXPECT_EQ(alaska::Mapping::from_handle((void *)0x8000000000000000UL), slot0);
   tc->hfree(h);
 }
+
+// liballocs' trailing insert sits in the last word of an object, which dec-on-free
+// and the cycle collector scan. As liballocs seeds it -- a lifetime-policy mask in
+// the top four bits, the rest zero -- it never reads as a live handle, whichever
+// policies are attached.
+TEST_F(LiveHandleTest, LiballocsInsertIsNotLive) {
+  void *h = tc->halloc(32);
+  for (uint64_t policies = 0; policies < 16; policies++) {
+    void *word = (void *)(policies << 60);
+    EXPECT_FALSE(rt.handle_table.is_live_handle(alaska::Mapping::from_handle_safe(word)))
+        << policies;
+  }
+  tc->hfree(h);
+}

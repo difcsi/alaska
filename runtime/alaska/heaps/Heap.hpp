@@ -131,6 +131,7 @@ namespace alaska {
     }
 
     inline void *base_pointer(void) const { return heap_start; }
+    inline size_t size(void) const { return heap_size; }
 
     // This REQUIRES that the object is actually in the heap, it does not check.
     static alaska::HeapPage *get_page(void *object);

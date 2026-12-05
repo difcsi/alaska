@@ -9,86 +9,103 @@
  * and never inspect the handle bit. Handles are an Alaska concept; liballocs
  * stays handle-agnostic and only learns about a heap region of raw addresses.
  *
+ * An object here is what alaska_halloc made: a handle's backing (the bytes after
+ * its ObjectHeader, in a sized page of the heap) or a raw object from the huge
+ * allocator, outside the heap. Either one ends with the trailing-insert reserve
+ * (alaska::insert_reserve), and alaska_object_size includes it: liballocs puts
+ * its insert at base + size - sizeof(struct insert). Bases are 8-aligned, sizes
+ * a multiple of 16 for a handle and of the page for a raw object (less the header).
+ *
  * The symbols are exported with default visibility so liballocs (loaded as a
  * separate DSO / preload) can weak-import them at load time, mirroring how
  * stackscan's handle_query.c weak-imports alaska_translate.
  */
 
-#include <alaska/Runtime.hpp>
-#include <alaska/Heap.hpp>
-#include <alaska/HeapPage.hpp>
+#include <alaska/core/Runtime.hpp>
+#include <alaska/heaps/Heap.hpp>
+#include <alaska/heaps/HeapPage.hpp>
+#include <alaska/heaps/HugeAllocator.hpp>
 #include <stddef.h>
 
-#define ALASKA_EXPORT __attribute__((visibility("default")))
+#define LIBALLOCS_EXPORT extern "C" __attribute__((visibility("default")))
+
+// The runtime, or null while it does not exist yet. liballocs (the preload)
+// starts routing metadata queries here the moment it resolves our symbols, which
+// can be while libalaska itself is still being loaded; is_initialized() reads a
+// plain volatile bool, so it is safe at any point. Every heap-touching accessor
+// is gated on it.
+static alaska::Runtime *runtime(void) {
+  if (!alaska::is_initialized()) return nullptr;
+  return alaska::Runtime::get_ptr();
+}
+
+// The heap page holding `backing`, or null: outside the heap, or a heap page
+// no thread has used yet.
+static alaska::HeapPage *page_of(alaska::Runtime *rt, void *backing) {
+  if (!rt->heap.contains(backing)) return nullptr;
+  return alaska::Heap::get_page(backing);
+}
 
 // Start of Alaska's contiguous backing heap, or NULL before the runtime exists.
-extern "C" ALASKA_EXPORT void *alaska_heap_start(void) {
-  // The Runtime singleton pointer (g_runtime) is published before the heap/page
-  // table are constructed, so get_ptr() can return non-null while rt->heap is still
-  // garbage -- dereferencing it then crashes. This matters because liballocs (the
-  // preload) starts routing metadata queries here the moment its lazy dlsym resolves
-  // our symbols, and the first such queries arrive while libalaska itself is still
-  // being mmap'd/loaded. is_initialized() reads a plain volatile bool, so it is safe
-  // to call at any point; gate every heap-touching accessor on it.
-  if (!alaska::is_initialized()) return nullptr;
-  auto *rt = alaska::Runtime::get_ptr();
+LIBALLOCS_EXPORT void *alaska_heap_start(void) {
+  auto *rt = runtime();
   if (rt == nullptr) return nullptr;
-  return rt->heap.pm.get_start();
+  return rt->heap.base_pointer();
 }
 
 // Size in bytes of Alaska's contiguous backing heap.
-extern "C" ALASKA_EXPORT unsigned long alaska_heap_size(void) {
-  return (unsigned long)alaska::heap_size;
+LIBALLOCS_EXPORT unsigned long alaska_heap_size(void) {
+  auto *rt = runtime();
+  if (rt == nullptr) return 0;
+  return (unsigned long)rt->heap.size();
 }
 
 // Given a raw BACKING pointer (interior pointers allowed), return the start of
-// the object that contains it, or NULL if the pointer is in neither Alaska's
-// sized heap nor a huge object's mmap.
-extern "C" ALASKA_EXPORT void *alaska_object_base(void *backing) {
-  if (!alaska::is_initialized()) return nullptr;
-  auto *rt = alaska::Runtime::get_ptr();
+// the object that contains it, or NULL if neither a heap page nor the huge
+// allocator has a live object there. A pointer one past an object's end is in
+// the next object's header (or the next raw object's), never in this object.
+LIBALLOCS_EXPORT void *alaska_object_base(void *backing) {
+  auto *rt = runtime();
   if (rt == nullptr) return nullptr;
-  alaska::HeapPage *page = rt->heap.pt.get_unaligned(backing);
-  if (page != nullptr) return page->object_base(backing);
-  // Not in the sized heap: maybe a huge object (separate mmap, not in the page table).
-  return rt->heap.huge_allocator.object_base(backing);
+  if (rt->heap.contains(backing)) {
+    auto *page = page_of(rt, backing);
+    return page ? page->object_base(backing) : nullptr;
+  }
+  return rt->huge_allocator.object_base(backing);
 }
 
 // Inverse of alaska_translate: the handle (with offset) by which the object
-// containing BACKING is reached, or NULL if it has none (a free slot, a huge
-// object, a locality page). For a sized object this is a page-table lookup and a
-// read of the slot's header. liballocs asks it for an object's base, and keys its
-// record of the object by the answer: unlike the base, the handle stays the same
-// when compaction or hrealloc moves the object.
-extern "C" ALASKA_EXPORT void *alaska_handle_for(void *backing) {
-  if (!alaska::is_initialized()) return nullptr;
-  auto *rt = alaska::Runtime::get_ptr();
+// containing BACKING is reached, or NULL if it has none (a free slot, a raw
+// object). liballocs asks it for an object's base, and keys its record of the
+// object by the answer: unlike the base, the handle stays the same when
+// compaction or hrealloc moves the object.
+LIBALLOCS_EXPORT void *alaska_handle_for(void *backing) {
+  auto *rt = runtime();
   if (rt == nullptr) return nullptr;
-  alaska::HeapPage *page = rt->heap.pt.get_unaligned(backing);
-  if (page == nullptr) return nullptr;  // not in the sized heap (maybe huge)
+  auto *page = page_of(rt, backing);
+  if (page == nullptr) return nullptr;
   alaska::Mapping *m = page->mapping_of(backing);
-  if (m == nullptr) return nullptr;  // free slot
-  void *base = page->object_base(backing);
-  uint32_t offset = (uint32_t)((uintptr_t)backing - (uintptr_t)base);
+  if (m == nullptr) return nullptr;
+  uint32_t offset = (uint32_t)((uintptr_t)backing - (uintptr_t)page->object_base(backing));
   return m->to_handle(offset);
 }
 
 // Size liballocs should use for the object containing a raw BACKING pointer, or
-// 0 if it owns neither a sized- nor huge-heap object there. This is the heap
-// slot size (caller request rounded up, PLUS the trailing-insert reserve) -- NOT
-// the exact requested size; liballocs' get_info overrides it with the exact size
-// from the side table, but insert_for_chunk needs the slot size so the insert
-// lands on the reserved tail. NOTE: this works on the backing pointer directly --
-// unlike alaska_usable_size(), which expects a *handle*.
-extern "C" ALASKA_EXPORT unsigned long alaska_object_size(void *backing) {
-  if (!alaska::is_initialized()) return 0;
-  auto *rt = alaska::Runtime::get_ptr();
+// 0 if there is none. This is the object's whole size -- the request rounded up
+// to its size class (or page), PLUS the trailing-insert reserve -- NOT the exact
+// requested size; liballocs' get_info overrides it with the exact size from its
+// side table, but insert_for_chunk needs this size so the insert lands on the
+// reserved tail. NOTE: this works on the backing pointer directly -- unlike
+// alaska_usable_size(), which expects a *handle*.
+LIBALLOCS_EXPORT unsigned long alaska_object_size(void *backing) {
+  auto *rt = runtime();
   if (rt == nullptr) return 0;
-  alaska::HeapPage *page = rt->heap.pt.get_unaligned(backing);
-  if (page != nullptr) return (unsigned long)page->size_of(backing);
-  // Not in the sized heap: maybe a huge object. backing_size_of() already folds
-  // in the insert reserve, mirroring the sized page's slot size.
-  return (unsigned long)rt->heap.huge_allocator.backing_size_of(backing);
+  if (rt->heap.contains(backing)) {
+    auto *page = page_of(rt, backing);
+    return page ? (unsigned long)page->size_of(backing) : 0;
+  }
+  void *base = rt->huge_allocator.object_base(backing);
+  return base ? (unsigned long)rt->huge_allocator.usable_size(base) : 0;
 }
 
 // For a raw BACKING pointer that lands in an *allocated* Alaska heap page,
@@ -97,25 +114,34 @@ extern "C" ALASKA_EXPORT unsigned long alaska_object_size(void *backing) {
 // bigalloc the first time a query for it misses, so queries route to the
 // Alaska allocator. Page-granular (not whole-heap) so each bigalloc stays well
 // under liballocs' max-bigalloc size and nesting stays simple.
-extern "C" ALASKA_EXPORT int alaska_heap_page_extent(
+LIBALLOCS_EXPORT int alaska_heap_page_extent(
     void *backing, void **out_base, unsigned long *out_size) {
-  if (!alaska::is_initialized()) return 0;
-  auto *rt = alaska::Runtime::get_ptr();
+  auto *rt = runtime();
   if (rt == nullptr) return 0;
-  void *start = rt->heap.pm.get_start();
-  if (backing >= start) {
-    uintptr_t off = (uintptr_t)backing - (uintptr_t)start;
-    if (off < alaska::heap_size) {
-      // Only claim pages that actually back a live sized object.
-      if (rt->heap.pt.get_unaligned(backing) == nullptr) return 0;
-      uintptr_t page_ind = off / alaska::page_size;
-      if (out_base) *out_base = (void *)((uintptr_t)start + page_ind * alaska::page_size);
-      if (out_size) *out_size = (unsigned long)alaska::page_size;
-      return 1;
-    }
+  if (rt->heap.contains(backing)) {
+    auto *page = page_of(rt, backing);
+    if (page == nullptr) return 0;
+    if (out_base) *out_base = page->start();
+    if (out_size) *out_size = (unsigned long)alaska::page_size;
+    return 1;
   }
-  // Outside the sized heap: a huge object lives in its own mmap region. Report
+  // Outside the heap: a raw object lives in its own page run or mapping. Report
   // that whole region so liballocs claims it as one bigalloc; the per-object
   // base/size then comes from alaska_object_base/size above.
-  return rt->heap.huge_allocator.extent_of(backing, out_base, out_size) ? 1 : 0;
+  void *base = nullptr;
+  size_t size = 0;
+  if (!rt->huge_allocator.extent_of(backing, &base, &size)) return 0;
+  if (out_base) *out_base = base;
+  if (out_size) *out_size = (unsigned long)size;
+  return 1;
+}
+
+// The backing base liballocs binds metadata to, for what alaska_halloc returned.
+// For a handle that is the mapping's backing pointer; a raw object has no
+// mapping -- the value halloc returned IS the backing base. Null only for a
+// freed handle.
+LIBALLOCS_EXPORT void *alaska_liballocs_backing_base(void *result) {
+  auto *m = alaska::Mapping::from_handle_safe(result);
+  if (m == nullptr) return result;
+  return m->is_free() ? nullptr : m->get_pointer();
 }

@@ -322,6 +322,8 @@ namespace alaska {
 
   LTO_INLINE void *ThreadCache::halloc(size_t size) {
     FTR_SCOPE("Halloc");
+    // Room for liballocs' insert at the end (0 unless the build reserves it).
+    size += alaska::insert_reserve;
 
     if (unlikely(size >= alaska::max_large_size)) {
 #if ALASKA_ENABLE_EVENT_COUNTERS
@@ -410,7 +412,10 @@ namespace alaska {
       return nullptr;
     }
 
-    auto original_size = this->get_size(handle);
+    // liballocs' insert ends the object and is not the caller's: copy only what
+    // the caller could use, and size the new object for the insert too.
+    auto original_size = this->get_size(handle) - alaska::insert_reserve;
+    size_t new_slot = new_size + alaska::insert_reserve;
     // alaska::printf("ThreadCache::hrealloc: handle=%p, sz %zu -> %zu (%d -> %d)\n", handle,
     //                original_size, new_size, alaska::size_to_class(original_size),
     //                alaska::size_to_class(new_size));
@@ -421,18 +426,25 @@ namespace alaska {
     // handle -> handle: the handle stays, and its mapping is re-pointed at a new
     // object (refcount and pin bits survive set_pointer). Copy, re-point, then
     // free the old object, so the mapping never names freed memory.
-    if (m != nullptr && !alaska::should_be_huge_object(new_size)) {
+    if (m != nullptr && !alaska::should_be_huge_object(new_slot)) {
       // Still fits the object's size class: nothing to move.
-      if (alaska::class_to_size(alaska::size_to_class(new_size)) == original_size) return handle;
+      if (alaska::class_to_size(alaska::size_to_class(new_slot)) ==
+          original_size + alaska::insert_reserve)
+        return handle;
 
       void *old_data = m->get_pointer();
-      auto *header = this->allocate_object_unmapped(new_size, *m);
+      auto *header = this->allocate_object_unmapped(new_slot, *m);
       if (unlikely(header == nullptr)) return nullptr;
       memcpy(header->data(), old_data, copy_size);
 #if ALASKA_ENABLE_REFCOUNT
       // dec-on-free scans the whole slot: no stale handle past the copy.
       memset((char *)header->data() + copy_size, 0, header->object_size() - copy_size);
 #endif
+      // main-rc 7d0710b3: liballocs' insert goes to the end of the new object,
+      // where liballocs reads it, not to new_size.
+      if (alaska::insert_reserve)
+        memcpy((char *)header->data() + header->object_size() - alaska::insert_reserve,
+               (char *)old_data + original_size, alaska::insert_reserve);
       m->set_pointer(header->data());
       this->free_object(*m, old_data);
       return handle;
@@ -845,7 +857,7 @@ namespace alaska {
 #if ALASKA_ENABLE_EVENT_COUNTERS
     if (size >= alaska::max_large_size && size < 0x10000) alaska::events::mid_size_event();
 #endif
-    return runtime.huge_allocator.alloc_aligned(size, align);
+    return runtime.huge_allocator.alloc_aligned(size + alaska::insert_reserve, align);
   }
 
   void *ThreadCache::malloc_aligned(size_t align, size_t size) {

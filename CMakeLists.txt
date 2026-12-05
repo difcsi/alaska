@@ -111,6 +111,16 @@ if(ALASKA_CONFIG)
 endif()
 add_compile_definitions(ALASKA_SIZE_BITS=${ALASKA_SIZE_BITS})
 
+# Bytes reserved at the end of every object alaska_halloc makes, for liballocs'
+# trailing `struct insert` (the per-object lifetime-policy mask). A build for
+# liballocs sets -DALASKA_LIBALLOCS_INSERT_RESERVE=8 (== sizeof(struct insert));
+# standalone Alaska leaves it 0 (no reservation). See core/ThreadCache.hpp.
+if(NOT DEFINED ALASKA_LIBALLOCS_INSERT_RESERVE)
+  set(ALASKA_LIBALLOCS_INSERT_RESERVE 0)
+endif()
+add_compile_definitions(ALASKA_LIBALLOCS_INSERT_RESERVE=${ALASKA_LIBALLOCS_INSERT_RESERVE})
+message(STATUS "ALASKA_LIBALLOCS_INSERT_RESERVE=${ALASKA_LIBALLOCS_INSERT_RESERVE}")
+
 
 alaska_option(ALASKA_REVISION unknown)
 
