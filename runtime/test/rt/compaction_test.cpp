@@ -2,6 +2,7 @@
 #include <alaska.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <sched.h>
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -169,6 +170,60 @@ TEST(Compaction, AProgramsPinKeepsItsObjectAndOutlivesTheBarrier) {
   alaska_unpin(unhide(out[0]));
   alaska_hfree(unhide(out[0]));
   alaska_hfree(unhide(out[2]));
+}
+
+// A raw pointer a stopped thread holds keeps its object still, wherever in its
+// heap page the object lies: here near the page's end. Once the thread lets go,
+// the object moves.
+static constexpr uintptr_t kPage = 64 * 1024;  // alaska::page_size
+
+__attribute__((noinline)) static uintptr_t near_page_end(void) {
+  // Fill pages; keep one object in the last 4 KiB of a page and free the rest
+  // of that page, so it has holes to move down into.
+  std::vector<void *> hs;
+  void *target = nullptr;
+  for (int i = 0; i < 20000 && target == nullptr; i++) {
+    hs.push_back(alaska_halloc(48));
+    uintptr_t p = (uintptr_t)alaska_translate(hs.back());
+    if (i > 2000 && (p & (kPage - 1)) > kPage - 4096) target = hs.back();
+  }
+  uintptr_t page = (uintptr_t)alaska_translate(target) & ~(kPage - 1);
+  for (void *h : hs)
+    if (h != target && ((uintptr_t)alaska_translate(h) & ~(kPage - 1)) == page) alaska_hfree(h);
+#if ALASKA_ENABLE_REFCOUNT
+  alaska_refcount_reclaim();  // drains the queued frees
+#endif
+  return hide(target);
+}
+
+__attribute__((noinline)) static bool moved(uintptr_t handle, uintptr_t base) {
+  return alaska_translate(unhide(handle)) != unhide(base);
+}
+
+TEST(Compaction, ARawPointerNearAPagesEndHoldsItsObject) {
+  // Complemented: this frame must not hold the page itself.
+  volatile uintptr_t target = near_page_end();
+  volatile uintptr_t at = hide(alaska_translate(unhide(target)));
+  std::atomic<int> step{0};
+  std::thread holder([&] {
+    void *volatile raw = unhide(at);  // the raw pointer only, not the handle
+    step = 1;
+    while (step != 2) sched_yield();
+    (void)raw;
+  });
+  while (step != 1) sched_yield();
+  scrub();
+  for (int round = 0; round < 5; round++) alaska_compact();
+  EXPECT_FALSE(moved(target, at));
+  step = 2;
+  holder.join();
+  scrub();
+  for (int round = 0; round < 50 && !moved(target, at); round++) {
+    alaska_compact();
+    scrub();
+  }
+  EXPECT_TRUE(moved(target, at));
+  alaska_hfree(unhide(target));
 }
 
 #else
