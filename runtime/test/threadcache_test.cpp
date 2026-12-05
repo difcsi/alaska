@@ -49,8 +49,7 @@ TEST_F(ThreadCacheTest, Halloc) {
 
 
 // As malloc(0) from glibc: an object, and not the same one twice.
-// dev-rc: unported until the halloc(0) fix (Task 12)
-TEST_F(ThreadCacheTest, DISABLED_HallocZeroIsAnObject) {
+TEST_F(ThreadCacheTest, HallocZeroIsAnObject) {
   void *h1 = t1->halloc(0);
   void *h2 = t1->halloc(0);
   ASSERT_NE(h1, nullptr);

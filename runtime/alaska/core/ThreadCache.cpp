@@ -276,7 +276,10 @@ namespace alaska {
     // Now, if we are being called here, it means either we are
     // allocating a large object (size>1024) or one of the following
     // checks failed in ::halloc.
-    if (unlikely(size == 0)) return NULL;
+    // A request for no bytes gets an object, as from glibc's malloc: a real
+    // handle, distinct from every other. (Class 0 never has a page, so size 0
+    // always lands here.)
+    if (unlikely(size == 0)) size = 1;
     void *result = nullptr;
 
     maybe_collect(size);
