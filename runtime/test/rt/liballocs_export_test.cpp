@@ -81,6 +81,14 @@ static bool alaska_is_handle_ptr(void *p) { return base_of(p) != (char *)p; }
 // A handle, a raw object in a page run, a raw object in its own mapping.
 static constexpr size_t kSizes[] = {40, 8192, 1 << 20};
 
+// A refcount build queues the program's frees; a barrier drains the queues, and
+// the drain must not tell liballocs a second time.
+static void drain(void) {
+#if ALASKA_ENABLE_REFCOUNT
+  alaska_refcount_reclaim();
+#endif
+}
+
 class Liballocs : public ::testing::Test {
  public:
   void SetUp() override {
@@ -177,6 +185,8 @@ TEST_F(Liballocs, AllocAndFreeNotifyOnce) {
     if (alaska_is_handle_ptr(p)) EXPECT_EQ(freed_handle(find(FREE, base)), p) << sz;
     EXPECT_EQ(count(FREE, base), 1u) << sz;
     EXPECT_EQ(count(ALLOC), 1u) << sz;
+    drain();
+    EXPECT_EQ(count(FREE, base), 1u) << sz;
   }
 }
 
@@ -210,6 +220,8 @@ TEST_F(Liballocs, ReallocNullAndZero) {
   EXPECT_EQ(alaska_hrealloc(p, 0), nullptr);
   ASSERT_EQ(count(FREE, base), 1u);
   EXPECT_EQ(freed_handle(find(FREE, base)), p);
+  drain();
+  EXPECT_EQ(count(FREE, base), 1u);
 }
 
 // 7d0710b3: the handle stays, liballocs' record follows it to the new backing,
@@ -266,6 +278,8 @@ TEST_F(Liballocs, ReallocAcrossTheHandleLine) {
     char *new_base = base_of(q);
     EXPECT_EQ(count(REALLOC), 0u) << c.from << " -> " << c.to;
     EXPECT_EQ(count(FREE), 1u) << c.from << " -> " << c.to;
+    EXPECT_EQ(count(FREE, old_base), 1u) << c.from << " -> " << c.to;
+    drain();  // the old handle of a handle->raw realloc waits for it
     EXPECT_EQ(count(FREE, old_base), 1u) << c.from << " -> " << c.to;
     if (alaska_is_handle_ptr(p)) {
       ASSERT_NE(find(FREE, old_base), nullptr);
