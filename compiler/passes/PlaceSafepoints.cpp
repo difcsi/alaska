@@ -331,9 +331,21 @@ bool PlaceSafepointsPass::runImpl(Function &F, const TargetLibraryInfo &TLI) {
         // the dominator tree once.  Alternatively, we could just keep it up to
         // date and use a more natural merged loop.
         SetVector<BasicBlock *> SplitBackedges;
+        bool PollLatch = false;
         for (BasicBlock *Header : Headers) {
           BasicBlock *NewBB = SplitEdge(Term->getParent(), Header, &DT);
+          if (!NewBB) {
+            // SplitEdge cannot split a critical edge out of an indirectbr
+            // (computed goto).  Poll in the latch, right before the
+            // terminator: it runs on every trip around this backedge.
+            PollLatch = true;
+            continue;
+          }
           PollsNeeded.push_back(NewBB->getTerminator());
+          NumBackedgeSafepoints++;
+        }
+        if (PollLatch) {
+          PollsNeeded.push_back(Term);
           NumBackedgeSafepoints++;
         }
       } else {
