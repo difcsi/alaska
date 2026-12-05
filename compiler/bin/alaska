@@ -42,6 +42,39 @@ OPT_FLAGS=(${ALASKA_OPT_FLAGS:-})
 
 phase="link"
 
+# What of an archive the final link may take: get-bc has put the bitcode of
+# every member that has some into the program already, so such a member linked
+# again as an object defines its symbols twice -- certain under --whole-archive.
+# Sets LINK_ARCHIVE to the archive itself if no member has bitcode, to nothing
+# if all have, and otherwise to a copy holding only the members without (in a
+# directory removed at exit). Not in a subshell: the directory must outlive it.
+ARCHIVE_TMP=
+archive_for_link() {
+	local a="$1" m abs
+	local -a all with without
+	mapfile -t all < <(ar t "$a" 2>/dev/null)
+	mapfile -t with < <(readelf -S "$a" 2>/dev/null | awk '
+		/^File: / { m = $0; sub(/^File: .*\(/, "", m); sub(/\)$/, "", m) }
+		/\.llvm_bc/ { print m }')
+	for m in "${all[@]}"; do
+		[[ " ${with[*]} " == *" $m "* ]] || without+=("$m")
+	done
+	LINK_ARCHIVE=
+	if [ ${#with[@]} -eq 0 ]; then
+		LINK_ARCHIVE="$a"
+	elif [ ${#without[@]} -gt 0 ]; then
+		if [ -z "$ARCHIVE_TMP" ]; then
+			ARCHIVE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/alaska-ar.XXXXXX")
+			trap 'rm -rf "$ARCHIVE_TMP"' EXIT
+		fi
+		local d
+		d=$(mktemp -d "$ARCHIVE_TMP/a.XXXXXX")
+		abs=$(realpath "$a")
+		(cd "$d" && ar x "$abs" "${without[@]}" && ar rcs objects.a "${without[@]}")
+		LINK_ARCHIVE="$d/objects.a"
+	fi
+}
+
 # Some tools (CIL's cilly, autoconf, libtool) run the compiler only to query it
 # -- `-dumpversion`, `--version`, `-print-*` -- never to build anything. These
 # must answer like a plain compiler and must NOT enter the bitcode/link pipeline
@@ -168,9 +201,26 @@ do
 				OPT_ARGS+=("$1")
 				shift
 				;;
-			-l*|-L*|-Wl,*)
+			-l*|-L*)
 				COLLECT_CLANG_ARGS+=("$1")
 				LINK_FLAGS+=("$1")
+				shift
+				;;
+			# An archive inside the flag (-Wl,--whole-archive,x.a,...) is linked
+			# as one given on its own is, below.
+			-Wl,*)
+				COLLECT_CLANG_ARGS+=("$1")
+				IFS=, read -ra wl <<< "${1#-Wl,}"
+				flag=-Wl
+				for w in "${wl[@]}"; do
+					if [[ "$w" == *.a && -f "$w" ]]; then
+						archive_for_link "$w"
+						w="$LINK_ARCHIVE"
+						[ -n "$w" ] || continue
+					fi
+					flag+=",$w"
+				done
+				[ "$flag" == -Wl ] || LINK_FLAGS+=("$flag")
 				shift
 				;;
 			-Xlinker)
@@ -180,9 +230,14 @@ do
 				shift
 				;;
 			# A library given by path is searched again at the final link, as an
-			# -l one is. An archive member whose bitcode get-bc read back defines
-			# nothing left undefined there, so only the others are linked.
-			*.a|*.so|*.so.[0-9]*)
+			# -l one is; of an archive, only the members without bitcode.
+			*.a)
+				COLLECT_CLANG_ARGS+=("$1")
+				archive_for_link "$1"
+				[ -n "$LINK_ARCHIVE" ] && LINK_FLAGS+=("$LINK_ARCHIVE")
+				shift
+				;;
+			*.so|*.so.[0-9]*)
 				COLLECT_CLANG_ARGS+=("$1")
 				LINK_FLAGS+=("$1")
 				shift
