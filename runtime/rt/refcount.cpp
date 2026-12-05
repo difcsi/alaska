@@ -393,6 +393,8 @@ unsigned long alaska_cycles_collected(void) {
 // contrib/liballocs/src/allocators/alaska.c.
 extern "C" int  __liballocs_alaska_manual_pinned(void *base) __attribute__((weak));
 extern "C" void __liballocs_notify_alaska_free(void *base)   __attribute__((weak));
+// Set around the reclaim's hfree calls (rt/halloc.cpp, see alaska_hfree_now).
+extern thread_local bool alaska_hfree_in_barrier;
 
 namespace alaska {
 
@@ -468,7 +470,11 @@ namespace alaska {
       if (&__liballocs_notify_alaska_free) {
         auto *m = alaska::Mapping::from_handle_safe(h);
         if (m) __liballocs_notify_alaska_free(m->get_pointer());
+        // liballocs with lifetime policies interposes hfree; ours (or a call liballocs
+        // makes back into alaska_hfree_now) frees on the raw tc, as the barrier holds its lock.
+        alaska_hfree_in_barrier = true;
         hfree(h); // we might hijack this from liballocs
+        alaska_hfree_in_barrier = false;
       } else {
         // hfree(h);
         ::alaska_hfree_dec_children(h);
