@@ -497,6 +497,11 @@ namespace alaska {
   // otherwise a queued handle at refcount 0 lingers in the nullcount set and is
   // reclaimed while it still sits in our queue -> double free.
   void ThreadCache::defer_free(void *handle) {
+    ck::scoped_lock l(this->lock);
+    defer_free_locked(handle);
+  }
+
+  void ThreadCache::defer_free_locked(void *handle) {
     alaska::Mapping *m = alaska::Mapping::from_handle_safe(handle);
 
     // dev-rc: a raw object is never queued (it can be huge); its children are
@@ -532,7 +537,7 @@ namespace alaska {
 
     // Backpressure: past either cap, drain this thread's whole queue now.
     if ((size_t)deferred_frees.size() >= kDeferredMaxCount || deferred_bytes >= kDeferredMaxBytes)
-      this->drain_deferred();
+      this->drain_deferred_locked(*this);
   }
 
   // Replay the child decrements recorded at enqueue, then free every queued handle.
@@ -540,6 +545,11 @@ namespace alaska {
   // its slot first would make its dec a free-list-link CAS. Skips a handle already
   // freed elsewhere.
   void ThreadCache::drain_deferred(void) {
+    ck::scoped_lock l(this->lock);
+    drain_deferred_locked(*this);
+  }
+
+  void ThreadCache::drain_deferred_locked(ThreadCache &freer) {
     for (auto *c : deferred_child_decs) {
       if (&alaska_dec_refcount) alaska_dec_refcount(c);
     }
@@ -547,7 +557,7 @@ namespace alaska {
     for (auto *h : deferred_frees) {
       alaska::Mapping *m = alaska::Mapping::from_handle_safe(h);
       if (m != nullptr && m->is_free()) continue;
-      this->hfree(h);
+      freer.hfree(h);
     }
     deferred_frees.clear_with_capacity();
     deferred_bytes = 0;

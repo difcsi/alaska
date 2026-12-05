@@ -143,9 +143,15 @@ namespace alaska {
     // Deferred dec-on-free. alaska_hfree_now queues a handle here (defer_free),
     // recording the live handles it holds, instead of paying the dec-on-free scan
     // and the free on its hot path; drain_deferred replays those decrements and
-    // frees the queue. Only this thread and a world-stopped barrier touch it.
+    // frees the queue. Only this thread and a world-stopped barrier touch it: both
+    // run under `lock`, which the barrier holds from before it stops the world,
+    // so it never stops this thread halfway through the queue.
     void defer_free(void *handle);
     void drain_deferred(void);
+    // The barrier's drain: the caller holds `lock` (with_barrier holds every
+    // thread cache's) and the frees go through `freer`, the caller's own cache,
+    // as this cache's thread may be stopped inside its allocator.
+    void drain_deferred_locked(ThreadCache &freer);
 #endif
 
 
@@ -155,6 +161,7 @@ namespace alaska {
 
    private:
 #if ALASKA_ENABLE_REFCOUNT
+    void defer_free_locked(void *handle);
     ck::vec<void *> deferred_frees;        // handles queued by defer_free
     ck::vec<void *> deferred_child_decs;   // the live children they held at enqueue
     size_t deferred_bytes = 0;             // object bytes held by deferred_frees
