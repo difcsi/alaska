@@ -299,6 +299,7 @@ namespace alaska {
       // 2. huge -> huge - we need to free the original huge object and return a new huge object
       new_data = this->runtime.heap.huge_allocator.allocate(new_size);  // Allocate
       memcpy(new_data, original_data, copy_size);                       // Copy
+      this->runtime.heap.huge_allocator.free(original_data);            // Free the original
       return_value = new_data;
     } else if (old_was_handle and not new_data_is_huge) {
       // 3. handle -> handle - we need to copy the data and update the handle
