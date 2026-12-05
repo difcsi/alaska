@@ -177,6 +177,8 @@ namespace alaska {
     size_t freed = 0;
 #if ALASKA_ENABLE_CYCLE_COLLECTION
     if (no_gc_free_on) return 0;
+    // Marks missing a thread's stack would free what it holds (the scan said so).
+    if (!alaska::barrier::present_scan_complete()) return 0;
     // A cycle root that a stack, register, global or pin alone kept is a candidate
     // again once this barrier's marks no longer find it.
     rt.cycle_collector.recheck_roots(/*present_roots=*/true);
