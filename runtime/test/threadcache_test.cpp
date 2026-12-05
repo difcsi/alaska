@@ -166,6 +166,8 @@ TEST_F(ThreadCacheTest, HreallocHugeToHuge) {
   ASSERT_NE(h, h2);
   // The new object should be a huge object (not a handle)
   ASSERT_EQ(nullptr, alaska::Mapping::from_handle_safe(h2));
+  // And the old one should have been freed
+  ASSERT_FALSE(rt.heap.huge_allocator.owns(h));
 }
 
 TEST_F(ThreadCacheTest, HreallocHugeToHandle) {
