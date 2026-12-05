@@ -129,7 +129,13 @@ void *hcalloc(size_t nmemb, size_t size) {
 #ifdef MALLOC_BYPASS
   return ::calloc(nmemb, size);
 #endif
-  return _halloc(nmemb * size, 1);
+  size_t sz;
+  // nmemb * size must not wrap into a small object, as calloc would not.
+  if (__builtin_mul_overflow(nmemb, size, &sz)) {
+    errno = ENOMEM;
+    return NULL;
+  }
+  return _halloc(sz, 1);
 }
 
 // Reallocate a handle
