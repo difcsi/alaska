@@ -165,14 +165,21 @@ void *alaska_hrealloc(void *handle, size_t new_size) {
   // and not after it with the other cases. (main-rc 88f09484)
   bool leaves_handle =
       old_was_handle && alaska::should_be_huge_object(new_size + alaska::insert_reserve);
+  // The insert ends the object, with its lifetime policies: a new value takes it
+  // over, as a handle's new backing does in ThreadCache::hrealloc. Read now: the
+  // old object may be gone after the realloc.
+  char insert[alaska::insert_reserve ? alaska::insert_reserve : 1];
+  if (alaska::insert_reserve)
+    memcpy(insert, (char *)old_base + alaska_object_size(old_base) - alaska::insert_reserve,
+        alaska::insert_reserve);
   if (leaves_handle) notify_free_base(old_base);
 
   void *result = alaska::hrealloc(handle, new_size);
   if (result == NULL) return NULL;
 
-  // Any realloc with a raw object on either side returns a new value: the new
-  // object's insert is not initialised and liballocs has no record of it. Seed it
-  // as alaska_halloc would, and forget the old object's record. The handle->handle
+  // Any realloc with a raw object on either side returns a new value: liballocs
+  // has no record of it. Record it as alaska_halloc would, give it the old
+  // object's insert, and forget the old object's record. The handle->handle
   // case keeps its insert (ThreadCache::hrealloc moves it to the new end), so its
   // lifetime-policy mask (e.g. a manual pin) survives; liballocs' record, keyed
   // by the handle, is still the object's, but the object has a new base and size.
@@ -181,6 +188,9 @@ void *alaska_hrealloc(void *handle, size_t new_size) {
     void *new_base = alaska_liballocs_backing_base(result);
     if (!leaves_handle && old_base != new_base) notify_free_base(old_base);
     notify_alloc_base(new_base, new_size);
+    if (alaska::insert_reserve)
+      memcpy((char *)new_base + alaska_object_size(new_base) - alaska::insert_reserve, insert,
+          alaska::insert_reserve);
   } else if (__liballocs_notify_alaska_realloc != nullptr) {
     __liballocs_notify_alaska_realloc(old_base, alaska_liballocs_backing_base(result), new_size);
   }

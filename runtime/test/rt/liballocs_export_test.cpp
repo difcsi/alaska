@@ -320,7 +320,7 @@ TEST_F(Liballocs, ReallocInPlace) {
 }
 
 // 88f09484: across the 4 KB line the value changes; the old object's record is
-// dropped and the new one's seeded afresh (its insert included).
+// dropped and the new one's made afresh.
 TEST_F(Liballocs, ReallocAcrossTheHandleLine) {
   struct {
     size_t from, to;
@@ -443,6 +443,25 @@ TEST_F(LiballocsReuse, FlushDoesNotNotifyAgain) {
   EXPECT_TRUE(stashed);
 }
 #endif
+
+// Across the line too the object keeps its insert, and with it the lifetime
+// policies a client attached (here the manual one, bit 0): only liballocs' record
+// is made afresh.
+TEST_F(Liballocs, ReallocAcrossTheHandleLineKeepsTheInsert) {
+  if (!kReserve) GTEST_SKIP() << "no insert in this build";
+  constexpr uint64_t kPinned = kInsert | (0x1ull << 60);
+  struct {
+    size_t from, to;
+  } cases[] = {{40, 8192}, {8192, 40}, {8192, 1 << 20}, {1 << 20, 8192}};
+  for (auto c : cases) {
+    void *p = alaska_halloc(c.from);
+    *insert_of(base_of(p)) = kPinned;
+    void *q = alaska_hrealloc(p, c.to);
+    ASSERT_NE(q, nullptr);
+    EXPECT_EQ(*insert_of(base_of(q)), kPinned) << c.from << " -> " << c.to;
+    alaska_hfree(q);
+  }
+}
 
 #if ALASKA_ENABLE_REFCOUNT && ALASKA_ENABLE_CYCLE_COLLECTION
 // The GC frees a dead handle without the program's hfree; liballocs is told all
