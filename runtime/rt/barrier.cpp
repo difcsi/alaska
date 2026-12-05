@@ -262,7 +262,7 @@ __attribute__((noinline)) static void pin_own_roots(bool marked) {
 // a present handle as a root) in the barrier callback. The scan runs inside the
 // existing barrier signal handler -- no extra signal, no extra rendezvous.
 //
-// dev-rc: armed per orchestrator (alaska_gc_present_scan_set arms the calling
+// dev-rc: armed per orchestrator (present_scan_arm arms the calling
 // thread), and begin() clears the bitmap under barrier_lock, so two threads that
 // both want a barrier cannot clear each other's marks.
 // dev-rc: the reclaim and the collector take what no scanned stack, register or
@@ -332,8 +332,7 @@ __attribute__((noinline)) static void present_scan_own(void) {
   scan_conservative_present(sp_lo, sp_hi);
 }
 
-// Arm (or disarm) the present scan for the barriers the calling thread runs.
-extern "C" void alaska_gc_present_scan_set(int on) { present_scan_armed = on != 0; }
+void alaska::barrier::present_scan_arm(bool on) { present_scan_armed = on; }
 
 // The main executable's initialized data + BSS hold handle-typed C globals, which are GC roots
 // exactly like the stack and registers -- but nothing else scans them. A handle reachable ONLY
@@ -347,7 +346,7 @@ extern "C" void alaska_gc_present_scan_set(int on) { present_scan_armed = on != 
 // standard linker symbols still loads (they then resolve to 0 and the scan is skipped).
 extern "C" char __data_start[] __attribute__((weak));
 extern "C" char _end[] __attribute__((weak));
-extern "C" void alaska_gc_scan_globals_present(void) {
+static void scan_globals_present(void) {
   if (!g_present_scan) return;
   void *lo = (void *)__data_start, *hi = (void *)_end;
   if (lo == nullptr || hi == nullptr || lo >= hi) return;  // symbols absent/unresolved
@@ -368,7 +367,7 @@ static void present_scan_begin(void) {
 // The world is stopped: the globals hold still.
 static void present_scan_stopped(void) {
   if (!present_scan_armed) return;
-  alaska_gc_scan_globals_present();
+  scan_globals_present();
 }
 
 static void present_scan_end(void) { __atomic_store_n(&g_present_scan, 0, __ATOMIC_RELEASE); }
@@ -379,6 +378,7 @@ static inline void present_scan_self(void*, ucontext_t*) {}
 static inline void present_scan_begin(void) {}
 static inline void present_scan_stopped(void) {}
 static inline void present_scan_end(void) {}
+void alaska::barrier::present_scan_arm(bool) {}
 #endif  // ALASKA_ENABLE_REFCOUNT
 
 
