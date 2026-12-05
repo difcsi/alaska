@@ -19,8 +19,8 @@ static bool nullcount_has(void *h) {
   return found;
 }
 
-// alaska_hfree queues the free and its children's decs. Nothing drains the queue
-// but its own backpressure yet, so free small objects until a parent's dec lands.
+// alaska_hfree queues the free and its children's decs. Free small objects until
+// a parent's dec lands: the queue's backpressure, or a periodic barrier, drains it.
 static bool drain_deferred_frees(void) {
   void *child = alaska_halloc(8);
   void *parent = alaska_halloc(8);
@@ -153,15 +153,20 @@ TEST(Refcount, RecycledRawObjectIsZero) {
 }
 
 TEST(Refcount, DeferredFreeDecsChildrenAtTheDrain) {
-  void *a = alaska_halloc(16);
-  void *parent = alaska_halloc(2 * sizeof(void *));
-  alaska_inc_refcount(a);
-  words_of(parent)[1] = a;
-  alaska_hfree(parent);
-  EXPECT_EQ(alaska_get_refcount(a), 1ul);  // queued, not yet dropped
-  ASSERT_TRUE(drain_deferred_frees());
-  EXPECT_EQ(alaska_get_refcount(a), 0ul);
-  alaska_hfree(a);
+  // The periodic barrier drains every queue too: retry if it got in between.
+  bool queued = false;
+  for (int attempt = 0; attempt < 5 && !queued; attempt++) {
+    void *a = alaska_halloc(16);
+    void *parent = alaska_halloc(2 * sizeof(void *));
+    alaska_inc_refcount(a);
+    words_of(parent)[1] = a;
+    alaska_hfree(parent);
+    queued = alaska_get_refcount(a) == 1;  // queued, not yet dropped
+    ASSERT_TRUE(drain_deferred_frees());
+    EXPECT_EQ(alaska_get_refcount(a), 0ul);
+    alaska_hfree(a);
+  }
+  EXPECT_TRUE(queued);
 }
 
 TEST(Refcount, IncHandlesInRangeAfterCopy) {

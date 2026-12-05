@@ -40,8 +40,14 @@ static void release(void *h) {
 
 class Cycles : public ::testing::Test {
  public:
-  // Start from an empty candidate set: other tests leave their own behind.
-  void SetUp() override { alaska_collect_cycles(); }
+  // Start from an empty candidate set: other tests leave their own behind, and
+  // garbage the periodic barrier would reclaim under the test, adding candidates.
+  void SetUp() override {
+    for (int i = 0; i < 20; i++) {
+      unsigned long n = alaska_refcount_reclaim() + alaska_collect_cycles();
+      if (n == 0 && alaska_cycle_candidate_count() == 0) break;
+    }
+  }
 };
 
 // A cycle held by this frame's locals: the barrier's scan finds them, so they are
@@ -137,8 +143,7 @@ TEST_F(Cycles, MemberOnTheDeferredQueueIsFreedOnce) {
   store(b, 0, a);
   alaska_inc_refcount(b);
   alaska_dec_refcount(b);
-  alaska_hfree(a);
-  EXPECT_EQ(alaska_get_refcount(b), 1ul);  // queued, not yet dropped
+  alaska_hfree(a);  // queued (unless the periodic barrier drains it at once)
 
   // The queue drains before the collection: a is freed by the drain alone, and
   // b, at zero, is on the zero-refcount set rather than a cycle member (this frame
