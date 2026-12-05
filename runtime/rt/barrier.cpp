@@ -378,10 +378,11 @@ void alaska::barrier::get_pinned_handles(bool pin) {
       void** localSet = (void**)(reg + psi.offset);
       for (uint32_t i = 0; i < psi.count; i++) {
         void* p = localSet[i];
-        if (rt.is_valid_handle(p)) {
-          auto* m = alaska::Mapping::from_handle(p);
-          m->set_pinned(pin);
-        }
+        // dev-rc: is_live_handle, not valid_handle: a stale word can name a slab's
+        // header slot, whose HandleSlab pointer set_pinned would corrupt.
+        if (not alaska::Mapping::could_be_aligned_handle(p)) continue;
+        auto* m = alaska::Mapping::from_handle(p);
+        if (rt.handle_table.is_live_handle(m)) m->set_pinned(pin);
       }
     }
   }
