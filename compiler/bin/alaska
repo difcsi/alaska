@@ -253,6 +253,10 @@ do
 			# Linker options given with -Xlinker go to the FINAL link too, each
 			# with its argument.
 			-Xlinker)
+				if [ $# -lt 2 ]; then
+					echo "alaska: error: argument to '-Xlinker' is missing (expected 1 value)" >&2
+					exit 1
+				fi
 				COLLECT_CLANG_ARGS+=("$1" "$2")
 				LINK_FLAGS+=("$1" "$2")
 				shift
