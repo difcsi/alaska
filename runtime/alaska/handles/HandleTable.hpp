@@ -123,7 +123,7 @@ namespace alaska {
     }
 
     // A never-allocated mapping is all zero: not invl, but no pointer either.
-    bool allocated(alaska::Mapping *m) const {
+    static bool allocated(alaska::Mapping *m) {
       return !m->is_free() && m->get_pointer() != nullptr;
     }
 

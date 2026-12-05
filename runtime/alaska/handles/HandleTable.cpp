@@ -184,8 +184,9 @@ namespace alaska {
       return false;
     }
 
-    auto *slab = m_slabs[idx];
-    return slab->allocated(m);
+    // No m_slabs[idx] load: this runs unlocked (conservative scans, the barrier),
+    // and fresh_slab may be growing m_slabs, freeing the buffer being read.
+    return HandleSlab::allocated(m);
   }
 
 
