@@ -5,7 +5,7 @@
 //
 // It is shared by two passes that ask opposite questions of the same walk:
 //
-//   * AlaskaStackPromotePass promotes an address-taken `alloca` to a `halloc`
+//   * AlaskaStackPromotePass promotes an address-taken `alloca` to an `alaska_halloc`
 //     handle. It promotes when the address escapes (`taken`).
 //
 //   * AlaskaReplacementPass keeps a non-escaping `malloc`/`calloc` raw instead of
@@ -36,12 +36,12 @@ struct EscapeInfo {
   llvm::SmallPtrSet<llvm::IntrinsicInst *, 4> lifetimeMarkers;
 
   // When analyzeEscape runs with `allocatorCallsAreUses`, calls that *consume*
-  // the pointer as a deallocation/size query (free/hfree/malloc_usable_size/
+  // the pointer as a deallocation/size query (free/alaska_hfree/malloc_usable_size/
   // alaska_usable_size) are recorded here instead of being treated as escapes,
   // so the caller can keep those calls on the same allocator as the allocation.
   llvm::SmallPtrSet<llvm::CallBase *, 4> deallocUses;
 
-  // When `followReallocChain` is set, realloc/hrealloc calls reached at their
+  // When `followReallocChain` is set, realloc/alaska_hrealloc calls reached at their
   // pointer slot are recorded here (to be kept on the same allocator), and their
   // results are followed as a continuation of the same logical allocation.
   llvm::SmallPtrSet<llvm::CallBase *, 4> reallocUses;
@@ -62,10 +62,10 @@ struct EscapeInfo {
 //
 // `allocatorCallsAreUses`: when false (default) every call that takes the
 // address is an escape -- StackPromote's original behavior. When true, calls to
-// free/hfree/malloc_usable_size/alaska_usable_size at their pointer slot (arg 0)
+// free/alaska_hfree/malloc_usable_size/alaska_usable_size at their pointer slot (arg 0)
 // are recorded in `deallocUses` rather than counted as escapes.
 //
-// `followReallocChain`: when true, realloc/hrealloc at the pointer slot is
+// `followReallocChain`: when true, realloc/alaska_hrealloc at the pointer slot is
 // recorded in `reallocUses` and its result is followed (the realloc result joins
 // `regionProducers`); when false, realloc is treated as an ordinary escape.
 //

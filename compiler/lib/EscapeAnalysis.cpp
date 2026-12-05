@@ -12,7 +12,7 @@ namespace alaska {
 // escape NOR frees it -- both of which would make keeping the caller's allocation
 // raw unsound. (`nocapture` alone is not enough: `free` itself is nocapture, so a
 // nocapture callee may still free the argument, and that free -- rewritten to
-// hfree module-wide and unseen in the caller -- would leak a raw pointer.)
+// alaska_hfree module-wide and unseen in the caller -- would leak a raw pointer.)
 //
 // Fast path: a call that does not capture the pointer AND only reads memory
 // cannot keep a copy of it and cannot free it (freeing writes). Sound even for
@@ -149,12 +149,12 @@ EscapeInfo analyzeEscape(Value *root, const std::set<std::string> *hints,
         if (allocatorCallsAreUses && argIdx == 0) {
           if (auto *callee = dyn_cast<Function>(cb->getCalledOperand()->stripPointerCasts())) {
             StringRef name = callee->getName();
-            if (name == "free" || name == "hfree" || name == "malloc_usable_size" ||
+            if (name == "free" || name == "alaska_hfree" || name == "malloc_usable_size" ||
                 name == "alaska_usable_size") {
               info.deallocUses.insert(cb);
               continue;
             }
-            if ((name == "realloc" || name == "hrealloc") && followReallocChain) {
+            if ((name == "realloc" || name == "alaska_hrealloc") && followReallocChain) {
               // The realloc result is a continuation of the same logical
               // allocation: record the call and follow its result. (Without
               // followReallocChain, realloc falls through to the escape handling
