@@ -44,7 +44,7 @@ class Cycles : public ::testing::Test {
   void SetUp() override { alaska_collect_cycles(); }
 };
 
-TEST_F(Cycles, GarbageCycleGoesToTheZeroRefcountSet) {
+TEST_F(Cycles, GarbageCycleIsProvenGarbage) {
   void *a = alaska_halloc(32), *b = alaska_halloc(32);
   store(a, 0, b);
   store(b, 0, a);
@@ -58,7 +58,7 @@ TEST_F(Cycles, GarbageCycleGoesToTheZeroRefcountSet) {
   EXPECT_EQ(alaska_cycle_candidate_count(), 0ul);
   for (void *h : {a, b}) {
     EXPECT_EQ(alaska_get_refcount(h), 0ul);
-    EXPECT_TRUE(nullcount_has(h));
+    EXPECT_FALSE(nullcount_has(h));  // the collector's own list, not the set
   }
   release(a);
   release(b);
@@ -72,7 +72,7 @@ TEST_F(Cycles, SelfCycleIsCollected) {
   make_candidate(a);
   EXPECT_EQ(alaska_collect_cycles(), 1ul);
   EXPECT_EQ(alaska_get_refcount(a), 0ul);
-  EXPECT_TRUE(nullcount_has(a));
+  EXPECT_FALSE(nullcount_has(a));
   release(a);
 }
 

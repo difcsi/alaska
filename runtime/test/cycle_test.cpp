@@ -305,9 +305,9 @@ TEST_F(CycleTest, HeapGarbageCycleIsCollected) {
   // directly without a barrier manager.
   size_t reclaimed = runtime.cycle_collector.collect(*tc);
 
-  // Both members of the garbage cycle are handed to the zero-refcount set at
-  // refcount 0, still allocated: the stackscan reclaim frees them once no stack
-  // holds them.
+  // Both members of the garbage cycle are on the collector's garbage list at
+  // refcount 0, still allocated, and not on the zero-refcount set: the barrier
+  // frees them right after, without dec-on-free.
   ASSERT_EQ(reclaimed, 2u);
   ASSERT_EQ(runtime.cycle_collector.total_collected(), 2u);
   ASSERT_EQ(runtime.cycle_collector.candidate_count(), 0u);
@@ -315,8 +315,12 @@ TEST_F(CycleTest, HeapGarbageCycleIsCollected) {
   EXPECT_EQ(b->get_refcount(), 0u);
   EXPECT_TRUE(runtime.handle_table.is_live_handle(a));
   EXPECT_TRUE(runtime.handle_table.is_live_handle(b));
-  EXPECT_TRUE(on_nullcount(a));
-  EXPECT_TRUE(on_nullcount(b));
+  EXPECT_FALSE(on_nullcount(a));
+  EXPECT_FALSE(on_nullcount(b));
+  ck::vec<alaska::Mapping *> garbage;
+  runtime.cycle_collector.take_garbage(garbage);
+  ASSERT_EQ(garbage.size(), 2);
+  EXPECT_TRUE((garbage[0] == a && garbage[1] == b) || (garbage[0] == b && garbage[1] == a));
 
   tc->hfree(ha);
   tc->hfree(hb);
@@ -417,12 +421,15 @@ TEST_F(CycleTest, CollectedSlotsAreReusable) {
   EXPECT_EQ(runtime.cycle_collector.collect(*tc), 3u);
   for (void *h : {ha, hb, hs}) {
     EXPECT_EQ(map(h)->get_refcount(), 0u);
-    EXPECT_TRUE(on_nullcount(map(h)));
+    EXPECT_FALSE(on_nullcount(map(h)));
   }
-  // What the stackscan reclaim does with them: free, without a second dec of
-  // what they hold (trial deletion already took those edges out).
-  for (void *h : {ha, hb, hs})
-    tc->hfree(h);
+  // What the barrier does with them: free, without a second dec of what they
+  // hold (trial deletion already took those edges out).
+  ck::vec<alaska::Mapping *> garbage;
+  runtime.cycle_collector.take_garbage(garbage);
+  EXPECT_EQ(garbage.size(), 3);
+  for (auto *m : garbage)
+    tc->hfree(m->to_handle());
 
   int reused = 0;
   ck::vec<void *> fresh;
@@ -451,4 +458,61 @@ TEST_F(CycleTest, HfreeForgetsTheCandidate) {
   tc->hfree(h);
   EXPECT_EQ(runtime.cycle_collector.candidate_count(), 0u);
   EXPECT_EQ(runtime.cycle_collector.collect(*tc), 0u);
+}
+
+
+// A cycle member only the barrier's conservative scan found (present) is a root:
+// nothing in its cycle is garbage, and no count changes.
+TEST_F(CycleTest, PresentMemberKeepsItsCycle) {
+  void *ha = object(64), *hb = object(64);
+  store(ha, 0, hb);
+  store(hb, 0, ha);
+  runtime.cycle_collector.register_candidate(map(ha));
+  runtime.cycle_collector.register_candidate(map(hb));
+  alaska::gc::present_clear();
+  alaska::gc::present_mark(map(ha));
+
+  EXPECT_EQ(runtime.cycle_collector.collect(*tc, true), 0u);
+  EXPECT_EQ(map(ha)->get_refcount(), 1u);
+  EXPECT_EQ(map(hb)->get_refcount(), 1u);
+
+  // Without the marks it is garbage.
+  runtime.cycle_collector.register_candidate(map(ha));
+  EXPECT_EQ(runtime.cycle_collector.collect(*tc), 2u);
+  ck::vec<alaska::Mapping *> garbage;
+  runtime.cycle_collector.take_garbage(garbage);
+  for (auto *m : garbage)
+    tc->hfree(m->to_handle());
+}
+
+
+// A garbage member's edge to an object outside the cycle stays taken out. An
+// object left at 0 that way (a stack holds it) goes on the zero-refcount set; one
+// still above 0 becomes a candidate.
+TEST_F(CycleTest, GarbageMembersChildrenAreRoutedAsByADecrement) {
+  void *ha = object(64), *hb = object(64), *hz = object(64), *hl = object(64);
+  store(ha, 0, hb);
+  store(hb, 0, ha);
+  store(hb, 1, hz);  // z: only b, and a stack
+  store(hb, 2, hl);  // l: b, and an outside count
+  map(hl)->inc_refcount();
+  runtime.cycle_collector.register_candidate(map(ha));
+  runtime.cycle_collector.register_candidate(map(hb));
+  alaska::gc::present_clear();
+  alaska::gc::present_mark(map(hz));
+
+  EXPECT_EQ(runtime.cycle_collector.collect(*tc, true), 2u);
+  EXPECT_EQ(map(hz)->get_refcount(), 0u);
+  EXPECT_TRUE(on_nullcount(map(hz)));
+  EXPECT_EQ(map(hl)->get_refcount(), 1u);
+  EXPECT_FALSE(on_nullcount(map(hl)));
+  EXPECT_EQ(runtime.cycle_collector.candidate_count(), 1u);
+
+  ck::vec<alaska::Mapping *> garbage;
+  runtime.cycle_collector.take_garbage(garbage);
+  for (auto *m : garbage)
+    tc->hfree(m->to_handle());
+  map(hl)->dec_refcount();
+  tc->hfree(hz);
+  tc->hfree(hl);
 }
