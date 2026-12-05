@@ -64,6 +64,8 @@ namespace alaska {
     // Arm (or disarm) the present scan of stacks, registers and globals for the
     // barriers the calling thread runs (REFCOUNT builds; see barrier.cpp).
     void present_scan_arm(bool on);
+    // In the callback: did this barrier's scan cover every thread that holds roots?
+    bool present_scan_complete(void);
 
   }  // namespace barrier
 }  // namespace alaska

@@ -274,6 +274,23 @@ __attribute__((noinline)) static void pin_own_roots(bool marked) {
 
 #if ALASKA_ENABLE_REFCOUNT
 static volatile int g_present_scan = 0;
+// Set when a thread that holds roots could not be scanned (its stack top is
+// unknown): this barrier's marks miss its stack, so the GC must not use them.
+static int g_present_incomplete = 0;
+
+// A thread with roots and no stack top on record: the marks are incomplete. Says
+// so once, naming the thread (write(2): this may run in the signal handler).
+static void present_scan_cannot(void) {
+  __atomic_store_n(&g_present_incomplete, 1, __ATOMIC_RELEASE);
+  static int said = 0;
+  if (__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) return;
+  char msg[200];
+  int n = snprintf(msg, sizeof(msg),
+      "alaska: thread %ld has no known stack top (pthread_getattr_np failed), so its stack "
+      "cannot be scanned: the GC frees nothing while it runs\n",
+      (long)syscall(SYS_gettid));
+  if (n > 0) (void)!write(STDERR_FILENO, msg, n);
+}
 static thread_local bool present_scan_armed = false;
 
 // Mark one candidate word present iff it names a live (allocated, non-free)
@@ -316,6 +333,7 @@ static inline void present_scan_self(void* sp_lo, ucontext_t* uc) {
   if (!g_present_scan) return;
   if (alaska::thread_tracking::my_state.holds_no_roots) return;
   void* sp_hi = alaska::thread_tracking::my_state.stack_top;
+  if (!sp_hi) return present_scan_cannot();
   scan_conservative_present(sp_lo, sp_hi);
   scan_registers_present(uc);
 }
@@ -326,13 +344,16 @@ static inline void present_scan_self(void* sp_lo, ucontext_t* uc) {
 __attribute__((noinline)) static void present_scan_own(void) {
   if (alaska::thread_tracking::my_state.holds_no_roots) return;
   void* sp_hi = alaska::thread_tracking::my_state.stack_top;
-  if (!sp_hi) return;
+  if (!sp_hi) return present_scan_cannot();
   __builtin_unwind_init();
   void* sp_lo = __builtin_alloca(2 * sizeof(void*));
   scan_conservative_present(sp_lo, sp_hi);
 }
 
 void alaska::barrier::present_scan_arm(bool on) { present_scan_armed = on; }
+bool alaska::barrier::present_scan_complete(void) {
+  return present_scan_armed && !__atomic_load_n(&g_present_incomplete, __ATOMIC_ACQUIRE);
+}
 
 // The main executable's initialized data + BSS hold handle-typed C globals, which are GC roots
 // exactly like the stack and registers -- but nothing else scans them. A handle reachable ONLY
@@ -359,6 +380,7 @@ static void scan_globals_present(void) {
 // still move a handle from its stack into a global after the global was scanned.
 static void present_scan_begin(void) {
   if (!present_scan_armed) return;
+  __atomic_store_n(&g_present_incomplete, 0, __ATOMIC_RELAXED);
   alaska::gc::present_clear();
   __atomic_store_n(&g_present_scan, 1, __ATOMIC_RELEASE);
   present_scan_own();
@@ -379,6 +401,7 @@ static inline void present_scan_begin(void) {}
 static inline void present_scan_stopped(void) {}
 static inline void present_scan_end(void) {}
 void alaska::barrier::present_scan_arm(bool) {}
+bool alaska::barrier::present_scan_complete(void) { return false; }
 #endif  // ALASKA_ENABLE_REFCOUNT
 
 
