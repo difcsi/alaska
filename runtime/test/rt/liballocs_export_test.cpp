@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <atomic>
+#include <string>
 
 // What liballocs sees of alaska: the metadata queries in rt/liballocs_export.cpp
 // and the notifications rt/halloc.cpp and the GC send it. The hooks liballocs
@@ -316,6 +317,74 @@ TEST_F(Liballocs, ReallocAcrossTheHandleLine) {
     alaska_hfree(q);
   }
 }
+
+#if ALASKA_ENABLE_REUSE_CACHE
+// The reuse cache keeps a handle the program frees and hands it out again, same
+// handle and base: liballocs sees it freed once and allocated again, and the
+// barrier's flush of the cache does not tell it a second time. Only a
+// synchronous free stashes, so these run under ALASKA_NO_FREE_DEC_DEFER=1, a
+// ctest of their own (runtime/CMakeLists.txt). The periodic barrier may flush a
+// stash before the test sees it: each tries again.
+class LiballocsReuse : public Liballocs {
+ public:
+  void SetUp() override {
+    if (getenv("ALASKA_NO_FREE_DEC_DEFER") == nullptr)
+      GTEST_SKIP() << "only a synchronous free stashes: run with ALASKA_NO_FREE_DEC_DEFER=1";
+    Liballocs::SetUp();
+  }
+};
+
+// The kinds of the events for `base`, in order.
+static std::string kinds_of(void *base) {
+  std::string out;
+  size_t n = g_nevents.load();
+  if (n > kMaxEvents) n = kMaxEvents;
+  for (size_t i = 0; i < n; i++)
+    if (g_events[i].base == base) out += "AFR"[g_events[i].kind];
+  return out;
+}
+
+TEST_F(LiballocsReuse, FreeStashReuse) {
+  bool reused = false;
+  for (int attempt = 0; attempt < 10 && !reused; attempt++) {
+    g_nevents = 0;
+    void *h = alaska_halloc(40);
+    char *base = base_of(h);
+    alaska_hfree(h);
+    if (!alaska_is_live_handle(h)) continue;  // not stashed, or flushed already
+    void *r = alaska_halloc(40);
+    if (r != h || base_of(r) != base) {
+      alaska_hfree(r);
+      continue;
+    }
+    reused = true;
+    EXPECT_EQ(kinds_of(base), "AFA");
+    auto *e = find(ALLOC, base);
+    ASSERT_NE(e, nullptr);
+    EXPECT_EQ(e->size, 40ul);
+    // reused objects are zeroed and seeded again
+    if (kReserve) EXPECT_EQ(*insert_of(base), kInsert);
+    alaska_hfree(r);
+  }
+  EXPECT_TRUE(reused);
+}
+
+TEST_F(LiballocsReuse, FlushDoesNotNotifyAgain) {
+  bool stashed = false;
+  for (int attempt = 0; attempt < 10 && !stashed; attempt++) {
+    g_nevents = 0;
+    void *h = alaska_halloc(40);
+    char *base = base_of(h);
+    alaska_hfree(h);
+    stashed = alaska_is_live_handle(h);
+    alaska_refcount_reclaim();  // the barrier flushes every reuse cache
+    EXPECT_FALSE(alaska_is_live_handle(h));
+    EXPECT_EQ(count(FREE, base), 1u);
+    EXPECT_EQ(count(ALLOC, base), 1u);
+  }
+  EXPECT_TRUE(stashed);
+}
+#endif
 
 #if ALASKA_ENABLE_REFCOUNT && ALASKA_ENABLE_CYCLE_COLLECTION
 // The GC frees a dead handle without the program's hfree; liballocs is told all
