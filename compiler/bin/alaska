@@ -33,6 +33,9 @@ OPT="-O3"
 # three `malloc(sizeof ...)` arms of a switch into one call, after which all
 # three objects have the type of one arm.
 LLC_FLAGS=(${ALASKA_LLC_FLAGS:-})
+# Likewise for opt. LLVM 21's SimplifyCFG (not 16's) sinks calls that differ
+# only in an argument into one (-simplifycfg-sink-common=false keeps them).
+OPT_FLAGS=(${ALASKA_OPT_FLAGS:-})
 
 phase="link"
 
@@ -228,7 +231,7 @@ else
 
 
   alaska-type-infer ${TMPFILE}
-  opt $OPT ${TMPFILE} -o ${TMPFILE}
+  opt $OPT "${OPT_FLAGS[@]}" ${TMPFILE} -o ${TMPFILE}
 
 	if [ "$BASELINE" == "true" ]; then
 
