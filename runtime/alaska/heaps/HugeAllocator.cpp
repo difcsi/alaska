@@ -10,10 +10,15 @@
  */
 
 #include <alaska/heaps/HugeAllocator.hpp>
+#include <alaska/util/NoStop.hpp>
 #include <sys/mman.h>
 #include <string.h>
 
 namespace alaska {
+
+  // Code in the stop-the-world reaches `lock` (dec-on-free asks owns(), the GC
+  // frees raw children, liballocs' lookups find_containing): every hold of it is
+  // a no-stop region, so the barrier never stops a thread holding it.
 
   static size_t align_up(size_t val, size_t align) {
     return (val + align - 1) & ~(align - 1);
@@ -92,6 +97,7 @@ namespace alaska {
     header->data_offset = data_offset;
 
     if (direct) {
+      alaska::NoStopRegion ns;
       lock.lock();
       direct_maps.add((uintptr_t)ptr);
       lock.unlock();
@@ -109,10 +115,14 @@ namespace alaska {
     }
 
     // Only read the header after the ownership check: a foreign pointer has none.
-    lock.lock();
-    bool found = direct_maps.contains((uintptr_t)ptr);
-    if (found) direct_maps.remove((uintptr_t)ptr);
-    lock.unlock();
+    bool found;
+    {
+      alaska::NoStopRegion ns;
+      lock.lock();
+      found = direct_maps.contains((uintptr_t)ptr);
+      if (found) direct_maps.remove((uintptr_t)ptr);
+      lock.unlock();
+    }
 
     if (!found) return false;
     auto *header = (HugeHeader *)((char *)ptr - sizeof(HugeHeader));
@@ -136,6 +146,7 @@ namespace alaska {
     if (ptr == nullptr) return false;
     if (in_region(ptr)) return true;
 
+    alaska::NoStopRegion ns;
     lock.lock();
     bool found = direct_maps.contains((uintptr_t)ptr);
     lock.unlock();
@@ -163,6 +174,7 @@ namespace alaska {
     size_t total = 0;
     uintptr_t ptr = 0;
 
+    alaska::NoStopRegion ns;
     lock.lock();
     if (in_region(interior)) {
       size_t idx = (addr - (uintptr_t)region_base) / PAGE_SIZE;
@@ -221,6 +233,7 @@ namespace alaska {
   void *HugeAllocator::alloc_page_run(size_t total) {
     size_t pages_needed = total / PAGE_SIZE;
 
+    alaska::NoStopRegion ns;
     lock.lock();
 
     size_t start = search_hint;
@@ -286,6 +299,7 @@ namespace alaska {
     // Zero the run while it is still marked in use: it must not be allocatable before.
     madvise(ptr, total, MADV_DONTNEED);
 
+    alaska::NoStopRegion ns;
     lock.lock();
 
     for (size_t i = start_page; i < start_page + pages; i++) {
