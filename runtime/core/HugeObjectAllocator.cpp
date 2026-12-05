@@ -16,6 +16,7 @@
 #include <alaska/Heap.hpp>
 #include <alaska/HugeObjectAllocator.hpp>
 #include <alaska/liballoc.h>
+#include <alaska/NoStop.h>
 #include <alaska/list_head.h>
 
 // Bytes reserved at the END of every huge object for a liballocs trailing
@@ -52,6 +53,7 @@ namespace alaska {
     }
     ALASKA_ASSERT(strat == HugeAllocationStrategy::CUSTOM_MMAP_BACKED, "Invalid huge strat");
 
+    alaska::NoStopRegion ns;
     ck::scoped_lock l(m_lock);
 
     // Reserve room past the user's bytes for liballocs' trailing insert (0 unless
@@ -86,6 +88,7 @@ namespace alaska {
       return true;
     }
     ALASKA_ASSERT(strat == HugeAllocationStrategy::CUSTOM_MMAP_BACKED, "Invalid huge strat");
+    alaska::NoStopRegion ns;
     ck::scoped_lock l(m_lock);
 
     // Get the HugeHeader object from the user pointer
@@ -104,6 +107,7 @@ namespace alaska {
   size_t HugeObjectAllocator::size_of(void* ptr) {
     if (strat == HugeAllocationStrategy::MALLOC_BACKED) return ::malloc_usable_size(ptr);
 
+    alaska::NoStopRegion ns;
     ck::scoped_lock l(m_lock);
     HugeHeader* header = find_header(ptr);
     if (header != nullptr) {
@@ -116,6 +120,7 @@ namespace alaska {
   bool HugeObjectAllocator::owns(void* ptr) {
     if (strat == HugeAllocationStrategy::MALLOC_BACKED) return true;
 
+    alaska::NoStopRegion ns;
     ck::scoped_lock l(m_lock);
     // If the header is null, this allocator doesn't own it.
     return find_header(ptr) != nullptr;
@@ -150,6 +155,7 @@ namespace alaska {
 
   void* HugeObjectAllocator::object_base(void* interior) {
     if (strat != HugeAllocationStrategy::CUSTOM_MMAP_BACKED) return nullptr;
+    alaska::NoStopRegion ns;
     ck::scoped_lock l(m_lock);
     HugeHeader* header = find_header_containing(interior);
     return header ? header->data() : nullptr;
@@ -157,6 +163,7 @@ namespace alaska {
 
   size_t HugeObjectAllocator::backing_size_of(void* interior) {
     if (strat != HugeAllocationStrategy::CUSTOM_MMAP_BACKED) return 0;
+    alaska::NoStopRegion ns;
     ck::scoped_lock l(m_lock);
     HugeHeader* header = find_header_containing(interior);
     if (header == nullptr) return 0;
@@ -165,6 +172,7 @@ namespace alaska {
 
   bool HugeObjectAllocator::extent_of(void* interior, void** out_base, size_t* out_size) {
     if (strat != HugeAllocationStrategy::CUSTOM_MMAP_BACKED) return false;
+    alaska::NoStopRegion ns;
     ck::scoped_lock l(m_lock);
     HugeHeader* header = find_header_containing(interior);
     if (header == nullptr) return false;
