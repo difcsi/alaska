@@ -475,9 +475,10 @@ TEST_F(CycleTest, PresentMemberKeepsItsCycle) {
   EXPECT_EQ(runtime.cycle_collector.collect(*tc, true), 0u);
   EXPECT_EQ(map(ha)->get_refcount(), 1u);
   EXPECT_EQ(map(hb)->get_refcount(), 1u);
+  // a stays a candidate: no count changes when its mark goes.
+  EXPECT_EQ(runtime.cycle_collector.candidate_count(), 1u);
 
   // Without the marks it is garbage.
-  runtime.cycle_collector.register_candidate(map(ha));
   EXPECT_EQ(runtime.cycle_collector.collect(*tc), 2u);
   ck::vec<alaska::Mapping *> garbage;
   runtime.cycle_collector.take_garbage(garbage);

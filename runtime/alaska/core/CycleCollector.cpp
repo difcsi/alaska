@@ -190,6 +190,9 @@ namespace alaska {
       // Those references are not counted in the refcount (deferred reference
       // counting, cf. Deutsch & Bobrow), so this is how we see them here.
       if (s->get_refcount() > 0 || is_root(s)) {
+        // dev-rc: live only by a root the count does not see: nothing tells the
+        // collector when that root goes, so it stays a candidate (see collect).
+        if (s->get_refcount() == 0) uncounted_roots.push(s);
         scan_black(tc, s);
       } else {
         set_color(s, Color::White);
@@ -245,6 +248,7 @@ namespace alaska {
   size_t CycleCollector::collect(alaska::ThreadCache &tc, bool present_roots) {
     ck::vec<alaska::Mapping *> to_free;
     use_present = present_roots;
+    uncounted_roots.clear_with_capacity();
 
     {
       // Drain the per-handle candidate shards into the working buffer. The world is
@@ -317,6 +321,12 @@ namespace alaska {
     }
     for (auto *s : to_free)
       set_color(s, Color::Black);
+
+    // A cycle that only a stack, register, global or pin kept alive this time is
+    // garbage once that goes, with no count changing to make it a candidate again.
+    // (One the members' edges left at 0 is on the zero-refcount set instead.)
+    for (auto *s : uncounted_roots)
+      if (s->get_refcount() > 0) register_candidate(s);
 
     // Hand the proven members over. Nothing is freed here.
     size_t freed = 0;

@@ -170,6 +170,7 @@ namespace alaska {
 
     size_t num_collected = 0;
     bool use_present = false;              // this collect's present_roots
+    ck::vec<alaska::Mapping *> uncounted_roots;  // kept live by is_root alone
     ck::vec<alaska::Mapping *> garbage;    // proven members, for take_garbage
   };
 
