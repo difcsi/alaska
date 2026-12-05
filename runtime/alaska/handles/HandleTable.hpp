@@ -90,6 +90,12 @@ namespace alaska {
       // TODO: local/free???
       free_list.free_local((void *)m);
     }
+    // A free from a thread that does not allocate from this slab: the local list
+    // is its allocator's alone, so push to the remote list, which alloc_slow
+    // swaps in.
+    __attribute__((always_inline)) inline void free_remote(Mapping *m) {
+      free_list.free_remote((void *)m);
+    }
 
     void mlock(void);  // `mlock` the memory behind this slab
 
