@@ -61,8 +61,16 @@ namespace alaska {
     // another allocator (for example glibc) is never owned.
     bool owns(void *ptr);
 
+    // For liballocs (rt/liballocs_export.cpp): the caller's pointer of the live
+    // object whose usable bytes hold `interior`, or null. Not the header, not past
+    // the usable end.
+    void *object_base(void *interior);
+    // The whole run or mapping of the live object holding `interior`.
+    bool extent_of(void *interior, void **out_base, size_t *out_size);
+
    private:
     bool in_region(void *ptr);
+    void *find_containing(void *interior, void **out_base, size_t *out_size);
     void *place(void *base, size_t total, size_t data_offset, bool direct);
     void *alloc_page_run(size_t total);
     void free_page_run(void *ptr, size_t total);
