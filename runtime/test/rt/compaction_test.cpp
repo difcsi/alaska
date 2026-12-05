@@ -201,17 +201,36 @@ __attribute__((noinline)) static bool moved(uintptr_t handle, uintptr_t base) {
 }
 
 TEST(Compaction, ARawPointerNearAPagesEndHoldsItsObject) {
-  // Complemented: this frame must not hold the page itself.
-  volatile uintptr_t target = near_page_end();
-  volatile uintptr_t at = hide(alaska_translate(unhide(target)));
-  std::atomic<int> step{0};
+  // The holder takes the raw pointer only, not the handle, when step is 0.
+  std::atomic<int> step{-1};
+  volatile uintptr_t target, at;  // complemented: this frame must not hold the page
   std::thread holder([&] {
-    void *volatile raw = unhide(at);  // the raw pointer only, not the handle
-    step = 1;
-    while (step != 2) sched_yield();
+    void *volatile raw = nullptr;
+    while (step != 2) {
+      if (step == 0) {
+        raw = unhide(at);
+        step = 1;
+      }
+      sched_yield();
+    }
     (void)raw;
   });
-  while (step != 1) sched_yield();
+  // The barrier thread may compact between the translation and the hold (in the
+  // gcc build it did, every time, while the holder thread was starting): then
+  // start again with a new object, until the hold is on the object's place.
+  for (int tries = 0;; tries++) {
+    if (tries == 20) {
+      step = 2;
+      holder.join();
+      FAIL() << "the barrier thread moved every object before it was held";
+    }
+    target = near_page_end();
+    at = hide(alaska_translate(unhide(target)));
+    step = 0;
+    while (step != 1) sched_yield();
+    if (!moved(target, at)) break;  // held at its place from here on
+    alaska_hfree(unhide(target));
+  }
   scrub();
   for (int round = 0; round < 5; round++) alaska_compact();
   EXPECT_FALSE(moved(target, at));
