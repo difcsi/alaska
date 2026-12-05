@@ -59,6 +59,23 @@ namespace alaska {
     return v;
   }
 
+  // Where the GC lets go of a handle it found dead: every free the barrier itself
+  // decides goes through here, and only those (the program's own frees, and the
+  // drain of its deferred ones, do not). `dec_children`: a plain zero-refcount
+  // handle still owes its children their decrements; a cycle member does not, as
+  // trial deletion took out every edge it holds. With the world stopped, so it
+  // frees through `tc`, the orchestrator's own cache, never the public hfree:
+  // with_barrier holds every thread cache's lock, which the deferred path takes.
+  //
+  // Task 12: under liballocs this is the hand-off point. Alaska's count is then
+  // one lifetime policy among liballocs' ones: here alaska detaches it (instead
+  // of freeing), and liballocs frees once no policy holds the object.
+  static void gc_let_go(alaska::ThreadCache &tc, alaska::Mapping *m, bool dec_children) {
+    void *h = m->to_handle();
+    if (dec_children) ::alaska_hfree_dec_children(h);
+    tc.hfree(h);
+  }
+
   // One pass of the stackscan reclaim: free every zero-refcount handle that the
   // barrier's conservative scan did NOT mark present -- not on any thread's stack,
   // in its registers or in the program's globals -- and that is not pinned. With
@@ -79,7 +96,7 @@ namespace alaska {
     auto &ht = alaska::Runtime::get().handle_table;
 
     ck::vec<alaska::Mapping *> cands;
-    ck::vec<void *> to_free;
+    ck::vec<alaska::Mapping *> to_free;
     alaska::gc::nullcount_bm_collect(cands);
     for (auto *m : cands) {
       // Not live: freed (hfree takes the bit with it, so this is a stale one), or
@@ -99,23 +116,17 @@ namespace alaska {
         fprintf(stderr, "[reclaim] FREE handle=%p mapping=%p backing=%p\n", m->to_handle(),
             (void *)m, m->get_pointer());
       }
-      to_free.push(m->to_handle());
+      to_free.push(m);
     }
     // Clear the reclaimed handles' bits AND the per-Mapping hint, keeping the two in
     // lockstep (see nullcount_update). Clearing the hint also means the hfree below
     // skips its own redundant nullcount_forget.
-    for (auto *h : to_free) {
-      auto *m = alaska::Mapping::from_handle(h);
+    for (auto *m : to_free) {
       alaska::gc::nullcount_bm_clear(m);
       m->set_on_nullcount(false);
     }
-    // Through this thread's cache, never the public hfree: with_barrier holds
-    // every thread cache's lock, which the deferred path takes. (Task 12: the
-    // liballocs notification of each free goes here, before tc.hfree.)
-    for (auto *h : to_free) {
-      ::alaska_hfree_dec_children(h);
-      tc.hfree(h);
-    }
+    for (auto *m : to_free)
+      gc_let_go(tc, m, /*dec_children=*/true);
     return (size_t)to_free.size();
   }
 
@@ -171,7 +182,7 @@ namespace alaska {
       rt.cycle_collector.take_garbage(garbage);
       for (auto *m : garbage) {
         if (!rt.handle_table.is_live_handle(m)) continue;
-        tc.hfree(m->to_handle());
+        gc_let_go(tc, m, /*dec_children=*/false);
         freed++;
       }
     }
