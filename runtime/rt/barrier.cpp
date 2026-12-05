@@ -900,7 +900,14 @@ void parse_stack_map(uint8_t* t) {
 
 
 
+// A blob is a unit of managed code: a program, or a shared library that may come
+// (dlopen) and go (dlclose) while the barrier thread is running. Its constructor
+// registers it here and its destructor unregisters it below. Both change tables
+// that the orchestrator walks at the start and end of every barrier
+// (patchSignal/patchNop), so both hold barrier_lock, which the orchestrator holds
+// for the length of a barrier. (main-rc 5f3e235d)
 void alaska_blob_init(struct alaska_blob_config* cfg) {
+  pthread_mutex_lock(&barrier_lock);
   managed_blob_text_regions.push({cfg->code_start, cfg->code_end});
 
   // Not particularly safe, but we will ignore that for now.
@@ -913,6 +920,41 @@ void alaska_blob_init(struct alaska_blob_config* cfg) {
   //   printf("Pin at %16zx: %u\n", addr, psi.count);
   // }
   // exit(-1);
+  pthread_mutex_unlock(&barrier_lock);
+}
+
+// Forget a blob whose code is about to be unmapped. Without this the next barrier
+// patches its safepoints all the same, and the write lands in memory that is no
+// longer there: a SIGSEGV in the barrier thread, up to 50ms after the dlclose.
+void alaska_blob_fini(struct alaska_blob_config* cfg) {
+  const uintptr_t start = cfg->code_start, end = cfg->code_end;
+  pthread_mutex_lock(&barrier_lock);
+
+  for (int i = patchPoints.size() - 1; i >= 0; i--) {
+    auto pc = (uintptr_t)patchPoints[i].pc;
+    if (pc >= start && pc < end) patchPoints.remove(i);
+  }
+  for (int i = managed_blob_text_regions.size() - 1; i >= 0; i--) {
+    if (managed_blob_text_regions[i].start == start && managed_blob_text_regions[i].end == end) {
+      managed_blob_text_regions.remove(i);
+    }
+  }
+
+  // The pin sets are keyed by patch site and the blocking-call set holds return
+  // addresses, all inside the blob's text (a return address may be its very end).
+  // Collect first: these tables are not to be changed while being walked.
+  ck::vec<uintptr_t> gone;
+  for (auto& entry : pin_map) {
+    if (entry.key >= start && entry.key < end) gone.push(entry.key);
+  }
+  for (auto addr : gone) pin_map.remove(addr);
+  gone.clear();
+  for (auto addr : block_rets) {
+    if (addr >= start && addr <= end) gone.push(addr);
+  }
+  for (auto addr : gone) block_rets.remove(addr);
+
+  pthread_mutex_unlock(&barrier_lock);
 }
 
 extern "C" uint64_t alaska_barrier_poll() {
