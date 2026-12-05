@@ -213,13 +213,13 @@ __attribute__((noinline)) static void check_cycle_held_by_a(volatile uintptr_t *
   EXPECT_FALSE(reused(hide(a)));
   EXPECT_EQ(words_of(a)[0], unhide(*hb));
   *ha = hide(a);
-  make_candidate(a);
 }
 
 TEST(Reclaim, CycleHeldOnlyByAStackLocalIsKept) {
   volatile uintptr_t a, b;
   check_cycle_held_by_a(&a, &b);
-  // Dropped from the stack (the helper's frame is gone), the cycle is garbage.
+  // Dropped from the stack (the helper's frame is gone), the cycle is garbage. No
+  // count changed: a stayed a candidate since the collection that kept it.
   collect();
   EXPECT_TRUE(reused(a));
   EXPECT_TRUE(reused(b));
