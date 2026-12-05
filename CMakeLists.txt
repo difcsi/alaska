@@ -645,6 +645,13 @@ add_custom_target(transform-status
   COMMENT "Checking that a failed alaska-transform step fails"
 )
 
+# transform-tempdir: alaska-transform must remove its temporary directory
+# (a copy of the bitcode per pass), on success and on failure.
+add_custom_target(transform-tempdir
+  COMMAND bash ${CMAKE_SOURCE_DIR}/test/transform_tempdir.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/computed_goto.c ${CMAKE_BINARY_DIR}
+  COMMENT "Checking that alaska-transform removes its temporary directory"
+)
+
 # unit: run the compiler unit-test suite via tools/unittest.py
 add_custom_target(unit
   COMMAND ${CMAKE_SOURCE_DIR}/tools/unittest.py --prefix ${CMAKE_INSTALL_PREFIX} --llvm ${LLVM_TOOLS_BINARY_DIR}
