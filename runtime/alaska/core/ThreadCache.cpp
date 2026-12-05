@@ -398,6 +398,15 @@ namespace alaska {
       memset((char *)nm->get_pointer() + copy_size, 0, this->get_size(new_handle) - copy_size);
 #endif
 
+#if ALASKA_ENABLE_REFCOUNT
+    // dev-rc: the old handle's slot waits for the next drain: a parent queued for
+    // deferred dec-on-free may have recorded it, and that dec must not land on the
+    // slot handed out again. Its children moved to the new value, so none recorded.
+    if (m != nullptr) {
+      this->defer_free_moved(handle);
+      return new_handle;
+    }
+#endif
     this->hfree(handle);
 
     return new_handle;
@@ -536,6 +545,22 @@ namespace alaska {
     deferred_bytes += size;
 
     // Backpressure: past either cap, drain this thread's whole queue now.
+    if ((size_t)deferred_frees.size() >= kDeferredMaxCount || deferred_bytes >= kDeferredMaxBytes)
+      this->drain_deferred_locked(*this);
+  }
+
+  // A handle whose value hrealloc moved into a new object: queued like a free, so
+  // its slot is not handed out before the queue drains, but with no child
+  // decrements recorded, as the new object holds those children now.
+  void ThreadCache::defer_free_moved(void *handle) {
+    ck::scoped_lock l(this->lock);
+    alaska::Mapping *m = alaska::Mapping::from_handle(handle);
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    this->runtime.cycle_collector.forget(m);
+    nullcount_forget(m);
+#endif
+    deferred_frees.push(handle);
+    deferred_bytes += this->get_size(handle);
     if ((size_t)deferred_frees.size() >= kDeferredMaxCount || deferred_bytes >= kDeferredMaxBytes)
       this->drain_deferred_locked(*this);
   }

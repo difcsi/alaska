@@ -148,6 +148,8 @@ namespace alaska {
     // so it never stops this thread halfway through the queue.
     void defer_free(void *handle);
     void drain_deferred(void);
+    // hrealloc's old handle, its value moved on: queued with no child decrements.
+    void defer_free_moved(void *handle);
     // The barrier's drain: the caller holds `lock` (with_barrier holds every
     // thread cache's) and the frees go through `freer`, the caller's own cache,
     // as this cache's thread may be stopped inside its allocator.
