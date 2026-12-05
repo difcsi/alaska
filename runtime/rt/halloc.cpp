@@ -111,6 +111,11 @@ void alaska_hfree_now(void *ptr) {
 
   // Inline path: drop the references this object held while it is still readable.
   // A no-op if ALASKA_NO_FREE_DEC=1.
+#if ALASKA_ENABLE_DEFER_RC
+  // Our own logged increments first: a child counted only in the log would
+  // otherwise drop below its true count here.
+  alaska::ThreadCache::current()->drain_inc();
+#endif
   alaska_hfree_dec_children(ptr);
 #endif
 

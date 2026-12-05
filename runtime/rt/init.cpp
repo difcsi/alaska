@@ -253,6 +253,16 @@ static void *barrier_thread_func(void *) {
 static void alaska_stop_barrier_thread(void) {
   barrier_thread_should_stop = 1;
   pthread_join(barrier_thread, NULL);
+#if ALASKA_ENABLE_DEFER_RC
+  // The increments logged since the last barrier, so the counts at exit (the event
+  // dump) are whole. In a barrier: another thread may still be appending to its log.
+  auto &rt = alaska::Runtime::get();
+  alaska::ThreadCache::current();  // before with_barrier: making one needs its locks
+  rt.with_barrier([&]() {
+    for (auto *tcx : rt.tcs)
+      tcx->drain_inc_locked();
+  });
+#endif
 }
 #endif  // ALASKA_BARRIER_THREAD_ENABLED
 

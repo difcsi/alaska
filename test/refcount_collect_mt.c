@@ -83,6 +83,9 @@ __attribute__((noinline)) static void scrub_stack(void) {
 static void *worker(void *arg) {
   (void)arg;
   produce_garbage();
+  // Apply this thread's deferred increments (the -defer preset), as counting the
+  // set does, so its garbage is on the set before main counts it. Then scrub.
+  (void)alaska_nullcount_map_size();
   scrub_stack();
   // Announce "my garbage is published" and then park, staying alive (and thus a
   // mandatory participant in every collection barrier) until main has verified.

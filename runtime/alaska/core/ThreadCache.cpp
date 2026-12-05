@@ -41,6 +41,10 @@ extern "C" void alaska_hfree_dec_children(void *handle) __attribute__((weak));
 extern "C" void alaska_dec_refcount(void *handle) __attribute__((weak));
 #endif
 
+#if ALASKA_ENABLE_DEFER_RC
+#include <sys/mman.h>
+#endif
+
 
 namespace alaska {
 
@@ -70,6 +74,18 @@ namespace alaska {
     return fn(ptr);
   }
 
+#if ALASKA_ENABLE_DEFER_RC
+  // Entries in each thread's increment log: ALASKA_INC_LOG_CAP, read once at load
+  // (before alaska_init makes the main thread's cache). 4M entries, 32 MiB of
+  // address space per thread, touched only as far as a barrier period fills it.
+  static size_t inc_log_entries = 1UL << 22;
+  __attribute__((constructor(101))) static void read_inc_log_cap(void) {
+    const char *e = getenv("ALASKA_INC_LOG_CAP");
+    long v = e != nullptr ? atol(e) : 0;
+    if (v > 0) inc_log_entries = (size_t)v;
+  }
+#endif
+
   ThreadCache::ThreadCache(int id, alaska::Runtime &rt)
       : id(id)
       , runtime(rt) {
@@ -78,9 +94,22 @@ namespace alaska {
       bins[i].rest = LIST_HEAD_INIT(bins[i].rest);
     }
     this->current_slab = runtime.handle_table.fresh_slab();
+#if ALASKA_ENABLE_DEFER_RC
+    // Unmapped, the log stays at capacity 0: every increment is eager (and says so).
+    void *log = mmap(NULL, inc_log_entries * sizeof(alaska::Mapping *), PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (log != MAP_FAILED) {
+      inc_log = (alaska::Mapping **)log;
+      inc_log_cap = inc_log_entries;
+    }
+#endif
   }
 
   ThreadCache::~ThreadCache() {
+#if ALASKA_ENABLE_DEFER_RC
+    // del_threadcache drained it.
+    if (inc_log != nullptr) munmap(inc_log, inc_log_cap * sizeof(alaska::Mapping *));
+#endif
     for (size_class_t i = 0; i < alaska::num_size_classes; i++) {
       if (bins[i].active) {
         list_del_init(&bins[i].active->tc_list);
@@ -516,6 +545,11 @@ namespace alaska {
     // dev-rc: a raw object is never queued (it can be huge); its children are
     // dropped and it is freed now.
     if (unlikely(m == nullptr)) {
+#if ALASKA_ENABLE_DEFER_RC
+      // Our own logged increments first: a child counted only in the log would
+      // otherwise drop below its true count here.
+      drain_inc_locked();
+#endif
       if (&alaska_hfree_dec_children) alaska_hfree_dec_children(handle);
       this->hfree(handle);
       return;
@@ -544,9 +578,14 @@ namespace alaska {
     deferred_frees.push(handle);
     deferred_bytes += size;
 
-    // Backpressure: past either cap, drain this thread's whole queue now.
-    if ((size_t)deferred_frees.size() >= kDeferredMaxCount || deferred_bytes >= kDeferredMaxBytes)
+    // Backpressure: past either cap, drain this thread's whole queue now, after
+    // its logged increments, as the barrier does.
+    if ((size_t)deferred_frees.size() >= kDeferredMaxCount || deferred_bytes >= kDeferredMaxBytes) {
+#if ALASKA_ENABLE_DEFER_RC
+      drain_inc_locked();
+#endif
       this->drain_deferred_locked(*this);
+    }
   }
 
   // A handle whose value hrealloc moved into a new object: queued like a free, so
@@ -561,8 +600,12 @@ namespace alaska {
 #endif
     deferred_frees.push(handle);
     deferred_bytes += this->get_size(handle);
-    if ((size_t)deferred_frees.size() >= kDeferredMaxCount || deferred_bytes >= kDeferredMaxBytes)
+    if ((size_t)deferred_frees.size() >= kDeferredMaxCount || deferred_bytes >= kDeferredMaxBytes) {
+#if ALASKA_ENABLE_DEFER_RC
+      drain_inc_locked();
+#endif
       this->drain_deferred_locked(*this);
+    }
   }
 
   // Replay the child decrements recorded at enqueue, then free every queued handle.
@@ -586,6 +629,53 @@ namespace alaska {
     }
     deferred_frees.clear_with_capacity();
     deferred_bytes = 0;
+  }
+#endif
+
+#if ALASKA_ENABLE_DEFER_RC
+  void ThreadCache::drain_inc(void) {
+    ck::scoped_lock l(this->lock);
+    drain_inc_locked();
+  }
+
+  // Apply the log in order. An entry whose handle was freed since is skipped: its
+  // word is a free-list link now. Decrements were not deferred, so one may have
+  // run before an increment it follows in eager order, and the GC's sets are put
+  // right here: an increment that brings a handle back to 0 (the decrement wrapped
+  // the count) puts it on the zero-refcount set, as that decrement would have;
+  // one that lifts it off 0 takes it out and makes it a cycle candidate, as the
+  // decrement, landing above 0 in eager order, would have.
+  void ThreadCache::drain_inc_locked(void) {
+    size_t n = inc_log_head;
+    if (n == 0) return;
+#if ALASKA_ENABLE_EVENT_COUNTERS
+    alaska::events::rc_observe_hwm(n);
+#endif
+    auto &ht = this->runtime.handle_table;
+    for (size_t i = 0; i < n; i++) {
+      alaska::Mapping *m = inc_log[i];
+#if ALASKA_ENABLE_CACHE_PROBE
+      alaska::events::probe_mapping_line((uintptr_t)m);
+#endif
+      if (!ht.is_live_handle(m)) continue;
+      int c = m->add_refcount(1);
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+      if (c == 0) {
+        alaska::gc::nullcount_bm_set(m);
+        m->set_on_nullcount(true);
+      } else if (m->is_on_nullcount()) {
+        nullcount_forget(m);
+        this->runtime.cycle_collector.register_candidate(m);
+      }
+#else
+      (void)c;
+#endif
+#if ALASKA_ENABLE_EVENT_COUNTERS
+      alaska::events::inc_refcount_event_n(1);
+      alaska::events::rc_applied_event(1);
+#endif
+    }
+    inc_log_head = 0;
   }
 #endif
 

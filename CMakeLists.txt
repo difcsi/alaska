@@ -92,7 +92,6 @@ function(alaska_unported OPT TASK)
   set_directory_properties(PROPERTIES COMPILE_DEFINITIONS "${_defs}")
   set(${OPT} OFF PARENT_SCOPE)
 endfunction()
-alaska_unported(ALASKA_ENABLE_DEFER_RC 9)         # dev-rc: unported — ALASKA_ENABLE_DEFER_RC is forced off until Task 9
 alaska_unported(ALASKA_ENABLE_REUSE_CACHE 9)      # dev-rc: unported — ALASKA_ENABLE_REUSE_CACHE is forced off until Task 9
 alaska_unported(ALASKA_ENABLE_ANCHORAGE 10)       # dev-rc: unported — ALASKA_ENABLE_ANCHORAGE is forced off until Task 10
 
