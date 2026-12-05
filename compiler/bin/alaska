@@ -181,6 +181,16 @@ else
 	get-bc $OUTFILE >/dev/null
 	TMPFILE=${OUTFILE}.bc
 
+	# gclang left each source it compiled here as .<name>.o and .<name>.o.bc next
+	# to it; get-bc has read them, so drop them.
+	for arg in ${COLLECT_CLANG_ARGS[@]}; do
+		case "$arg" in
+			*.c|*.cc|*.cpp|*.cxx|*.C)
+				[ -f "$arg" ] && rm -f "$(dirname "$arg")/.$(basename "$arg").o" "$(dirname "$arg")/.$(basename "$arg").o.bc"
+				;;
+		esac
+	done
+
 
   alaska-type-infer ${TMPFILE}
   opt $OPT ${TMPFILE} -o ${TMPFILE}
@@ -197,6 +207,7 @@ else
 
     llc -O3 "${LLC_FLAGS[@]}" ${BASETMPFILE} --relocation-model=pic --filetype=obj -o ${BASETMPFILE}.o
     $CLANG -gdwarf-4 ${PIE_FLAGS[@]} ${BASETMPFILE}.o -o $OUTFILE.base ${LINK_FLAGS[@]} -ldl `alaska-config --ldflags --cflags`
+		rm -f "$OUTFILE.base_input" "$BASETMPFILE" "$BASETMPFILE.o" "$OUTFILE.base.ll"
 	fi
 
 	[ "$KEEP" == "true" ] && llvm-dis ${TMPFILE} -o ${OUTFILE}.in.ll
@@ -211,6 +222,7 @@ else
 	# Compile the bitcode to object code
 	llc -O3 "${LLC_FLAGS[@]}" ${TMPFILE} --relocation-model=pic --filetype=obj -o ${TMPFILE}.o
 	$CLANG -gdwarf-4 ${PIE_FLAGS[@]} ${TMPFILE}.o -o $OUTFILE ${LINK_FLAGS[@]} -ldl `alaska-config --ldflags --cflags`
-	rm ${TMPFILE} ${TMPFILE}.o
+	# alaska-transform also left its disassembly (-k keeps .in.ll/.out.ll instead).
+	rm -f ${TMPFILE} ${TMPFILE}.o ${OUTFILE}.ll
 fi
 

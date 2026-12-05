@@ -3,6 +3,7 @@
 import os
 import sys
 import argparse
+import atexit
 import tempfile
 import shutil
 import subprocess
@@ -118,6 +119,18 @@ def exec(cmd):
 
 
 tempdir = tempfile.mkdtemp(prefix="alaska_")
+
+
+# Remove the scratch directory however we exit (exec's failure path included),
+# unless ALASKA_KEEP_TMP=1 asks to keep it for debugging.
+def remove_tempdir():
+    if os.environ.get("ALASKA_KEEP_TMP") == "1":
+        print(f"alaska-transform: kept {tempdir}", file=sys.stderr)
+    else:
+        shutil.rmtree(tempdir, ignore_errors=True)
+
+
+atexit.register(remove_tempdir)
 
 
 exec(f"opt -strip-debug {local}/lib/alaska_stub.bc -o {tempdir}/stub.bc")
