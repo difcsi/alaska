@@ -226,6 +226,29 @@ TEST(Compaction, ARawPointerNearAPagesEndHoldsItsObject) {
   alaska_hfree(unhide(target));
 }
 
+// The barrier's page holds have one bit per heap page: every address of a page
+// maps to the page's bit, and the next page to the next bit, wherever mmap put
+// the heap's start. (Bits counted from that start, 4 KiB aligned, split each
+// 64 KiB page in two.)
+namespace alaska::barrier {
+  size_t page_hold_index(void *addr);
+}
+
+TEST(Compaction, EveryAddressOfAHeapPageHasThePagesHoldBit) {
+  alaska_compact();  // the holds exist after a first barrier
+  void *h = alaska_halloc(48);
+  char *page = (char *)((uintptr_t)alaska_translate(h) & ~(kPage - 1));
+  size_t bit = alaska::barrier::page_hold_index(page);
+  ASSERT_NE(bit, SIZE_MAX);
+  for (uintptr_t off = 0; off < kPage; off += 4096) {
+    EXPECT_EQ(alaska::barrier::page_hold_index(page + off), bit) << off;
+    EXPECT_EQ(alaska::barrier::page_hold_index(page + off + 4095), bit) << off;
+  }
+  EXPECT_EQ(alaska::barrier::page_hold_index(page + kPage), bit + 1);
+  EXPECT_EQ(alaska::barrier::page_hold_index(page - 1), bit - 1);
+  alaska_hfree(h);
+}
+
 #else
 
 // A build without Anchorage moves nothing, whatever it is asked.

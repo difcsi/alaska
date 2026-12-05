@@ -77,6 +77,9 @@ namespace alaska {
     bool holds_complete(void);
     bool held(alaska::Mapping *m);
     bool page_held(alaska::HeapPage *page);
+    // The page-hold bit for an address (SIZE_MAX outside the heap, or before the
+    // first barrier of an ANCHORAGE build). For tests.
+    size_t page_hold_index(void *addr);
 
   }  // namespace barrier
 }  // namespace alaska
