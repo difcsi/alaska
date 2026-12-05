@@ -197,7 +197,8 @@ TEST(Barrier, LoaderLockUsersDoNotHangIt) {
   for (auto &t : ts) t.join();
   std::string err = testing::internal::GetCapturedStderr();
   EXPECT_EQ(err.find("did nothing"), std::string::npos) << err;
-  EXPECT_EQ(err.find("barrier failed"), std::string::npos) << err;
+  // The periodic barrier thread's failures too: they name the thread that did not stop.
+  EXPECT_EQ(err.find("did not stop for a barrier"), std::string::npos) << err;
   EXPECT_GT(barriers, 10);
   fprintf(stderr, "%ld barriers, %ld operations\n", barriers, ops.load());
 }
