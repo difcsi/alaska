@@ -204,6 +204,22 @@ do
 				fi
 				shift
 				;;
+			# Linker options given with -Xlinker go to the FINAL link too, each
+			# with its argument.
+			-Xlinker)
+				COLLECT_CLANG_ARGS+=("$1" "$2")
+				LINK_FLAGS+=("$1" "$2")
+				shift
+				shift
+				;;
+			# A shared library given by path is needed by the FINAL link as one
+			# given with -l is. (Only a real version suffix: allocscc's
+			# x.so.linked.o is an object, handled above.)
+			*.so|*.so.[0-9]*)
+				COLLECT_CLANG_ARGS+=("$1")
+				LINK_FLAGS+=("$1")
+				shift
+				;;
 			*)
 				COLLECT_CLANG_ARGS+=("$1")
 				shift
