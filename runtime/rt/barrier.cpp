@@ -235,7 +235,7 @@ static constexpr bool kBarrierHolds = false;
 static uint64_t* g_page_holds = nullptr;  // one bit per heap page
 static uintptr_t g_heap_lo, g_heap_size;
 static size_t g_page_hold_words = 0;
-static size_t g_page_hold_hi = 0;          // the bits are all below word hi
+static size_t g_page_hold_hi = 0;          // the bits are all below word hi (never lowered)
 static int g_holds_incomplete = 0;         // a stopped thread could not be scanned
 
 // The live mapping a word names, as a handle or as a pointer to the mapping
@@ -282,8 +282,9 @@ static void holds_begin(void) {
     ALASKA_ASSERT(mem != MAP_FAILED, "failed to map the barrier's page holds");
     g_page_holds = (uint64_t*)mem;
   }
-  memset(g_page_holds, 0, g_page_hold_hi * sizeof(uint64_t));
-  g_page_hold_hi = 0;
+  // hi only grows: a late participant of a failed barrier, still in hold_page,
+  // may set a bit after this clear, and the next barrier's clear reaches it.
+  memset(g_page_holds, 0, __atomic_load_n(&g_page_hold_hi, __ATOMIC_ACQUIRE) * sizeof(uint64_t));
   alaska::gc::held_clear();
   __atomic_store_n(&g_holds_incomplete, 0, __ATOMIC_RELAXED);
 }
