@@ -36,6 +36,8 @@
 #include <stdbool.h>
 #include <sys/signal.h>
 #include <sys/mman.h>
+#include <sys/auxv.h>
+#include <link.h>
 #include <string.h>
 #include <assert.h>
 #include <limits.h>
@@ -359,19 +361,27 @@ bool alaska::barrier::present_scan_complete(void) {
 // exactly like the stack and registers -- but nothing else scans them. A handle reachable ONLY
 // through a global (or a refcount-0 handle parked there, e.g. a long-lived root in a static) is
 // otherwise invisible to the present-set and reclaim_dead_handles frees it. Conservatively mark
-// every handle-looking word in [__data_start, _end) present, ONCE per barrier (globals are
-// shared, so the orchestrator does this rather than every participant -- unlike the per-thread
-// stack/register scan above). Linker-provided bounds for the main image; this does NOT cover
-// shared-library data segments (libalaska/libc globals are runtime-internal, not app roots).
-// Conservative, so any false positive only over-retains. Weak so an image without these
-// standard linker symbols still loads (they then resolve to 0 and the scan is skipped).
-extern "C" char __data_start[] __attribute__((weak));
-extern "C" char _end[] __attribute__((weak));
+// every handle-looking word in the main image's writable segments present, ONCE per barrier
+// (globals are shared, so the orchestrator does this rather than every participant -- unlike the
+// per-thread stack/register scan above). This does NOT cover shared-library data segments
+// (libalaska/libc globals are runtime-internal, not app roots). Conservative, so any false
+// positive only over-retains. The bounds come from the program headers in the aux vector, not
+// from __data_start/_end: ld defines its own _end in this library too, and -Bsymbolic-functions
+// binds that untyped symbol here, so the scan ran from the executable's data to our own _end.
+// getauxval takes no lock, unlike dl_iterate_phdr, so a thread stopped in dlopen cannot hang it.
 static void scan_globals_present(void) {
   if (!g_present_scan) return;
-  void *lo = (void *)__data_start, *hi = (void *)_end;
-  if (lo == nullptr || hi == nullptr || lo >= hi) return;  // symbols absent/unresolved
-  scan_conservative_present(lo, hi);
+  auto* ph = (const ElfW(Phdr)*)getauxval(AT_PHDR);
+  size_t n = getauxval(AT_PHNUM);
+  if (!ph || !n) return;
+  uintptr_t base = 0;  // ET_EXEC without PT_PHDR: linked at its addresses
+  for (size_t i = 0; i < n; i++)
+    if (ph[i].p_type == PT_PHDR) base = (uintptr_t)ph - ph[i].p_vaddr;
+  for (size_t i = 0; i < n; i++) {
+    if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & PF_W)) continue;
+    uintptr_t lo = base + ph[i].p_vaddr, hi = lo + ph[i].p_memsz;
+    scan_conservative_present((void*)((lo + 7) & ~(uintptr_t)7), (void*)hi);
+  }
 }
 
 // Open a barrier's present scan, if the orchestrator armed one: a clean bitmap
