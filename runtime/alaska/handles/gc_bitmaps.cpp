@@ -16,6 +16,7 @@
 #include <alaska/core/Runtime.hpp>
 #include <alaska/handles/HandleTable.hpp>
 #include <ck/lock.h>
+#include <alaska/util/NoStop.hpp>
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -128,6 +129,7 @@ namespace alaska::gc {
 
     inline void nullcount_init(void) {
       if (likely(__atomic_load_n(&g_nullcount.words, __ATOMIC_ACQUIRE) != nullptr)) return;
+      alaska::NoStopRegion ns;  // a decrement in the barrier may init it too
       ck::scoped_lock l(g_nullcount_init_lock);
       if (g_nullcount.words != nullptr) return;  // lost the race; already up
       auto &ht = alaska::Runtime::get().handle_table;

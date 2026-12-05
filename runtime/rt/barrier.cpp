@@ -25,6 +25,7 @@
 #include <rt/barrier.hpp>
 #include <alaska/core/Runtime.hpp>
 #include <alaska/core/ThreadRegistry.hpp>
+#include <alaska/util/NoStop.hpp>
 
 #include <ck/lock.h>
 #include <ck/map.h>
@@ -444,6 +445,10 @@ void alaska_barrier(void) {
 thread_local bool invalid_state_abort = false;
 
 static void alaska_barrier_signal_handler(int sig, siginfo_t* info, void* ptr) {
+  // In a no-stop region (see NoStop.hpp): not now. The orchestrator signals
+  // again until the thread joins.
+  if (sig == SIGUSR2 && alaska::no_stop_depth > 0) return;
+
   ucontext_t* ucontext = (ucontext_t*)ptr;
   uintptr_t return_address = 0;
 

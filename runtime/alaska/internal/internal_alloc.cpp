@@ -3,6 +3,7 @@
 #include <string.h>
 #include <alaska/util/Logger.hpp>
 #include <alaska/util/utils.h>
+#include <alaska/util/NoStop.hpp>
 
 static constexpr size_t ALIGNMENT = 16;
 static constexpr size_t SLAB_SIZE = 2 * 1024 * 1024;  // 2MB
@@ -25,6 +26,9 @@ static struct {
   FreeChunk *freelist;
 } state;
 
+// Defined here, in the core's first user: see NoStop.hpp.
+__attribute__((tls_model("initial-exec"))) thread_local int alaska::no_stop_depth = 0;
+
 static inline size_t align_up(size_t n, size_t a) { return (n + a - 1) & ~(a - 1); }
 
 static inline void spin_lock() {
@@ -44,6 +48,8 @@ static void *alloc_large(size_t alloc_size) {
 }
 
 static void *alloc_small(size_t alloc_size) {
+  // The barrier callback allocates too: never stop a thread holding the lock.
+  alaska::NoStopRegion ns;
   spin_lock();
 
   // Check freelist for a suitable chunk
@@ -103,6 +109,7 @@ extern "C" void alaska_internal_free(void *ptr) {
 
   auto *chunk = reinterpret_cast<FreeChunk *>(hdr);
   chunk->size = alloc_size;
+  alaska::NoStopRegion ns;
   spin_lock();
   chunk->next = state.freelist;
   state.freelist = chunk;

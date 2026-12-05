@@ -32,6 +32,7 @@
 #include <alaska/core/Runtime.hpp>
 #include <alaska/core/ThreadCache.hpp>
 #include <alaska/handles/gc_bitmaps.hpp>
+#include <alaska/util/NoStop.hpp>
 
 namespace alaska {
 
@@ -122,6 +123,8 @@ namespace alaska {
   void CycleCollector::register_candidate(alaska::Mapping *m) {
     if (m == nullptr) return;
     auto &sh = shard_for(m);
+    // The barrier's frees and decrements take shard locks too (see NoStop.hpp).
+    alaska::NoStopRegion ns;
     ck::scoped_lock l(sh.lock);
     if (sh.buffered.contains(m)) return;  // already buffered (dedup within the shard)
     sh.buffered.add(m);
@@ -135,6 +138,7 @@ namespace alaska {
     // the common hfree path off the shard locks entirely.
     if (__atomic_load_n(&total_buffered, __ATOMIC_RELAXED) == 0) return;
     auto &sh = shard_for(m);
+    alaska::NoStopRegion ns;
     ck::scoped_lock l(sh.lock);
     if (sh.buffered.contains(m)) {
       sh.buffered.remove(m);
