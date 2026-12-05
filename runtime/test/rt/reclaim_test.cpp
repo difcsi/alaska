@@ -303,8 +303,14 @@ TEST(Reclaim, ZeroRefcountChainIsFreed) {
 // (i) a and b are a cycle that b also has an outside count on, which drops; then
 // another thread frees a, which waits in that thread's deferred queue with its dec
 // of b recorded. The barrier must drain the queue before it collects: a is freed by
-// the drain, b drops to zero and is freed by the reclaim, each exactly once.
+// the drain, b drops to zero and is freed by the reclaim, each exactly once, and
+// no cycle is found. (Collected first, a still reads live: a <-> b is proven
+// garbage, and the drain later replays a's dec onto b's freed slot.)
 TEST(Reclaim, AnotherThreadsDeferredFreesDrainBeforeTheCollection) {
+  // Leftovers of other tests would count as cycles found: collect them first.
+  for (int i = 0; i < 20; i++)
+    if (collect() + reclaim() == 0 && alaska_cycle_candidate_count() == 0) break;
+  unsigned long found = alaska_cycles_collected();
   std::atomic<int> step{0};
   volatile uintptr_t ha = 0, hb = 0;
   int seen_a = 0, seen_b = 0;
@@ -331,8 +337,9 @@ TEST(Reclaim, AnotherThreadsDeferredFreesDrainBeforeTheCollection) {
     for (void *n : fresh) alaska_hfree(n);
   });
   while (step != 1) usleep(100);
-  collect();
+  EXPECT_EQ(collect(), 0ul);
   reclaim();
+  EXPECT_EQ(alaska_cycles_collected(), found);  // nor by the periodic barrier
   EXPECT_TRUE(freed(ha));
   EXPECT_TRUE(freed(hb));
   step = 2;
