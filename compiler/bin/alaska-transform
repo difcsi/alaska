@@ -148,8 +148,10 @@ if not args.baseline:
   # even if earlier passes introduced new alaska.* markers.
   passes.append('alaska-lower')
 
-  # Inlining messes up reference counting (for now), so skip it
-  if not args.disable_inlining and False:
+  # Inline the translate/refcount fast paths last: the refcount passes look
+  # through alaska_translate() calls to tell stack and sret slots from heap ones,
+  # and an inlined translation hides them.
+  if not args.disable_inlining:
     passes.append('alaska-inline')
 
 
