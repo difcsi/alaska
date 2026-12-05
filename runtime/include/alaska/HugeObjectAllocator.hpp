@@ -61,6 +61,8 @@ namespace alaska {
 
    private:
     HugeAllocationStrategy strat;
+    // Held in a no-stop region (NoStop.h): liballocs and hrealloc take it with no
+    // thread cache locked, and the barrier's frees take it too.
     ck::mutex m_lock;
     struct list_head allocations = LIST_HEAD_INIT(allocations);
 
