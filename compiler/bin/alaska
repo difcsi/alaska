@@ -26,6 +26,13 @@ fi
 
 OPT="-O3"
 
+# Extra flags for llc, from the environment. A build whose metadata is keyed on
+# call sites wants --enable-tail-merge=false here: liballocs types a heap object
+# by the address of the call that allocated it, and at -O3 llc folds, say, the
+# three `malloc(sizeof ...)` arms of a switch into one call, after which all
+# three objects have the type of one arm.
+LLC_FLAGS=(${ALASKA_LLC_FLAGS:-})
+
 phase="link"
 
 
@@ -155,7 +162,7 @@ else
 		BASETMPFILE=${OUTFILE}.base.bc
 		$PFX/bin/alaska-transform --baseline ${BASETMPFILE} ${OPT_ARGS[@]}
 
-    llc -O3 ${BASETMPFILE} --relocation-model=pic --filetype=obj -o ${BASETMPFILE}.o
+    llc -O3 "${LLC_FLAGS[@]}" ${BASETMPFILE} --relocation-model=pic --filetype=obj -o ${BASETMPFILE}.o
     $CLANG -gdwarf-4 ${BASETMPFILE}.o -o $OUTFILE.base ${LINK_FLAGS[@]} -ldl `alaska-config --ldflags --cflags`
 	fi
 
@@ -164,7 +171,7 @@ else
 	[ "$KEEP" == "true" ] && llvm-dis ${TMPFILE} -o ${OUTFILE}.out.ll
 
 	# Compile the bitcode to object code
-	llc -O3 ${TMPFILE} --relocation-model=pic --filetype=obj -o ${TMPFILE}.o
+	llc -O3 "${LLC_FLAGS[@]}" ${TMPFILE} --relocation-model=pic --filetype=obj -o ${TMPFILE}.o
 	$CLANG -gdwarf-4 ${TMPFILE}.o -o $OUTFILE ${LINK_FLAGS[@]} -ldl `alaska-config --ldflags --cflags`
 	rm ${TMPFILE} ${TMPFILE}.o
 fi
