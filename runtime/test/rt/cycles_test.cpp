@@ -44,7 +44,9 @@ class Cycles : public ::testing::Test {
   void SetUp() override { alaska_collect_cycles(); }
 };
 
-TEST_F(Cycles, GarbageCycleIsProvenGarbage) {
+// A cycle held by this frame's locals: the barrier's scan finds them, so they are
+// roots and nothing changes. (Unreferenced cycles: reclaim_test.cpp.)
+TEST_F(Cycles, CycleInALiveFrameIsKept) {
   void *a = alaska_halloc(32), *b = alaska_halloc(32);
   store(a, 0, b);
   store(b, 0, a);
@@ -53,26 +55,20 @@ TEST_F(Cycles, GarbageCycleIsProvenGarbage) {
   EXPECT_EQ(alaska_cycle_candidate_count(), 2ul);
   unsigned long before = alaska_cycles_collected();
 
-  EXPECT_EQ(alaska_collect_cycles(), 2ul);
-  EXPECT_EQ(alaska_cycles_collected(), before + 2);
-  EXPECT_EQ(alaska_cycle_candidate_count(), 0ul);
-  for (void *h : {a, b}) {
-    EXPECT_EQ(alaska_get_refcount(h), 0ul);
-    EXPECT_FALSE(nullcount_has(h));  // the collector's own list, not the set
-  }
+  EXPECT_EQ(alaska_collect_cycles(), 0ul);
+  EXPECT_EQ(alaska_get_refcount(a), 1ul);
+  EXPECT_EQ(alaska_get_refcount(b), 1ul);
+  EXPECT_EQ(alaska_cycles_collected(), before);
   release(a);
   release(b);
-  EXPECT_FALSE(nullcount_has(a));
-  EXPECT_FALSE(nullcount_has(b));
 }
 
-TEST_F(Cycles, SelfCycleIsCollected) {
+TEST_F(Cycles, SelfCycleInALiveFrameIsKept) {
   void *a = alaska_halloc(32);
   store(a, 3, a);
   make_candidate(a);
-  EXPECT_EQ(alaska_collect_cycles(), 1ul);
-  EXPECT_EQ(alaska_get_refcount(a), 0ul);
-  EXPECT_FALSE(nullcount_has(a));
+  EXPECT_EQ(alaska_collect_cycles(), 0ul);
+  EXPECT_EQ(alaska_get_refcount(a), 1ul);
   release(a);
 }
 
@@ -145,7 +141,8 @@ TEST_F(Cycles, MemberOnTheDeferredQueueIsFreedOnce) {
   EXPECT_EQ(alaska_get_refcount(b), 1ul);  // queued, not yet dropped
 
   // The queue drains before the collection: a is freed by the drain alone, and
-  // b, at zero, is on the zero-refcount set rather than a cycle member.
+  // b, at zero, is on the zero-refcount set rather than a cycle member (this frame
+  // holds it, so the reclaim keeps it).
   EXPECT_EQ(alaska_collect_cycles(), 0ul);
   EXPECT_EQ(alaska_get_refcount(b), 0ul);
   EXPECT_TRUE(nullcount_has(b));

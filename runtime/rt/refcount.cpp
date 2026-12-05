@@ -47,6 +47,172 @@ extern "C" void alaska_inc_refcount(void *ptr);
 extern "C" void alaska_dec_refcount(void *ptr);
 
 
+namespace alaska {
+
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+  // ALASKA_NO_GC_FREE=1 (diagnostic kill-switch): skip both world-stopped freers,
+  // the cycle collector and the stackscan reclaim. If a crash vanishes with it, a
+  // GC freer is releasing a still-live node. Leaks reclaimable garbage.
+  static bool no_gc_free(void) {
+    static int v = -1;
+    if (v < 0) v = (getenv("ALASKA_NO_GC_FREE") != nullptr) ? 1 : 0;
+    return v;
+  }
+
+  // One pass of the stackscan reclaim: free every zero-refcount handle that the
+  // barrier's conservative scan did NOT mark present -- not on any thread's stack,
+  // in its registers or in the program's globals -- and that is not pinned. With
+  // the world stopped the present set is a perfect snapshot. Its children are
+  // dropped first (dec-on-free): a plain zero-refcount handle still owes them that,
+  // unlike a cycle member (see gc_in_barrier). A child that drops to 0 lands on the
+  // set for the next pass.
+  //
+  // The zero-refcount set is the lock-free bitmap (alaska::gc::nullcount_bm_*),
+  // mutated only by atomic OR/AND. A mutator the barrier stopped mid-update
+  // therefore cannot leave it torn, so this needs no lock.
+  static size_t reclaim_pass(alaska::ThreadCache &tc) {
+    // ALASKA_RECLAIM_TRACE=1 (diagnostic): print every node this pass frees, with
+    // the state that drove the decision. Prints with the world stopped: a thread
+    // stopped inside stdio can hang it.
+    static int trace = -1;
+    if (trace < 0) trace = (getenv("ALASKA_RECLAIM_TRACE") != nullptr) ? 1 : 0;
+    auto &ht = alaska::Runtime::get().handle_table;
+
+    ck::vec<alaska::Mapping *> cands;
+    ck::vec<void *> to_free;
+    alaska::gc::nullcount_bm_collect(cands);
+    for (auto *m : cands) {
+      // Not live: freed (hfree takes the bit with it, so this is a stale one), or
+      // a slot on the handle allocator's free list, which is_free() would pass.
+      if (!ht.is_live_handle(m)) {
+        alaska::gc::nullcount_bm_clear(m);
+        continue;
+      }
+      // Counted again: resurrected (the inc's slow path clears the bit once the
+      // thread runs again), or a count a hand-freeing program wrapped.
+      if (m->get_refcount() != 0) continue;
+      if (alaska::gc::present_test(m)) continue;  // on some stack, register or global
+      // A pinned handle is kept even at refcount 0; it is reconsidered on later
+      // barriers, reclaimable once unpinned.
+      if (m->is_pinned()) continue;
+      if (unlikely(trace)) {
+        fprintf(stderr, "[reclaim] FREE handle=%p mapping=%p backing=%p\n", m->to_handle(),
+            (void *)m, m->get_pointer());
+      }
+      to_free.push(m->to_handle());
+    }
+    // Clear the reclaimed handles' bits AND the per-Mapping hint, keeping the two in
+    // lockstep (see nullcount_update). Clearing the hint also means the hfree below
+    // skips its own redundant nullcount_forget.
+    for (auto *h : to_free) {
+      auto *m = alaska::Mapping::from_handle(h);
+      alaska::gc::nullcount_bm_clear(m);
+      m->set_on_nullcount(false);
+    }
+    // Through this thread's cache, never the public hfree: with_barrier holds
+    // every thread cache's lock, which the deferred path takes. (Task 12: the
+    // liballocs notification of each free goes here, before tc.hfree.)
+    for (auto *h : to_free) {
+      ::alaska_hfree_dec_children(h);
+      tc.hfree(h);
+    }
+    return (size_t)to_free.size();
+  }
+
+  // A chain of zero-refcount objects frees one level per pass; bound the pause.
+  static constexpr int kReclaimPasses = 16;
+
+  size_t reclaim_dead_handles(alaska::ThreadCache &tc) {
+    size_t freed = 0, n;
+    int passes = 0;
+    do {
+      n = reclaim_pass(tc);
+      freed += n;
+    } while (n > 0 && ++passes < kReclaimPasses);
+    if (getenv("RECLAIM_DEBUG")) {
+      fprintf(stderr, "[reclaim] freed=%zu passes=%d present_marks=%lu\n", freed, passes,
+          alaska::gc::g_mark_count);
+    }
+    return freed;
+  }
+#endif
+
+  // What every stop-the-world does for the refcount runtime, in this order, on the
+  // orchestrator inside with_barrier (the world stopped, every thread cache's lock
+  // held, the present marks of this barrier complete: barrier.cpp computes them
+  // before the callback runs). `tc` is the orchestrator's own cache. Returns the
+  // number of handles the GC freed; with `collect`, the number the cycle collector
+  // proved garbage goes to `*proven`.
+  size_t gc_in_barrier(alaska::ThreadCache &tc, bool collect, size_t *proven) {
+    auto &rt = alaska::Runtime::get();
+    // (Task 9, ALASKA_ENABLE_DEFER_RC: apply every thread's deferred increments
+    // here, FIRST, before any free or GC decision reads a count.)
+
+    // Every thread's deferred frees, before anything is traced or reclaimed: a
+    // queued handle still reads live, so the collector could trace it as a member
+    // and its recorded decrements would then land on counts trial deletion took.
+    // rt.tcs is stable: with_barrier holds tcs_lock.
+    for (auto *tcx : rt.tcs)
+      tcx->drain_deferred_locked(tc);
+
+    size_t freed = 0;
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    if (no_gc_free()) return 0;
+    // Plain zero-refcount handles first: freeing one drops its children, which
+    // may leave a cycle with no outside count for the collection below.
+    freed += reclaim_dead_handles(tc);
+    if (collect && rt.cycle_collector.candidate_count() > 0) {
+      size_t n = rt.cycle_collector.collect(tc, /*present_roots=*/true);
+      if (proven) *proven = n;
+      // Free the members now, in this stop-the-world, WITHOUT dec-on-free: trial
+      // deletion already took out every edge they hold (their counts are 0, and
+      // the edges to the rest went through the decrement routing in collect).
+      ck::vec<alaska::Mapping *> garbage;
+      rt.cycle_collector.take_garbage(garbage);
+      for (auto *m : garbage) {
+        if (!rt.handle_table.is_live_handle(m)) continue;
+        tc.hfree(m->to_handle());
+        freed++;
+      }
+    }
+#if ALASKA_ENABLE_EVENT_COUNTERS
+    alaska::events::gc_free_event((uint64_t)freed);
+#endif
+#else
+    (void)collect, (void)proven;
+#endif
+    return freed;
+  }
+
+}  // namespace alaska
+
+// barrier.cpp: arm the present scan for the calling thread's barriers.
+extern "C" void alaska_gc_present_scan_set(int on);
+
+// One stop-the-world GC step from a C entry point `who`. A declined barrier runs
+// nothing; say so, as the caller would otherwise take 0 for "nothing to free".
+static size_t run_gc(const char *who, bool collect, size_t *proven) {
+  auto &rt = alaska::Runtime::get();
+  // Make sure this thread has a thread cache *before* entering the barrier:
+  // creating one needs locks the barrier already holds.
+  auto *tc = get_tc_r();
+  bool ran = false;
+  size_t freed = 0;
+  alaska_gc_present_scan_set(1);
+  rt.with_barrier([&]() {
+    ran = true;
+    freed = alaska::gc_in_barrier(*tc, collect, proven);
+  });
+  alaska_gc_present_scan_set(0);
+  if (!ran) {
+    fprintf(stderr,
+        "alaska: %s did nothing: the runtime declined the barrier (too soon after the last "
+        "one, or a thread did not stop); call it again later\n",
+        who);
+  }
+  return freed;
+}
+
 extern "C" {
 
 /*
@@ -338,26 +504,18 @@ int alaska_is_handle(void *ptr) { return alaska::Mapping::is_handle(ptr); }
 /**
  * alaska_collect_cycles - Run one cycle collection.
  *
- * Stops the world (Runtime::with_barrier) and runs synchronous trial-deletion
- * cycle collection over the buffered candidate roots. Handles kept alive only by
- * reference cycles are proven garbage and put on the zero-refcount set, for the
- * stackscan reclaim to free; nothing is freed here. Returns the number of handles
- * proven garbage. Note the barrier has a minimum interval, so back-to-back calls may
- * return 0 simply because no barrier was taken.
+ * Stops the world (Runtime::with_barrier) and, in that one stop-the-world: drains
+ * every thread's deferred frees, reclaims the zero-refcount handles no stack,
+ * register or global holds, runs synchronous trial-deletion cycle collection over
+ * the buffered candidate roots (a handle the barrier's scan found is a root) and
+ * frees the handles only cycles kept alive. Returns the number of handles proven
+ * garbage (and freed). If the runtime declines the barrier, nothing runs and it
+ * says so on stderr.
  */
 unsigned long alaska_collect_cycles(void) {
-  auto &rt = alaska::Runtime::get();
-  // Make sure this thread has a thread cache *before* entering the barrier:
-  // creating one needs locks the barrier already holds.
-  auto *tc = get_tc_r();
-  // dev-rc: drain this thread's deferred frees first, as the barrier thread drains
-  // every thread's before it collects. A queued handle still reads live: traced as
-  // a member, its recorded decs would land on counts trial deletion already took.
-  // (Other threads' queues: the barrier thread's drain, Task 7b.)
-  tc->drain_deferred();
-  unsigned long reclaimed = 0;
-  rt.with_barrier([&]() { reclaimed = rt.cycle_collector.collect(*tc); });
-  return reclaimed;
+  size_t proven = 0;
+  run_gc("alaska_collect_cycles", /*collect=*/true, &proven);
+  return proven;
 }
 
 // Number of candidate cycle roots currently buffered.
@@ -375,5 +533,18 @@ unsigned long alaska_collect_cycles(void) { return 0; }
 unsigned long alaska_cycle_candidate_count(void) { return 0; }
 unsigned long alaska_cycles_collected(void) { return 0; }
 #endif  // ALASKA_ENABLE_CYCLE_COLLECTION
+
+/**
+ * alaska_refcount_reclaim - Reclaim zero-refcount handles now.
+ *
+ * One stop-the-world as the barrier thread runs it, without the cycle collection:
+ * every thread's deferred frees drained, then every zero-refcount handle that no
+ * stack, register or global holds freed (its children dropped). Returns the number
+ * of handles freed; 0 in a build without ALASKA_ENABLE_CYCLE_COLLECTION, where the
+ * zero-refcount set is not kept and only the drain runs.
+ */
+unsigned long alaska_refcount_reclaim(void) {
+  return run_gc("alaska_refcount_reclaim", /*collect=*/false, nullptr);
+}
 }  // extern "C"
 

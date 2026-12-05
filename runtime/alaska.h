@@ -115,10 +115,17 @@ int  alaska_gc_present_test(void *handle);
 // How many present_mark calls have hit a handle so far (diagnostic).
 unsigned long alaska_gc_present_mark_count(void);
 
+// Reclaim now, in one stop-the-world: drain every thread's deferred frees and free
+// every zero-refcount handle no stack, register or global holds. Returns the number
+// freed (0 without ALASKA_ENABLE_CYCLE_COLLECTION, where only the drain runs). The
+// barrier thread does the same periodically.
+unsigned long alaska_refcount_reclaim(void);
+
 // Cycle collection (Bacon & Rajan trial deletion) over the handles whose count
-// dropped to a non-zero value. Proven garbage goes to the zero-refcount set. All
-// three return 0 unless the runtime was built with ALASKA_ENABLE_CYCLE_COLLECTION.
-// Collect now; returns the number of handles found garbage.
+// dropped to a non-zero value. All three return 0 unless the runtime was built
+// with ALASKA_ENABLE_CYCLE_COLLECTION.
+// Reclaim as alaska_refcount_reclaim does, then collect and free the handles only
+// cycles keep alive, in the same stop-the-world; returns how many those were.
 unsigned long alaska_collect_cycles(void);
 // Number of candidate cycle roots currently buffered.
 unsigned long alaska_cycle_candidate_count(void);
