@@ -53,14 +53,16 @@ TEST_F(ReuseCacheTest, StashKeepsSlotLiveAndReuses) {
 // dev-rc: an object records its class's size, not the request, so a stashed slot
 // serves any request of its class, with that size.
 TEST_F(ReuseCacheTest, ReuseServesAnyRequestOfTheClass) {
-  // 152 and 160 both land in the 160-byte class.
-  void *h1 = t1->halloc(152);
+  // 152 and 160 both land in the 160-byte class (with liballocs' insert, if the
+  // build reserves one).
+  constexpr size_t r = alaska::insert_reserve;
+  void *h1 = t1->halloc(152 - r);
   auto *m1 = alaska::Mapping::from_handle_safe(h1);
   void *p1 = alaska::Mapping::translate(h1);
   t1->hfree(h1);
   ASSERT_EQ(m1->get_pointer(), p1);
 
-  void *h2 = t1->halloc(160);
+  void *h2 = t1->halloc(160 - r);
   ASSERT_EQ(h1, h2);
   ASSERT_EQ(p1, alaska::Mapping::translate(h2));
   ASSERT_EQ(t1->get_size(h2), 160u);
