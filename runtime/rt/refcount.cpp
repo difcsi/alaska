@@ -24,6 +24,13 @@
 // torn (unlike a hashmap mid-rehash), so a mutator the barrier parks mid-update is
 // harmless and the reclaim scan needs no lock and never has to skip a cycle.
 
+// liballocs (weak: alaska runs without it). __liballocs_alaska_manual_pinned: does
+// liballocs' manual lifetime policy hold the object at this base? Then the GC
+// keeps it (it reads the object's insert, no lock). __liballocs_notify_alaska_free
+// drops liballocs' record of a base the GC frees.
+extern "C" int __liballocs_alaska_manual_pinned(void *base) __attribute__((weak));
+extern "C" void __liballocs_notify_alaska_free(void *base) __attribute__((weak));
+
 static inline void nullcount_update(void* ptr, bool add) {
   auto *m = alaska::Mapping::from_handle_safe(ptr);
   if (m == nullptr) return;
@@ -88,11 +95,14 @@ namespace alaska {
   // frees through `tc`, the orchestrator's own cache, never the public hfree:
   // with_barrier holds every thread cache's lock, which the deferred path takes.
   //
-  // Task 12: under liballocs this is the hand-off point. Alaska's count is then
-  // one lifetime policy among liballocs' ones: here alaska detaches it (instead
-  // of freeing), and liballocs frees once no policy holds the object.
+  // Under liballocs this is the hand-off point: liballocs is told, with the
+  // object's base, as main-rc's reclaim told it (the drain and the program's
+  // frees told it at alaska_hfree_now). Its hook runs in the stop-the-world.
+  // (Later: alaska's count becomes one lifetime policy among liballocs' ones,
+  // detached here, and liballocs frees once no policy holds the object.)
   static void gc_let_go(alaska::ThreadCache &tc, alaska::Mapping *m, bool dec_children) {
     void *h = m->to_handle();
+    if (&__liballocs_notify_alaska_free) __liballocs_notify_alaska_free(m->get_pointer());
     if (dec_children) ::alaska_hfree_dec_children(h);
     tc.hfree(h, /*allow_reuse=*/false);
   }
@@ -128,6 +138,9 @@ namespace alaska {
       // A pinned handle is kept even at refcount 0; it is reconsidered on later
       // barriers, reclaimable once unpinned.
       if (m->is_pinned()) continue;
+      // So is one liballocs' manual lifetime policy holds.
+      if (&__liballocs_alaska_manual_pinned && __liballocs_alaska_manual_pinned(m->get_pointer()))
+        continue;
       if (unlikely(reclaim_trace_on)) {
         fprintf(stderr, "[reclaim] FREE handle=%p mapping=%p backing=%p\n", m->to_handle(),
             (void *)m, m->get_pointer());

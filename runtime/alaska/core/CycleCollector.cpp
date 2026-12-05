@@ -34,6 +34,10 @@
 #include <alaska/handles/gc_bitmaps.hpp>
 #include <alaska/util/NoStop.hpp>
 
+// Does liballocs' manual lifetime policy hold the object at this base? Then it is
+// a root, as a pinned handle is (weak: alaska runs without liballocs).
+extern "C" int __liballocs_alaska_manual_pinned(void *base) __attribute__((weak));
+
 namespace alaska {
 
   using Color = CycleCollector::Color;
@@ -117,6 +121,8 @@ namespace alaska {
 
   bool CycleCollector::is_root(alaska::Mapping *s) const {
     if (s->is_pinned()) return true;
+    if (&__liballocs_alaska_manual_pinned && __liballocs_alaska_manual_pinned(s->get_pointer()))
+      return true;
     return use_present && alaska::gc::present_test(s);
   }
 
