@@ -190,14 +190,22 @@ else
 		mv $OUTFILE $OUTFILE.base_input
 		cp ${OUTFILE}.bc ${OUTFILE}.base.bc
 		BASETMPFILE=${OUTFILE}.base.bc
-		$PFX/bin/alaska-transform --baseline ${BASETMPFILE} ${OPT_ARGS[@]} || exit 1
+		$PFX/bin/alaska-transform --baseline ${BASETMPFILE} ${OPT_ARGS[@]} || {
+			rm -f "$OUTFILE.base_input" "$OUTFILE.bc" "$BASETMPFILE"
+			exit 1
+		}
 
     llc -O3 "${LLC_FLAGS[@]}" ${BASETMPFILE} --relocation-model=pic --filetype=obj -o ${BASETMPFILE}.o
     $CLANG -gdwarf-4 ${PIE_FLAGS[@]} ${BASETMPFILE}.o -o $OUTFILE.base ${LINK_FLAGS[@]} -ldl `alaska-config --ldflags --cflags`
 	fi
 
 	[ "$KEEP" == "true" ] && llvm-dis ${TMPFILE} -o ${OUTFILE}.in.ll
-	$PFX/bin/alaska-transform ${TMPFILE} ${OPT_ARGS[@]} || exit 1
+	# On failure, drop the untransformed program linked above: left at the output
+	# path, make would take it as up to date.
+	$PFX/bin/alaska-transform ${TMPFILE} ${OPT_ARGS[@]} || {
+		rm -f "$OUTFILE" "$TMPFILE"
+		exit 1
+	}
 	[ "$KEEP" == "true" ] && llvm-dis ${TMPFILE} -o ${OUTFILE}.out.ll
 
 	# Compile the bitcode to object code
