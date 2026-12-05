@@ -22,7 +22,7 @@
 // Drop a freed handle from the GC's zero-refcount nullcount set (defined in
 // rt/refcount.cpp, which is only linked into libalaska -- the reverse of the
 // core->rt dependency -- so it is weak and the call is address-guarded, mirroring
-// CycleCollector.cpp's use of alaska_nullcount_add). Lets hfree keep the nullcount
+// CycleCollector.cpp's weak bridges). Lets hfree keep the nullcount
 // set in step with slot reuse.
 extern "C" void alaska_nullcount_forget(void *handle) __attribute__((weak));
 

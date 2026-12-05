@@ -74,6 +74,12 @@ namespace alaska {
     // ThreadCache (do not wrap it in a LockedThreadCache).
     size_t collect(alaska::ThreadCache &tc);
 
+    // Members the collections since the last reclaim proved garbage. Their
+    // out-edges are already gone, so the reclaim frees them without dec-on-free,
+    // and only all together; otherwise it calls restore_proven. World stopped.
+    ck::vec<alaska::Mapping *> proven;
+    void restore_proven(alaska::ThreadCache &tc);
+
     size_t candidate_count(void) const {
       return __atomic_load_n(&total_buffered, __ATOMIC_RELAXED);
     }
