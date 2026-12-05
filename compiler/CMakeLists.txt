@@ -8,6 +8,14 @@ include_directories(
 )
 # add_definitions(${LLVM_DEFINITIONS})
 
+if(ALASKA_ENABLE_REFCOUNT)
+  set(ALASKA_REFCOUNT_PASS_SOURCES
+    passes/RefcountInc.cpp
+    passes/RefcountDec.cpp)
+else()
+  set(ALASKA_REFCOUNT_PASS_SOURCES "")
+endif()
+
 install(DIRECTORY ldscripts DESTINATION share/alaska)
 # set(LLVM_LINK_COMPONENTS Linker)
 
@@ -73,6 +81,7 @@ add_llvm_library(Alaska MODULE
 	passes/PlaceSafepoints.cpp
   passes/ArgumentTrace.cpp
   passes/IntentPass.cpp
+	${ALASKA_REFCOUNT_PASS_SOURCES}
 
 	PLUGIN_TOOL
 	opt

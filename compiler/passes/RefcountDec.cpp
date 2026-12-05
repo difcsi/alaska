@@ -17,9 +17,9 @@ using namespace llvm;
 using alaska::baseAndConstOffset;
 using alaska::underlyingThroughTranslate;
 
-// If `v` is the value produced by a zeroing allocator (halloc/hcalloc), return the
+// If `v` is the value produced by a zeroing allocator (alaska_halloc/hcalloc), return the
 // call instruction producing it; else null. Alaska wraps allocations in GC
-// statepoints, so the value is usually `gc.result(gc.statepoint(... @halloc ...))`
+// statepoints, so the value is usually `gc.result(gc.statepoint(... @alaska_halloc ...))`
 // rather than a direct call -- look through that. The returned CallBase is the SSA
 // value the slot pointer is derived from.
 static CallBase *zeroingAllocResult(Value *v) {
@@ -37,7 +37,7 @@ static CallBase *zeroingAllocResult(Value *v) {
   }
   if (!callee) return nullptr;
   StringRef nm = callee->getName();
-  return (nm == "halloc" || nm == "hcalloc") ? cb : nullptr;
+  return (nm == "alaska_halloc" || nm == "alaska_hcalloc") ? cb : nullptr;
 }
 
 // Is `base` an Alaska GC pin-set stack slot -- an alloca that is only written to and
@@ -104,8 +104,8 @@ static bool decOverwritesFreshNull(StoreInst *S, const DataLayout &DL,
   unsigned bits = DL.getIndexTypeSizeInBits(S->getPointerOperand()->getType());
   APInt off(bits, 0);
   Value *base = baseAndConstOffset(S->getPointerOperand(), DL, off);
-  // Base must be the result of a zeroing fresh allocation (halloc/hcalloc), possibly
-  // through a GC statepoint wrapper. (hrealloc preserves old contents -- excluded.)
+  // Base must be the result of a zeroing fresh allocation (alaska_halloc/hcalloc),
+  // possibly through a GC statepoint wrapper. (hrealloc preserves old contents -- excluded.)
   CallBase *alloc = zeroingAllocResult(base);
   if (!alloc) return false;
   if (!DT.dominates(alloc, S)) return false;
@@ -141,9 +141,7 @@ static bool decOverwritesFreshNull(StoreInst *S, const DataLayout &DL,
       }
       if (auto *call = dyn_cast<CallInst>(I)) {
         // alaska_translate is a pure address derivation; follow its result.
-        if (call->getCalledFunction() &&
-            call->getCalledFunction()->getName() == "alaska_translate" &&
-            call->arg_size() == 1 && call->getArgOperand(0) == cur) {
+        if (alaska::isAlaskaTranslate(call) && call->getArgOperand(0) == cur) {
           if (seen.insert(call).second) work.push_back(call);
           continue;
         }

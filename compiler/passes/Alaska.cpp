@@ -400,6 +400,10 @@ extern "C" LLVM_ATTRIBUTE_WEAK ::llvm::PassPluginLibraryInfo llvmGetPassPluginIn
                 return true;
               }
               REGISTER("alaska-inline", TranslationInlinePass);
+#if ALASKA_ENABLE_REFCOUNT
+              REGISTER("alaska-refcount-inc", RefcountIncPass);
+              REGISTER("alaska-refcount-dec", RefcountDecPass);
+#endif
 
               if (name == "alaska-tracking") {
 #ifdef ALASKA_DUMP_TRANSLATIONS
