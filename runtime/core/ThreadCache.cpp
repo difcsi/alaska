@@ -309,7 +309,10 @@ namespace alaska {
       if (new_data == nullptr) return nullptr;                          // Old one untouched
       memcpy(new_data, original_data, copy_size);                       // Copy
       if (leaving != nullptr) leaving(original_data);
-      hfree(handle);                       // ThreadCache::hfree (member) -- not interposed
+      // Free the handle, but hold its slot for a barrier epoch: a parent queued for
+      // deferred dec-on-free may have recorded it, and its replayed dec must not land
+      // on a reused slot (see hfree_impl / quarantine_rotate).
+      hfree_impl(handle, /*quarantine_slot=*/true);
       return_value = new_data;
     } else if (not old_was_handle and new_data_is_huge) {
       // 2. huge -> huge - we need to free the original huge object and return a new huge object
