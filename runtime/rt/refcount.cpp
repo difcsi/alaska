@@ -488,14 +488,11 @@ void alaska_inc_handles_in_range(void *base, size_t bytes) {
   if (in_refcount_operation) return;
   void **words = (void **)base;
   // The compiler calls this at a byte copy, on a mutator with no lock held: a
-  // barrier can stop it mid-scan. `base` is a raw pointer with no handle in hand,
-  // so keep the destination's handle across the scan, where the barrier's scan
-  // holds it and compaction does not move the object. (main-rc 7a8384ea)
-  void *dest_handle = nullptr;
-  auto &rt = alaska::Runtime::get();
-  if (auto *page = rt.heap.contains(base) ? alaska::Heap::get_page(base) : nullptr) {
-    if (auto *dm = page->mapping_of(base)) dest_handle = dm->to_handle();
-  }
+  // barrier can stop it mid-scan. The scan's cursor, a raw pointer into the
+  // destination, is in a register or on the stack all along, and the barrier
+  // holds the heap page it points into (or the one before, at the end), so
+  // compaction does not move the object under it. dev-rc: main-rc (7a8384ea)
+  // found and kept the destination's handle instead, a lookup per byte copy.
   // Only increment validated live handles. This scans arbitrary copied bytes, so
   // a raw word with the handle bit set is NOT safe to hand to inc_refcount without
   // the bounds check in word_is_live_handle (see there).
@@ -503,7 +500,6 @@ void alaska_inc_handles_in_range(void *base, size_t bytes) {
   for (size_t i = 0; i < n; i++) {
     if (words[i] != nullptr && word_is_live_handle(words[i])) alaska_inc_refcount(words[i]);
   }
-  ALASKA_KEEP_HANDLE_ALIVE(dest_handle);
 }
 
 /**
