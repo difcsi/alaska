@@ -45,6 +45,7 @@ struct AlaskaThreadState {
 };
 
 namespace alaska {
+  class HeapPage;
   namespace barrier {
 
     // Barrier operational lifetime. It is not recommended to use this interface, and
@@ -66,6 +67,12 @@ namespace alaska {
     void present_scan_arm(bool on);
     // In the callback: did this barrier's scan cover every thread that holds roots?
     bool present_scan_complete(void);
+    // In the callback, for compaction (ANCHORAGE builds): did this barrier's
+    // scan cover every stopped thread, and what may not move: an object a stopped
+    // thread may hold a raw pointer into, a page one may be using or point into.
+    bool holds_complete(void);
+    bool held(alaska::Mapping *m);
+    bool page_held(alaska::HeapPage *page);
 
   }  // namespace barrier
 }  // namespace alaska

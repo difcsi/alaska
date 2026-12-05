@@ -119,8 +119,10 @@ namespace alaska {
     // Dump the state of the global heap to some file stream.
     void dump(FILE *stream);
 
-    // Run a compaction on sized pages.
-    long compact_sizedpages(void);
+    // Compact every sized page `page_held` does not hold, moving no object
+    // `handle_held` holds (null: none held). Returns the bytes moved down.
+    long compact_sizedpages(bool (*handle_held)(alaska::Mapping *) = nullptr,
+        bool (*page_held)(alaska::HeapPage *) = nullptr);
 
 
     void sweep(void);

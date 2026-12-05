@@ -36,6 +36,7 @@ namespace alaska::gc {
     };
 
     Bitmap g_present;
+    Bitmap g_held;
 
     // Number of mapping slots the handle table can currently address.
     inline size_t table_slot_count(void) {
@@ -82,7 +83,6 @@ namespace alaska::gc {
       uint64_t *word = &b.words[(size_t)i >> 6];
       uint64_t bit = 1ULL << ((size_t)i & 63);
       __atomic_fetch_or(word, bit, __ATOMIC_RELEASE);
-      __atomic_fetch_add(&g_mark_count, 1, __ATOMIC_RELAXED);
     }
 
     // Out-of-range slots report `true` so the collector never frees a handle it
@@ -97,8 +97,15 @@ namespace alaska::gc {
   }  // namespace
 
   void present_clear(void) { clear(g_present); }
-  void present_mark(alaska::Mapping *m) { mark(g_present, m); }
+  void present_mark(alaska::Mapping *m) {
+    if (slot_index(g_present, m) >= 0) __atomic_fetch_add(&g_mark_count, 1, __ATOMIC_RELAXED);
+    mark(g_present, m);
+  }
   bool present_test(alaska::Mapping *m) { return test(g_present, m); }
+
+  void held_clear(void) { clear(g_held); }
+  void held_mark(alaska::Mapping *m) { mark(g_held, m); }
+  bool held_test(alaska::Mapping *m) { return test(g_held, m); }
 
   // --- Nullcount bitmap -------------------------------------------------------
   // Unlike g_present (resized + zeroed every barrier on the barrier thread), this

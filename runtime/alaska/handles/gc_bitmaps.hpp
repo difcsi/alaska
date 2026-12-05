@@ -34,6 +34,14 @@ namespace alaska::gc {
   // Test whether a handle was marked present this cycle. Barrier callback.
   bool present_test(alaska::Mapping *m);
 
+  // "held": a stopped thread may hold a raw pointer into this handle's object, so
+  // compaction must not move it this barrier. The same life cycle as present:
+  // cleared before the barrier, marked in the signal handler, tested in the
+  // callback; a slot out of range tests held.
+  void held_clear(void);
+  void held_mark(alaska::Mapping *m);
+  bool held_test(alaska::Mapping *m);
+
   // --- Nullcount side bitmap ---------------------------------------------------
   // One bit per handle-table slot marking "this handle's refcount is currently 0".
   // This is the zero-refcount set that refcount.cpp's reclaim consumes: set on

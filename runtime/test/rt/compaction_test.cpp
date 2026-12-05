@@ -1,0 +1,186 @@
+#include <gtest/gtest.h>
+#include <alaska.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include <vector>
+
+// Anchorage's compaction against running mutators.
+
+#if ALASKA_ENABLE_ANCHORAGE
+
+// A list node; `extra` more words follow it, so the nodes fill several size
+// classes. Every word is a function of (owner, seq): a node read from a stale or
+// wrong place does not check out.
+struct Node {
+  void *next;  // a handle
+  uint64_t owner, seq, extra;
+  uint64_t check[2];
+};
+
+static uint64_t mix(uint64_t a, uint64_t b) {
+  uint64_t x = a * 0x9E3779B97F4A7C15ull ^ (b + 0x632BE59BD9B4E019ull);
+  x ^= x >> 29;
+  return x * 0xBF58476D1CE4E5B9ull;
+}
+
+static void fill(Node *n, uint64_t owner, uint64_t seq) {
+  n->owner = owner;
+  n->seq = seq;
+  for (int k = 0; k < 2; k++) n->check[k] = mix(owner, seq + k);
+  uint64_t *x = (uint64_t *)(n + 1);
+  for (uint64_t k = 0; k < n->extra; k++) x[k] = mix(seq, owner + k);
+}
+
+static bool intact(const Node *n, uint64_t owner) {
+  if (n->owner != owner || n->extra > 8) return false;
+  for (int k = 0; k < 2; k++)
+    if (n->check[k] != mix(owner, n->seq + k)) return false;
+  const uint64_t *x = (const uint64_t *)(n + 1);
+  for (uint64_t k = 0; k < n->extra; k++)
+    if (x[k] != mix(n->seq, owner + k)) return false;
+  return true;
+}
+
+static Node *at(void *h) { return (Node *)alaska_translate(h); }
+
+// Mutators build lists of small objects, check every node, rewrite it, unlink
+// and free every other one, and grow the list back, while another thread
+// compacts every 5 ms. They are C++ the compiler did not transform: like runtime
+// code, they hold alaska_translate's raw pointers in registers and on the stack
+// across a barrier, and the barrier's holds keep those objects still.
+TEST(Compaction, MutatorsKeepTheirDataUnderCompaction) {
+  constexpr int kThreads = 6;
+  constexpr int kNodes = 500;
+  std::atomic<bool> stop{false};
+  std::atomic<long> bad{0}, checked{0};
+  std::atomic<unsigned long> bytes{0};
+
+  std::thread compactor([&] {
+    while (!stop) {
+      bytes += alaska_compact();
+      usleep(5000);
+    }
+  });
+
+  std::vector<std::thread> mutators;
+  for (int t = 0; t < kThreads; t++) {
+    mutators.emplace_back([&, t] {
+      uint64_t owner = t + 1, seq = 0;
+      void *head = nullptr;
+      int len = 0;
+      while (!stop) {
+        while (len < kNodes) {
+          uint64_t extra = seq % 5 * 2;
+          void *h = alaska_halloc(sizeof(Node) + extra * 8);
+          Node *n = at(h);
+          n->extra = extra;
+          fill(n, owner, seq++);
+          n->next = head;
+          head = h;
+          len++;
+        }
+        int seen = 0;
+        for (void *h = head; h != nullptr; h = at(h)->next, seen++) {
+          if (!intact(at(h), owner)) bad++;
+          fill(at(h), owner, seq++);
+        }
+        if (seen != len) bad++;
+        checked += seen;
+        // Free every other node.
+        for (void *h = head; h != nullptr; h = at(h)->next) {
+          void *gone = at(h)->next;
+          if (gone == nullptr) break;
+          at(h)->next = at(gone)->next;
+          // The stores were not counted (no store barrier here): free drops none.
+          at(gone)->next = nullptr;
+          alaska_hfree(gone);
+          len--;
+        }
+      }
+      while (head != nullptr) {
+        void *next = at(head)->next;
+        at(head)->next = nullptr;
+        alaska_hfree(head);
+        head = next;
+      }
+    });
+  }
+
+  // Two seconds of wall time (a sleep stretches by the time stopped in barriers).
+  auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < end) usleep(10000);
+  stop = true;
+  for (auto &m : mutators) m.join();
+  compactor.join();
+  EXPECT_EQ(bad.load(), 0);
+  EXPECT_GT(checked.load(), 0);
+  EXPECT_GT(bytes.load(), 0ul);
+}
+
+// A program's own pin: its object stays where it is, and a barrier leaves the pin
+// alone. (main-rc's barrier pinned and unpinned what a stack named through the
+// same bit, so a pinned handle on the stack came out of a barrier unpinned.) A
+// control object, unpinned, moves. Handles and bases are kept complemented, and
+// the stack scrubbed, so that only the pin keeps the pinned one still.
+static uintptr_t hide(void *p) { return ~(uintptr_t)p; }
+static void *unhide(uintptr_t x) { return (void *)~x; }
+
+__attribute__((noinline)) static void pin_setup(volatile uintptr_t *out) {
+  void *hs[512];
+  for (int i = 0; i < 512; i++) hs[i] = alaska_halloc(56);
+  alaska_pin(hs[510]);
+  out[0] = hide(hs[510]);
+  out[1] = hide(alaska_translate(hs[510]));
+  out[2] = hide(hs[511]);
+  out[3] = hide(alaska_translate(hs[511]));
+  for (int i = 0; i < 510; i++) alaska_hfree(hs[i]);
+#if ALASKA_ENABLE_REFCOUNT
+  alaska_refcount_reclaim();  // drains the queued frees
+#endif
+}
+
+__attribute__((noinline)) static void scrub(void) {
+  volatile char buf[64 * 1024];
+  for (size_t i = 0; i < sizeof(buf); i += 8) *(volatile uint64_t *)&buf[i] = 0;
+}
+
+__attribute__((noinline)) static bool moved(volatile uintptr_t *out, int k) {
+  return alaska_translate(unhide(out[k])) != unhide(out[k + 1]);
+}
+
+TEST(Compaction, AProgramsPinKeepsItsObjectAndOutlivesTheBarrier) {
+  volatile uintptr_t out[4];
+  pin_setup(out);
+  scrub();
+  for (int round = 0; round < 50 && !moved(out, 2); round++) {
+    alaska_compact();
+    scrub();
+  }
+  EXPECT_TRUE(moved(out, 2));   // the control
+  EXPECT_FALSE(moved(out, 0));  // the pinned one
+  EXPECT_EQ(alaska_is_pinned(unhide(out[0])), 1);
+  // Named by this stack during a barrier: still pinned after it.
+  void *volatile on_stack = unhide(out[0]);
+  alaska_compact();
+  EXPECT_EQ(alaska_is_pinned(on_stack), 1);
+  alaska_unpin(unhide(out[0]));
+  alaska_hfree(unhide(out[0]));
+  alaska_hfree(unhide(out[2]));
+}
+
+#else
+
+// A build without Anchorage moves nothing, whatever it is asked.
+TEST(Compaction, NothingMovesWithoutAnchorage) {
+  void *h = alaska_halloc(40);
+  alaska_hfree(alaska_halloc(40));
+  void *p = alaska_translate(h);
+  EXPECT_EQ(alaska_compact(), 0ul);
+  EXPECT_EQ(alaska_translate(h), p);
+  alaska_hfree(h);
+}
+
+#endif

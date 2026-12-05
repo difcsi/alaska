@@ -57,6 +57,11 @@ static void show_string(const char *msg) { write(1, msg, strlen(msg)); }
 // check if a pointer is word aligned.
 #define IS_WORD_ALIGNED(x) \
   ((((uintptr_t)__builtin_assume_aligned((x), 1)) & (sizeof(void *) - 1)) == 0)
+// Keep handle `h` in a register or on the stack up to here, after the last use of a
+// raw pointer derived from it: the barrier's scan then finds it, and compaction
+// does not move its object meanwhile. No code (an empty asm); the clobber keeps
+// the compiler from dropping `h` early. (main-rc 7a8384ea)
+#define ALASKA_KEEP_HANDLE_ALIVE(h) __asm__ __volatile__("" : : "r"((void *)(h)) : "memory")
 // Fwd decl stuff
 namespace alaska {
   class Mapping;

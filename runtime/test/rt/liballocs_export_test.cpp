@@ -416,3 +416,71 @@ TEST_F(Liballocs, ManuallyPinnedCycleMemberIsARoot) {
   EXPECT_EQ(count(FREE, b[1]), 1u);
 }
 #endif
+
+#if ALASKA_ENABLE_ANCHORAGE
+// Compaction moves objects and tells liballocs nothing: an object keeps its
+// handle, its bytes and its insert, and liballocs keys its record by the handle.
+// The test keeps its handles and bases in malloc'd vectors, which no scan reads,
+// and scrubs its dead stack, so the barrier's holds do not keep the pages still.
+
+static constexpr int kCompactObjects = 3000;
+static uint64_t compact_word(int i, int k) { return (uint64_t)i * 0x9E3779B97F4A7C15ull + k; }
+
+__attribute__((noinline)) static void compact_setup(void **hs, char **bases) {
+  for (int i = 0; i < kCompactObjects; i++) {
+    hs[i] = alaska_halloc(40);
+    for (int k = 0; k < 5; k++) ((uint64_t *)base_of(hs[i]))[k] = compact_word(i, k);
+  }
+  for (int i = 1; i < kCompactObjects; i += 2) {
+    alaska_hfree(hs[i]);
+    hs[i] = nullptr;
+  }
+  drain();
+  for (int i = 0; i < kCompactObjects; i += 2) bases[i] = base_of(hs[i]);
+}
+
+__attribute__((noinline)) static int compact_moved(void **hs, char **bases) {
+  int moved = 0;
+  for (int i = 0; i < kCompactObjects; i += 2) moved += base_of(hs[i]) != bases[i];
+  return moved;
+}
+
+__attribute__((noinline)) static void compact_scrub(void) {
+  volatile char buf[64 * 1024];
+  for (size_t i = 0; i < sizeof(buf); i += 8) *(volatile uint64_t *)&buf[i] = 0;
+}
+
+TEST_F(Liballocs, CompactionKeepsHandleContentsAndInsert) {
+  void **hs = (void **)calloc(kCompactObjects, sizeof(void *));
+  char **bases = (char **)calloc(kCompactObjects, sizeof(char *));
+  compact_setup(hs, bases);
+  size_t from = g_nevents.load();
+  compact_scrub();
+  // The barrier thread may compact first; either way, something moves.
+  int moved = 0;
+  for (int round = 0; round < 50 && moved == 0; round++) {
+    alaska_compact();
+    compact_scrub();
+    moved = compact_moved(hs, bases);
+  }
+  EXPECT_GT(moved, 0);
+
+  size_t to = g_nevents.load();
+  for (int i = 0; i < kCompactObjects; i += 2) {
+    char *base = base_of(hs[i]);
+    for (int k = 0; k < 5; k++) ASSERT_EQ(((uint64_t *)base)[k], compact_word(i, k)) << i;
+    if (kReserve) { EXPECT_EQ(*insert_of(base), kInsert) << i; }
+    EXPECT_EQ(alaska_handle_for(base), hs[i]) << i;
+    EXPECT_EQ(alaska_object_base(base + 8), base) << i;
+    // No hook for the move: nothing about the object's old or new base.
+    for (size_t e = from; e < to && e < kMaxEvents; e++) {
+      ASSERT_NE(g_events[e].base, (void *)bases[i]) << i;
+      ASSERT_NE(g_events[e].base, (void *)base) << i;
+    }
+  }
+  for (int i = 0; i < kCompactObjects; i += 2) alaska_hfree(hs[i]);
+  drain();
+  free(hs);
+  free(bases);
+}
+#endif

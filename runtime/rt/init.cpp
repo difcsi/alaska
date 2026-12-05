@@ -46,6 +46,54 @@ extern "C" void alaska_barrier_register_self(void);
 // build spawns no thread at all.
 #define ALASKA_BARRIER_THREAD_ENABLED (ALASKA_ENABLE_REFCOUNT || ALASKA_ENABLE_ANCHORAGE)
 
+#if ALASKA_ENABLE_ANCHORAGE
+// ALASKA_NO_COMPACT (a diagnostic): nothing is compacted, by the barrier thread
+// or alaska_compact. Read once at load, before the barrier thread starts.
+static bool no_compact_on;
+__attribute__((constructor(101))) static void compact_read_switch(void) {
+  no_compact_on = getenv("ALASKA_NO_COMPACT") != nullptr;
+  if (no_compact_on)
+    fprintf(stderr,
+        "alaska: ALASKA_NO_COMPACT is set: the heap is never compacted (a diagnostic); "
+        "unset it to compact\n");
+}
+
+// Anchorage, with the world stopped: each sized page's objects slide down over
+// its holes. Nothing a stopped thread may be using moves (the barrier's holds),
+// nor anything pinned. A reuse cache entry names its object's place, so none may
+// be kept (gc_in_barrier flushed them; alaska_compact runs no GC). Returns the
+// bytes moved.
+static long compact_in_barrier(alaska::Runtime &rt, alaska::ThreadCache &tc) {
+#if ALASKA_ENABLE_REUSE_CACHE
+  for (auto *tcx : rt.tcs)
+    tcx->flush_reuse_cache(tc);
+#endif
+  if (no_compact_on || !alaska::barrier::holds_complete()) return 0;
+  return rt.heap.compact_sizedpages(alaska::barrier::held, alaska::barrier::page_held);
+}
+#endif
+
+extern "C" unsigned long alaska_compact(void) {
+#if ALASKA_ENABLE_ANCHORAGE
+  auto &rt = alaska::Runtime::get();
+  // Before with_barrier: making a thread cache needs its locks.
+  auto *tc = alaska::ThreadCache::current();
+  bool ran = false;
+  long moved = 0;
+  rt.with_barrier([&]() {
+    ran = true;
+    moved = compact_in_barrier(rt, *tc);
+  });
+  if (!ran)
+    fprintf(stderr,
+        "alaska: alaska_compact did nothing: the runtime declined the barrier (a thread did "
+        "not stop); call it again later\n");
+  return (unsigned long)moved;
+#else
+  return 0;
+#endif
+}
+
 #if ALASKA_BARRIER_THREAD_ENABLED
 
 // One period of the barrier thread: every service's work in a single stop-the-world.
@@ -62,7 +110,10 @@ static void barrier_tick(alaska::Runtime &rt, alaska::ThreadCache &tc, unsigned 
     // and free them, then reclaim zero-refcount handles.
     alaska::gc_in_barrier(tc, /*collect=*/tick % 20 == 0, nullptr);
 #endif
-    // (Task 10: Anchorage compacts here, in the same stop-the-world.)
+#if ALASKA_ENABLE_ANCHORAGE
+    // Then Anchorage compacts what is left, in the same stop-the-world.
+    compact_in_barrier(rt, tc);
+#endif
   });
 #if ALASKA_ENABLE_CYCLE_COLLECTION
   alaska::barrier::present_scan_arm(false);
