@@ -314,8 +314,8 @@ bool alaska::barrier::page_held(alaska::HeapPage* page) {
 // thread's stack. It reuses THIS barrier: while the world is stopped, each
 // participating thread conservatively scans its own [sp, stack_top) + saved
 // registers and marks every handle-looking word into the present bitmap (a safe
-// superset of its true stack roots -- never frees a live handle, and independent
-// of the precise `pinned` bit). The orchestrator marks its own stack and the
+// superset of its true stack roots: it never frees a live handle). The same walk
+// takes the compaction holds above. The orchestrator marks its own stack and the
 // program's globals, then runs the reclaim (and the cycle collector, which takes
 // a present handle as a root) in the barrier callback. The scan runs inside the
 // existing barrier signal handler -- no extra signal, no extra rendezvous.
