@@ -165,29 +165,26 @@ namespace alaska {
   }
 
 
-  long Heap::compact_sizedpages(void) {
-    size_t total_bytes = 0;
-    size_t zero_bytes = 0;
-    size_t total_objects = 0;
-
-
+  // With the world stopped. A stopped thread may be inside get_sizedpage or
+  // put_page, halfway through a magazine's lists: then nothing is compacted this
+  // time. One may also be halfway through a page's free lists, or hold a raw
+  // pointer into it: `page_held` says so (the barrier's conservative scan), and
+  // such a page is left as it is.
+  long Heap::compact_sizedpages(
+      bool (*handle_held)(alaska::Mapping *), bool (*page_held)(alaska::HeapPage *)) {
+    if (!this->lock.try_lock()) return 0;
     size_t bytes_saved = 0;
     long c = 0;
     for (auto &mag : size_classes) {
       mag.for_each([&](SizedPage *sp) {
-        long z = 0, t = 0;
-        if (true || sp->fragmentation() > 0.15) {
-          zero_bytes += z;
-          total_bytes += t;
-          total_objects += t / sp->get_object_size();
-
-          long moved = sp->compact();
-          c += moved;
-          bytes_saved += moved * sp->get_object_size();
-        }
+        if (page_held != nullptr && page_held(sp)) return true;
+        long moved = sp->compact(handle_held);
+        c += moved;
+        bytes_saved += moved * sp->get_object_size();
         return true;
       });
     }
+    this->lock.unlock();
 #if ALASKA_ENABLE_EVENT_COUNTERS
     if (c > 0) alaska::events::compaction_event((uint64_t)c);
 #endif

@@ -81,20 +81,6 @@ if(ALASKA_ENABLE_REUSE_CACHE AND NOT ALASKA_ENABLE_REFCOUNT)
   message(FATAL_ERROR "ALASKA_ENABLE_REUSE_CACHE requires ALASKA_ENABLE_REFCOUNT")
 endif()
 
-# dev-rc: a switch whose code is not ported yet is built as off (-D<OPT>=0),
-# whatever was asked for. Each port task deletes its line below.
-function(alaska_unported OPT TASK)
-  if(${OPT})
-    message(WARNING "${OPT} is forced off until it is ported (dev-rc Task ${TASK}); pass -D${OPT}=OFF to silence")
-  endif()
-  get_directory_property(_defs COMPILE_DEFINITIONS)
-  list(REMOVE_ITEM _defs "${OPT}=1")
-  list(APPEND _defs "${OPT}=0")
-  set_directory_properties(PROPERTIES COMPILE_DEFINITIONS "${_defs}")
-  set(${OPT} OFF PARENT_SCOPE)
-endfunction()
-alaska_unported(ALASKA_ENABLE_ANCHORAGE 10)       # dev-rc: unported — ALASKA_ENABLE_ANCHORAGE is forced off until Task 10
-
 # A service config (configs/config.<service>.cmake, picked by the preset via
 # -DALASKA_CONFIG=...) may override ALASKA_SIZE_BITS, so its -D is emitted once,
 # after the config.

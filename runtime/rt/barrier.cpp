@@ -209,46 +209,103 @@ static StackState get_stack_state(uintptr_t return_address) {
 
 
 
-// --- Barrier pins -------------------------------------------------------------
-// A pin keeps compaction (Task 10) from moving an object a stopped thread may hold
-// a raw pointer into; the GC needs none, the present marks cover the same stacks
-// and registers. dev-rc: the pins were libunwind's precise walk of each frame's
-// pin set, run on every thread while the world is stopped. libunwind takes the
-// dynamic loader's lock (dl_iterate_phdr): a thread stopped inside dlopen holds it,
-// and the barrier hangs. So, as main-rc (a57948bb, cc8f8e04): a conservative scan
-// of the same stack and registers, and only in a build that compacts.
-static constexpr bool kBarrierPins = ALASKA_ENABLE_ANCHORAGE;
-
-static void record_handle(void* possible_handle, bool marked) {
-  if (not alaska::Mapping::could_be_aligned_handle(possible_handle)) return;
-  alaska::Mapping* m = alaska::Mapping::from_handle(possible_handle);
-  // is_live_handle: a stale word can name a free slot or a slab's header slot,
-  // whose word set_pinned would corrupt.
-  if (not alaska::Runtime::get().handle_table.is_live_handle(m)) return;
-  m->set_pinned(marked);
-}
-
-static void pin_range(void* lo, void* hi, bool marked) {
-  if (!lo || !hi || lo >= hi) return;
-  for (void** p = (void**)lo; p < (void**)hi; ++p)
-    record_handle(*p, marked);
-}
-
-static void pin_registers(ucontext_t* uc, bool marked) {
-#if defined(__amd64__)
-  for (int i = 0; i < NGREG; i++)
-    record_handle((void*)uc->uc_mcontext.gregs[i], marked);
+// --- Barrier holds -------------------------------------------------------------
+// A hold keeps compaction from moving an object a stopped thread may hold a raw
+// pointer into; the GC needs none. As main-rc (a57948bb, cc8f8e04), a conservative
+// scan of each stopped thread's stack and registers, and only in a build that
+// compacts. Two kinds:
+//  - a word that names a live handle, or its mapping, holds that object: compiled
+//    code keeps every handle it holds a raw pointer from in its pin set on the
+//    stack, and runtime code keeps the handle or the mapping (alaska.hpp's
+//    ALASKA_KEEP_HANDLE_ALIVE where it would not);
+//  - a word that points into the heap holds the whole page it points into, and
+//    the one before it (a pointer one past an object's end): runtime code (the
+//    allocator, hrealloc's copy, a byte copy by uninstrumented code) holds raw
+//    pointers, and a thread stopped halfway through a page's free lists holds a
+//    block of that page. The page bits are set from the signal handler, without
+//    reading the page.
+// dev-rc: main-rc set and cleared the handle's pinned bit, so a barrier took a
+// program's own alaska_pin away; the holds are side bitmaps, cleared at each
+// barrier, and alaska_pin is left alone.
+#if ALASKA_ENABLE_ANCHORAGE
+static constexpr bool kBarrierHolds = true;
+#else
+static constexpr bool kBarrierHolds = false;
 #endif
+
+static uint64_t* g_page_holds = nullptr;  // one bit per heap page
+static uintptr_t g_heap_lo, g_heap_size;
+static size_t g_page_hold_words = 0;
+static size_t g_page_hold_hi = 0;          // the bits are all below word hi
+static int g_holds_incomplete = 0;         // a stopped thread could not be scanned
+
+// The live mapping a word names, as a handle or as a pointer to the mapping
+// (runtime code -- hfree, the store barriers -- keeps the mapping and may drop
+// the handle), or null. Async-signal-safe: is_live_handle reads no lock.
+static inline alaska::Mapping* word_mapping(void* word) {
+  alaska::Mapping* m;
+  auto& ht = alaska::Runtime::get().handle_table;
+  if (alaska::Mapping::could_be_aligned_handle(word)) {  // cheap early-out
+    m = alaska::Mapping::from_handle(word);
+  } else {
+    uintptr_t base = (uintptr_t)ht.get_base();
+    if ((uintptr_t)word - base >= ht.capacity() * alaska::HandleTable::map_granularity)
+      return nullptr;
+    m = (alaska::Mapping*)word;
+  }
+  return ht.is_live_handle(m) ? m : nullptr;
 }
 
-// The orchestrator's own roots, as present_scan_own finds them.
-__attribute__((noinline)) static void pin_own_roots(bool marked) {
-  if (!kBarrierPins) return;
-  void* sp_hi = alaska::thread_tracking::my_state.stack_top;
-  if (!sp_hi) return;
-  __builtin_unwind_init();
-  void* sp_lo = __builtin_alloca(2 * sizeof(void*));
-  pin_range(sp_lo, sp_hi, marked);
+static inline void hold_page(uintptr_t a) {
+  if (a - g_heap_lo >= g_heap_size) return;
+  size_t i = (a - g_heap_lo) >> alaska::page_shift_factor;
+  __atomic_fetch_or(&g_page_holds[i >> 6], 1ULL << (i & 63), __ATOMIC_RELEASE);
+  size_t hi = (i >> 6) + 1, cur = __atomic_load_n(&g_page_hold_hi, __ATOMIC_RELAXED);
+  while (cur < hi && !__atomic_compare_exchange_n(
+                         &g_page_hold_hi, &cur, hi, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+  }
+}
+
+// Before any participant is signalled: this barrier's holds start empty.
+static void holds_begin(void) {
+  if (!kBarrierHolds) return;
+  if (g_page_holds == nullptr) {
+    auto& heap = alaska::Runtime::get().heap;
+    g_heap_lo = (uintptr_t)heap.base_pointer();
+    g_heap_size = heap.size();
+    g_page_hold_words = ((g_heap_size >> alaska::page_shift_factor) + 63) / 64;
+    void* mem = mmap(nullptr, g_page_hold_words * sizeof(uint64_t), PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    ALASKA_ASSERT(mem != MAP_FAILED, "failed to map the barrier's page holds");
+    g_page_holds = (uint64_t*)mem;
+  }
+  memset(g_page_holds, 0, g_page_hold_hi * sizeof(uint64_t));
+  g_page_hold_hi = 0;
+  alaska::gc::held_clear();
+  __atomic_store_n(&g_holds_incomplete, 0, __ATOMIC_RELAXED);
+}
+
+// A thread with roots and no stack top on record: nothing may move. Says so
+// once, naming the thread (write(2): this may run in the signal handler).
+static void holds_cannot(void) {
+  __atomic_store_n(&g_holds_incomplete, 1, __ATOMIC_RELEASE);
+  static int said = 0;
+  if (__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) return;
+  char msg[200];
+  int n = snprintf(msg, sizeof(msg),
+      "alaska: thread %ld has no known stack top (pthread_getattr_np failed), so its stack "
+      "cannot be scanned: the heap is not compacted while it runs\n",
+      (long)syscall(SYS_gettid));
+  if (n > 0) (void)!write(STDERR_FILENO, msg, n);
+}
+
+bool alaska::barrier::holds_complete(void) {
+  return !__atomic_load_n(&g_holds_incomplete, __ATOMIC_ACQUIRE);
+}
+bool alaska::barrier::held(alaska::Mapping* m) { return alaska::gc::held_test(m); }
+bool alaska::barrier::page_held(alaska::HeapPage* page) {
+  size_t i = ((uintptr_t)page->start() - g_heap_lo) >> alaska::page_shift_factor;
+  return (__atomic_load_n(&g_page_holds[i >> 6], __ATOMIC_ACQUIRE) >> (i & 63)) & 1;
 }
 
 
@@ -273,6 +330,9 @@ __attribute__((noinline)) static void pin_own_roots(bool marked) {
 #if ALASKA_ENABLE_CYCLE_COLLECTION && !defined(__amd64__)
 #error "ALASKA_ENABLE_CYCLE_COLLECTION needs the barrier's stack and register scan, x86-64 only"
 #endif
+#if ALASKA_ENABLE_ANCHORAGE && !defined(__amd64__)
+#error "ALASKA_ENABLE_ANCHORAGE needs the barrier's stack and register scan, x86-64 only"
+#endif
 
 #if ALASKA_ENABLE_REFCOUNT
 static volatile int g_present_scan = 0;
@@ -294,64 +354,75 @@ static void present_scan_cannot(void) {
   if (n > 0) (void)!write(STDERR_FILENO, msg, n);
 }
 static thread_local bool present_scan_armed = false;
+static inline bool present_scanning(void) { return g_present_scan; }
+#else
+static inline void present_scan_cannot(void) {}
+static inline bool present_scanning(void) { return false; }
+#endif
 
-// Mark one candidate word present iff it names a live (allocated, non-free)
-// handle. Async-signal-safe (is_live_handle does only lock-free loads + pointer
-// arithmetic, no allocation). dev-rc: a pointer to a mapping counts too: runtime
-// code (hfree, the store barriers) keeps the mapping and may drop the handle.
-static inline void scan_mark_present(void* word) {
-  alaska::Mapping* m;
-  auto& ht = alaska::Runtime::get().handle_table;
-  if (alaska::Mapping::could_be_aligned_handle(word)) {  // cheap early-out
-    m = alaska::Mapping::from_handle(word);
-  } else {
-    uintptr_t base = (uintptr_t)ht.get_base();
-    if ((uintptr_t)word - base >= ht.capacity() * alaska::HandleTable::map_granularity) return;
-    m = (alaska::Mapping*)word;
+// One word of a stopped thread's stack or registers, or of the globals: a live
+// handle (or its mapping) it names is marked present, and held; a heap address
+// holds its page (see hold_page). Async-signal-safe.
+static inline void scan_word(void* word, bool present, bool hold) {
+  alaska::Mapping* m = word_mapping(word);
+  if (m != nullptr) {
+    if (present) alaska::gc::present_mark(m);
+    if (hold) alaska::gc::held_mark(m);
+  } else if (hold) {
+    hold_page((uintptr_t)word);
+    hold_page((uintptr_t)word - 1);
   }
-  if (not ht.is_live_handle(m)) return;
-  alaska::gc::present_mark(m);
 }
 
-static void scan_conservative_present(void* lo, void* hi) {
+static void scan_range(void* lo, void* hi, bool present, bool hold) {
   if (!lo || !hi || lo >= hi) return;
-  for (void** p = (void**)lo; p < (void**)hi; ++p) {
-    scan_mark_present(*p);
-  }
+  for (void** p = (void**)lo; p < (void**)hi; ++p)
+    scan_word(*p, present, hold);
 }
 
-static void scan_registers_present(ucontext_t* uc) {
+static void scan_registers(ucontext_t* uc, bool present, bool hold) {
 #if defined(__amd64__)
-  for (int i = 0; i < NGREG; i++) {
-    scan_mark_present((void*)uc->uc_mcontext.gregs[i]);
-  }
+  for (int i = 0; i < NGREG; i++)
+    scan_word((void*)uc->uc_mcontext.gregs[i], present, hold);
 #endif
 }
 
-// Called from the barrier signal handler on each participating thread when a
-// reclaim cycle is active: conservatively mark this thread's stack+register
-// handles present. `sp_lo` is the thread's stack pointer at the interrupt.
-static inline void present_scan_self(void* sp_lo, ucontext_t* uc) {
-  if (!g_present_scan) return;
+// Called from the barrier signal handler on each participating thread: mark
+// present (if this barrier scans) and hold (if this build compacts) what its
+// stack and registers name. `sp_lo` is the thread's stack pointer at the
+// interrupt.
+static void scan_self(void* sp_lo, ucontext_t* uc) {
+  bool present = present_scanning(), hold = kBarrierHolds;
+  if (!present && !hold) return;
   if (alaska::thread_tracking::my_state.holds_no_roots) return;
   void* sp_hi = alaska::thread_tracking::my_state.stack_top;
-  if (!sp_hi) return present_scan_cannot();
-  scan_conservative_present(sp_lo, sp_hi);
-  scan_registers_present(uc);
+  if (!sp_hi) {
+    if (present) present_scan_cannot();
+    if (hold) holds_cannot();
+    return;
+  }
+  scan_range(sp_lo, sp_hi, present, hold);
+  scan_registers(uc, present, hold);
 }
 
 // The orchestrator's own stack, as the participants do theirs in the handler.
 // Callee-saved registers may hold a caller's handles: have them all spilled into
 // this frame, then scan from the bottom of it.
-__attribute__((noinline)) static void present_scan_own(void) {
+__attribute__((noinline)) static void scan_own(bool present, bool hold) {
+  if (!present && !hold) return;
   if (alaska::thread_tracking::my_state.holds_no_roots) return;
   void* sp_hi = alaska::thread_tracking::my_state.stack_top;
-  if (!sp_hi) return present_scan_cannot();
+  if (!sp_hi) {
+    if (present) present_scan_cannot();
+    if (hold) holds_cannot();
+    return;
+  }
   __builtin_unwind_init();
   void* sp_lo = __builtin_alloca(2 * sizeof(void*));
-  scan_conservative_present(sp_lo, sp_hi);
+  scan_range(sp_lo, sp_hi, present, hold);
 }
 
+#if ALASKA_ENABLE_REFCOUNT
 void alaska::barrier::present_scan_arm(bool on) { present_scan_armed = on; }
 bool alaska::barrier::present_scan_complete(void) {
   return present_scan_armed && !__atomic_load_n(&g_present_incomplete, __ATOMIC_ACQUIRE);
@@ -380,20 +451,19 @@ static void scan_globals_present(void) {
   for (size_t i = 0; i < n; i++) {
     if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & PF_W)) continue;
     uintptr_t lo = base + ph[i].p_vaddr, hi = lo + ph[i].p_memsz;
-    scan_conservative_present((void*)((lo + 7) & ~(uintptr_t)7), (void*)hi);
+    scan_range((void*)((lo + 7) & ~(uintptr_t)7), (void*)hi, true, false);
   }
 }
 
 // Open a barrier's present scan, if the orchestrator armed one: a clean bitmap
-// before any participant is signalled, then the orchestrator's own roots. The
-// globals wait for present_scan_stopped: until every thread has stopped, one can
-// still move a handle from its stack into a global after the global was scanned.
+// before any participant is signalled. The globals wait for present_scan_stopped:
+// until every thread has stopped, one can still move a handle from its stack into
+// a global after the global was scanned.
 static void present_scan_begin(void) {
   if (!present_scan_armed) return;
   __atomic_store_n(&g_present_incomplete, 0, __ATOMIC_RELAXED);
   alaska::gc::present_clear();
   __atomic_store_n(&g_present_scan, 1, __ATOMIC_RELEASE);
-  present_scan_own();
 }
 
 // The world is stopped: the globals hold still.
@@ -404,9 +474,7 @@ static void present_scan_stopped(void) {
 
 static void present_scan_end(void) { __atomic_store_n(&g_present_scan, 0, __ATOMIC_RELEASE); }
 #else
-// No reclaim pass without reference counting: the barrier handler still calls
-// present_scan_self on every participating thread, so keep it as a no-op.
-static inline void present_scan_self(void*, ucontext_t*) {}
+// No reclaim pass without reference counting.
 static inline void present_scan_begin(void) {}
 static inline void present_scan_stopped(void) {}
 static inline void present_scan_end(void) {}
@@ -468,12 +536,9 @@ static bool in_might_block_function(uintptr_t start_addr) {
 
 // A participant in barrier `e`: commit its state, sleep until the orchestrator
 // releases the world, clean up.
-static void participant_join_and_leave(int e, void* sp_lo, ucontext_t* uc) {
-  void* sp_hi = alaska::thread_tracking::my_state.stack_top;
-  if (kBarrierPins) pin_range(sp_lo, sp_hi, true), pin_registers(uc, true);
+static void participant_join_and_leave(int e) {
   __atomic_store_n(&alaska::thread_tracking::my_state.joined_epoch, e, __ATOMIC_RELEASE);
   rv_park(e);
-  if (kBarrierPins) pin_registers(uc, false), pin_range(sp_lo, sp_hi, false);
   __atomic_store_n(&alaska::thread_tracking::my_state.left_epoch, e, __ATOMIC_RELEASE);
 }
 
@@ -543,8 +608,10 @@ bool alaska::barrier::begin(void) {
   // Mark the orch thread (us) as joined
   alaska::thread_tracking::my_state.join_status = ALASKA_JOIN_REASON_ORCHESTRATOR;
 
-  // Before anyone is signalled: participants mark present as they join.
+  // Before anyone is signalled: participants mark and hold as they join.
   present_scan_begin();
+  holds_begin();
+  scan_own(present_scanning(), kBarrierHolds);
 
   // Open the barrier: from here an arriving participant parks.
   int epoch = __atomic_load_n(&rv_epoch, __ATOMIC_RELAXED) + 1;
@@ -585,11 +652,7 @@ bool alaska::barrier::begin(void) {
     usleep(1000);  // lazy optimization
   }
 
-  if (success) {
-    present_scan_stopped();
-    // The orchestrator's own commits, as a participant's.
-    pin_own_roots(true);
-  }
+  if (success) present_scan_stopped();
 
   (void)signals_sent;
   (void)num_threads;
@@ -610,7 +673,6 @@ bool alaska::barrier::begin(void) {
 void alaska::barrier::end(void) {
   patchNop();
   if (barrier_open_epoch != 0) {
-    pin_own_roots(false);
     rv_release(barrier_open_epoch);
     barrier_open_epoch = 0;
   }
@@ -697,20 +759,21 @@ static void alaska_barrier_signal_handler(int sig, siginfo_t* info, void* ptr) {
 
   void* sp_lo = nullptr;
 #if defined(__amd64__)
-  // Stackscan: conservatively mark this thread's stack+register handles present
-  // (before joining, so all marks are committed before the reclaim callback runs).
+  // Conservatively mark this thread's stack+register handles present, and hold
+  // what they point into (before joining, so all marks are committed before the
+  // callback runs).
   // x86-64 SysV red zone: a leaf function may keep live values -- including
   // handles -- in the 128 bytes BELOW RSP without moving RSP, and the kernel
   // preserves the interrupted thread's red zone across signal delivery, so the
   // scan starts below it. Within the mapped stack, so this never faults.
   static constexpr long kRedZone = 128;
   sp_lo = (char*)ucontext->uc_mcontext.gregs[REG_RSP] - kRedZone;
-  present_scan_self(sp_lo, ucontext);
+  scan_self(sp_lo, ucontext);
 #endif
 
   // Simply join the barrier, then leave immediately. This
   // will deal with all the synchronization that needs done.
-  participant_join_and_leave(epoch, sp_lo, ucontext);
+  participant_join_and_leave(epoch);
 
   clear_pending_signals();
 
@@ -994,3 +1057,6 @@ extern "C" uint64_t alaska_barrier_poll() {
   // nop.
   return 0;
 }
+
+// The stub's __alaska_signal, the call a patched safepoint makes. (main-rc c03afcbe)
+extern "C" void alaska_barrier_signal_join(void) { alaska_barrier_poll(); }

@@ -40,8 +40,8 @@ namespace alaska {
     size_t get_object_size(void) const { return object_size; }
 
 
-    // Compact the page.
-    long compact(void);
+    // Compact the page, moving no object `held` holds. Returns how many moved.
+    long compact(bool (*held)(alaska::Mapping *) = nullptr);
     // Run through the page and validate as much info as possible w/ asserts.
     void validate(void);
 

@@ -79,6 +79,13 @@ void alaska_pin(void *ptr);
 void alaska_unpin(void *ptr);
 int alaska_is_pinned(void *ptr);
 
+// Compact the heap now, in one stop-the-world, as the barrier thread does every
+// 50 ms: each sized page's objects slide down over its holes. A pinned object
+// stays, as does one a stopped thread's stack or registers point into. Returns
+// the bytes moved (0 without ALASKA_ENABLE_ANCHORAGE, or with ALASKA_NO_COMPACT
+// set). A handle keeps its identity: only what alaska_translate gives changes.
+unsigned long alaska_compact(void);
+
 // liballocs (rt/liballocs_export.cpp). These take a raw backing pointer, interior
 // ones allowed, and never a handle. A raw object (one alaska_halloc did not make a
 // handle) lives outside [alaska_heap_start(), + alaska_heap_size()).
