@@ -67,9 +67,9 @@ namespace alaska {
     void forget(alaska::Mapping *m);
 
     // Run one synchronous cycle collection and return the number of objects
-    // reclaimed. This walks and mutates the heap, so it MUST be called with the
-    // world stopped -- i.e. from inside `Runtime::with_barrier`. `tc` is used to
-    // query object sizes and to free reclaimed handles; because the barrier
+    // proven garbage (handed to the zero-refcount set, not freed). This walks and
+    // mutates refcounts, so it MUST be called with the world stopped -- i.e. from
+    // inside `Runtime::with_barrier`. `tc` is used to query object sizes; because the barrier
     // already holds every thread cache lock on this thread, pass the *raw*
     // ThreadCache (do not wrap it in a LockedThreadCache).
     size_t collect(alaska::ThreadCache &tc);

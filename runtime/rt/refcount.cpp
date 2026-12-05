@@ -336,13 +336,13 @@ int alaska_is_handle(void *ptr) { return alaska::Mapping::is_handle(ptr); }
 
 #if ALASKA_ENABLE_CYCLE_COLLECTION
 /**
- * alaska_collect_cycles - Run one cycle collection inside Anchorage.
+ * alaska_collect_cycles - Run one cycle collection.
  *
- * Stops the world (via Anchorage's barrier) and runs synchronous trial-deletion
- * cycle collection over the buffered candidate roots, reclaiming any handles
- * that are only kept alive by reference cycles: they go to the zero-refcount set,
- * for the stackscan reclaim to free. Returns the number of handles
- * reclaimed. Note the barrier has a minimum interval, so back-to-back calls may
+ * Stops the world (Runtime::with_barrier) and runs synchronous trial-deletion
+ * cycle collection over the buffered candidate roots. Handles kept alive only by
+ * reference cycles are proven garbage and put on the zero-refcount set, for the
+ * stackscan reclaim to free; nothing is freed here. Returns the number of handles
+ * proven garbage. Note the barrier has a minimum interval, so back-to-back calls may
  * return 0 simply because no barrier was taken.
  */
 unsigned long alaska_collect_cycles(void) {
