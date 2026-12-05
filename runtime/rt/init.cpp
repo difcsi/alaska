@@ -16,6 +16,7 @@
 #include <alaska/core/Runtime.hpp>
 #include <alaska/alaska.hpp>
 #include <rt/barrier.hpp>
+#include <rt/refcount.hpp>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,21 +47,13 @@ extern "C" void alaska_barrier_register_self(void);
 #define ALASKA_BARRIER_THREAD_ENABLED (ALASKA_ENABLE_REFCOUNT || ALASKA_ENABLE_ANCHORAGE)
 
 #if ALASKA_BARRIER_THREAD_ENABLED
-#if ALASKA_ENABLE_REFCOUNT
-// The refcount runtime's stop-the-world step (rt/refcount.cpp), and the present
-// scan's arming for this thread's barriers (rt/barrier.cpp).
-namespace alaska {
-  size_t gc_in_barrier(alaska::ThreadCache &tc, bool collect, size_t *proven);
-}
-extern "C" void alaska_gc_present_scan_set(int on);
-#endif
 
 // One period of the barrier thread: every service's work in a single stop-the-world.
 static void barrier_tick(alaska::Runtime &rt, alaska::ThreadCache &tc, unsigned long tick) {
 #if ALASKA_ENABLE_CYCLE_COLLECTION
   // Have this barrier mark what stacks, registers and globals hold: the reclaim
   // frees only zero-refcount handles not marked, and the collector roots them.
-  alaska_gc_present_scan_set(1);
+  alaska::barrier::present_scan_arm(true);
 #endif
   rt.with_barrier([&]() {
 #if ALASKA_ENABLE_REFCOUNT
@@ -72,7 +65,7 @@ static void barrier_tick(alaska::Runtime &rt, alaska::ThreadCache &tc, unsigned 
     // (Task 10: Anchorage compacts here, in the same stop-the-world.)
   });
 #if ALASKA_ENABLE_CYCLE_COLLECTION
-  alaska_gc_present_scan_set(0);
+  alaska::barrier::present_scan_arm(false);
 #endif
 }
 

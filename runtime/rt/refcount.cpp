@@ -5,6 +5,8 @@
 #include <alaska/core/ThreadCache.hpp>
 #include <alaska/handles/gc_bitmaps.hpp>
 #include <alaska/core/EventCounters.hpp>
+#include <rt/barrier.hpp>
+#include <rt/refcount.hpp>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -206,8 +208,6 @@ namespace alaska {
 
 }  // namespace alaska
 
-// barrier.cpp: arm the present scan for the calling thread's barriers.
-extern "C" void alaska_gc_present_scan_set(int on);
 
 // One stop-the-world GC step from a C entry point `who`. A declined barrier runs
 // nothing; say so, as the caller would otherwise take 0 for "nothing to free".
@@ -219,14 +219,14 @@ static size_t run_gc(const char *who, bool collect, size_t *proven) {
   bool ran = false;
   size_t freed = 0;
 #if ALASKA_ENABLE_CYCLE_COLLECTION
-  alaska_gc_present_scan_set(1);  // only the GC reads the marks
+  alaska::barrier::present_scan_arm(true);  // only the GC reads the marks
 #endif
   rt.with_barrier([&]() {
     ran = true;
     freed = alaska::gc_in_barrier(*tc, collect, proven);
   });
 #if ALASKA_ENABLE_CYCLE_COLLECTION
-  alaska_gc_present_scan_set(0);
+  alaska::barrier::present_scan_arm(false);
 #endif
   if (!ran) {
     fprintf(stderr,
