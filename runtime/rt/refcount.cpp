@@ -50,20 +50,24 @@ extern "C" void alaska_dec_refcount(void *ptr);
 namespace alaska {
 
 #if ALASKA_ENABLE_CYCLE_COLLECTION
-  // ALASKA_NO_GC_FREE=1 (diagnostic kill-switch): skip both world-stopped freers,
-  // the cycle collector and the stackscan reclaim. If a crash vanishes with it, a
-  // GC freer is releasing a still-live node. Leaks reclaimable garbage, so it says
-  // so once.
-  static bool no_gc_free(void) {
-    static int v = -1;
-    if (v < 0) {
-      v = (getenv("ALASKA_NO_GC_FREE") != nullptr) ? 1 : 0;
-      if (v)
-        fprintf(stderr,
-            "alaska: ALASKA_NO_GC_FREE is set: zero-refcount handles and garbage cycles are "
-            "never freed (a diagnostic); unset it to free them\n");
-    }
-    return v;
+  // The GC's diagnostic switches, read once at load rather than with the world
+  // stopped (where nothing may print: a stopped thread may hold stdio's lock).
+  //  ALASKA_NO_GC_FREE: skip both world-stopped freers, the cycle collector and
+  //    the stackscan reclaim. If a crash vanishes with it, a GC freer is releasing
+  //    a still-live node. Leaks reclaimable garbage, so it says so.
+  //  ALASKA_RECLAIM_TRACE: print every node the reclaim frees, and why.
+  //  ALASKA_RECLAIM_DEBUG: print each reclaim's totals.
+  // The two prints run with the world stopped: a thread stopped inside stdio can
+  // hang them.
+  static bool no_gc_free_on, reclaim_trace_on, reclaim_debug_on;
+  __attribute__((constructor)) static void gc_read_switches(void) {
+    no_gc_free_on = getenv("ALASKA_NO_GC_FREE") != nullptr;
+    reclaim_trace_on = getenv("ALASKA_RECLAIM_TRACE") != nullptr;
+    reclaim_debug_on = getenv("ALASKA_RECLAIM_DEBUG") != nullptr;
+    if (no_gc_free_on)
+      fprintf(stderr,
+          "alaska: ALASKA_NO_GC_FREE is set: zero-refcount handles and garbage cycles are "
+          "never freed (a diagnostic); unset it to free them\n");
   }
 
   // Where the GC lets go of a handle it found dead: every free the barrier itself
@@ -95,11 +99,6 @@ namespace alaska {
   // mutated only by atomic OR/AND. A mutator the barrier stopped mid-update
   // therefore cannot leave it torn, so this needs no lock.
   static size_t reclaim_pass(alaska::ThreadCache &tc) {
-    // ALASKA_RECLAIM_TRACE=1 (diagnostic): print every node this pass frees, with
-    // the state that drove the decision. Prints with the world stopped: a thread
-    // stopped inside stdio can hang it.
-    static int trace = -1;
-    if (trace < 0) trace = (getenv("ALASKA_RECLAIM_TRACE") != nullptr) ? 1 : 0;
     auto &ht = alaska::Runtime::get().handle_table;
 
     ck::vec<alaska::Mapping *> cands;
@@ -119,7 +118,7 @@ namespace alaska {
       // A pinned handle is kept even at refcount 0; it is reconsidered on later
       // barriers, reclaimable once unpinned.
       if (m->is_pinned()) continue;
-      if (unlikely(trace)) {
+      if (unlikely(reclaim_trace_on)) {
         fprintf(stderr, "[reclaim] FREE handle=%p mapping=%p backing=%p\n", m->to_handle(),
             (void *)m, m->get_pointer());
       }
@@ -147,7 +146,7 @@ namespace alaska {
       n = reclaim_pass(tc);
       freed += n;
     } while (n > 0 && ++passes < kReclaimPasses);
-    if (getenv("RECLAIM_DEBUG")) {
+    if (reclaim_debug_on) {
       fprintf(stderr, "[reclaim] freed=%zu passes=%d present_marks=%lu\n", freed, passes,
           alaska::gc::g_mark_count);
     }
@@ -175,7 +174,7 @@ namespace alaska {
 
     size_t freed = 0;
 #if ALASKA_ENABLE_CYCLE_COLLECTION
-    if (no_gc_free()) return 0;
+    if (no_gc_free_on) return 0;
     // A cycle root that a stack, register, global or pin alone kept is a candidate
     // again once this barrier's marks no longer find it.
     rt.cycle_collector.recheck_roots(/*present_roots=*/true);
