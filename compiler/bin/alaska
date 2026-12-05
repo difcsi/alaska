@@ -136,6 +136,12 @@ do
 				phase="compile"
 				shift
 				;;
+			# Preprocess only (cilly/allocscc do): no bitcode, no link.
+			-E)
+				phase="preprocess"
+				COLLECT_CLANG_ARGS+=("$1")
+				shift
+				;;
 
 			--alaska-*)
 				OPT_ARGS+=("$1")
@@ -168,7 +174,10 @@ CLANG="${ALASKA_CLANG:=clang}"
 PIE_FLAGS=(-no-pie)
 [ "$SHARED" == "true" ] && PIE_FLAGS=()
 
-if [ "$phase" = "compile" ]; then
+if [ "$phase" = "preprocess" ]; then
+	$CLANG -Wno-unused-command-line-argument -I${PFX}/include ${COLLECT_CLANG_ARGS[@]} `alaska-config --cflags`
+	exit
+elif [ "$phase" = "compile" ]; then
   # -Xclang -disable-llvm-passes
 	$GCLANG -O2 -g3 -Wno-unused-command-line-argument -I${PFX}/include -c ${COLLECT_CLANG_ARGS[@]} `alaska-config --cflags`
 	exit
