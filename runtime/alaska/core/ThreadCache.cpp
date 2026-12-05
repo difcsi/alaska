@@ -469,10 +469,15 @@ namespace alaska {
     // --- Free the data allocation --- //
     this->free_object(*m, m->get_pointer());
 
-    // Return the handle to the slab using thread-safe atomic operations.
-    // This works correctly even if freed from a different thread than allocation.
+    // Return the handle to the slab. Only the thread allocating from a slab pops
+    // its local list, non-atomically: any other thread (another mutator, or the
+    // barrier freeing for a stopped one) pushes to the remote list.
     FTR_SCOPE("HandleSlabFree");
-    handle_slab->free(m);
+    if (likely(handle_slab == this->current_slab)) {
+      handle_slab->free(m);
+    } else {
+      handle_slab->free_remote(m);
+    }
     return;
   }
 
