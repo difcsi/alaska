@@ -314,12 +314,19 @@ extern "C" void alaska_gc_scan_globals_present(void) {
 }
 
 // Open a barrier's present scan, if the orchestrator armed one: a clean bitmap
-// before any participant is signalled, then the orchestrator's own roots.
+// before any participant is signalled, then the orchestrator's own roots. The
+// globals wait for present_scan_stopped: until every thread has stopped, one can
+// still move a handle from its stack into a global after the global was scanned.
 static void present_scan_begin(void) {
   if (!present_scan_armed) return;
   alaska::gc::present_clear();
   __atomic_store_n(&g_present_scan, 1, __ATOMIC_RELEASE);
   present_scan_own();
+}
+
+// The world is stopped: the globals hold still.
+static void present_scan_stopped(void) {
+  if (!present_scan_armed) return;
   alaska_gc_scan_globals_present();
 }
 
@@ -329,6 +336,7 @@ static void present_scan_end(void) { __atomic_store_n(&g_present_scan, 0, __ATOM
 // present_scan_self on every participating thread, so keep it as a no-op.
 static inline void present_scan_self(void*, ucontext_t*) {}
 static inline void present_scan_begin(void) {}
+static inline void present_scan_stopped(void) {}
 static inline void present_scan_end(void) {}
 #endif  // ALASKA_ENABLE_REFCOUNT
 
@@ -557,8 +565,11 @@ bool alaska::barrier::begin(void) {
     usleep(1000);  // lazy optimization
   }
 
-  // The orchestrator's own commits, as a participant's.
-  if (success) alaska::barrier::get_pinned_handles(true);
+  if (success) {
+    present_scan_stopped();
+    // The orchestrator's own commits, as a participant's.
+    alaska::barrier::get_pinned_handles(true);
+  }
 
   (void)signals_sent;
   (void)num_threads;
