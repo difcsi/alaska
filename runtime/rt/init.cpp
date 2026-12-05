@@ -199,8 +199,15 @@ static void *barrier_thread_func(void *) {
       // walk the object graph with the world stopped, so Anchorage does them in
       // the same barrier. Collect cycles less often than we compact -- tracing
       // is more expensive and only worthwhile once candidates have accumulated.
-      // A cycle root that a pin alone kept is a candidate again once this barrier's
-      // pins no longer hold it.
+      //
+      // First add the globals to the present set: each participant marked its own stack +
+      // registers when it parked, but no one scans the data/BSS segment, so a handle rooted only
+      // in a global would be reclaimed below, and the collector would take a cycle member held
+      // there for garbage. World-stopped, so these marks are committed before either reads them
+      // (and present was cleared at the top of this tick).
+      alaska_gc_scan_globals_present();
+      // A cycle root that a pin or a global alone kept is a candidate again once this
+      // barrier's roots no longer hold it.
       if (!no_gc_free) rt.cycle_collector.recheck_roots();
       if (!no_gc_free && tick % 20 == 0 && rt.cycle_collector.candidate_count() > 0) {
         rt.cycle_collector.collect(*tc);
@@ -217,12 +224,6 @@ static void *barrier_thread_func(void *) {
       // refcount / refcount-anchorage build does pure reference counting and never
       // reclaims here, so it also skips maintaining the nullcount map (see
       // alaska_inc_refcount/alaska_dec_refcount).
-      //
-      // First add the globals to the present set: each participant marked its own stack +
-      // registers when it parked, but no one scans the data/BSS segment, so a handle rooted only
-      // in a global would be reclaimed here. World-stopped, so these marks are committed before
-      // the scan below (and present was cleared at the top of this tick).
-      alaska_gc_scan_globals_present();
       alaska::reclaim_dead_handles(*tc);
 #endif
     });

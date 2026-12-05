@@ -337,16 +337,6 @@ void alaska_nullcount_forget(void *ptr) {
   }
 }
 
-// Record a handle as zero-refcount. The cycle collector calls this (weakly) to
-// hand a proven garbage-cycle member to the stackscan reclaim path instead of
-// freeing it directly: trial deletion has already driven the handle's refcount to
-// 0, but only reclaim_dead_handles -- after the conservative stack scan -- may
-// actually free it. Both run in the same barrier (see barrier_thread_func), so a
-// genuinely dead member is reclaimed this same cycle.
-void alaska_nullcount_add(void *ptr) {
-  nullcount_update(ptr, /*add=*/true);
-}
-
 #if ALASKA_ENABLE_CYCLE_COLLECTION
 /**
  * alaska_collect_cycles - Run one cycle collection inside Anchorage.
@@ -417,7 +407,10 @@ namespace alaska {
     // compaction. Leaks reclaimable garbage -- diagnostic only.
     static int no_gc_free = -1;
     if (no_gc_free < 0) no_gc_free = (getenv("ALASKA_NO_GC_FREE") != nullptr) ? 1 : 0;
-    if (no_gc_free) return 0;
+    if (no_gc_free) {
+      alaska::Runtime::get().cycle_collector.restore_proven(tc);
+      return 0;
+    }
     // DIAGNOSTIC dump (ALASKA_RECLAIM_TRACE=1): print every node this pass frees, with the state
     // that drove the decision, so a premature free can be caught and checked against the inc /
     // dec-on-free paths. World-stopped, so the fprintf ordering is clean.
@@ -426,6 +419,35 @@ namespace alaska {
 
     size_t candidates = 0;
     ck::vec<void *> to_free;
+
+    // Cycle members the collector proved garbage. Trial deletion already removed their
+    // out-edges, so they are freed without dec-on-free -- and only all together: keeping
+    // one (held from a global, or pinned by liballocs) while freeing its peers would leave
+    // it naming freed handles. If any is still held, put the edges back instead.
+    auto &cc = alaska::Runtime::get().cycle_collector;
+    bool keep = false;
+    for (auto *m : cc.proven) {
+      if (!alaska::Runtime::get().handle_table.is_live_handle(m) || m->get_refcount() != 0 ||
+          alaska::gc::present_test(m) ||
+          (&__liballocs_alaska_manual_pinned && __liballocs_alaska_manual_pinned(m->get_pointer()))) {
+        keep = true;
+        break;
+      }
+    }
+    size_t proven_freed = 0;
+    if (keep) {
+      cc.restore_proven(tc);
+    } else {
+      for (auto *m : cc.proven) {
+        if (unlikely(trace))
+          fprintf(stderr, "[reclaim] FREE cycle member handle=%p mapping=%p backing=%p\n",
+              m->to_handle(), (void *)m, m->get_pointer());
+        if (&__liballocs_notify_alaska_free) __liballocs_notify_alaska_free(m->get_pointer());
+        tc.hfree(m->to_handle());
+        proven_freed++;
+      }
+      cc.proven.clear_with_capacity();
+    }
 
     ck::vec<alaska::Mapping *> cands;
     alaska::gc::nullcount_bm_collect(cands);
@@ -484,12 +506,12 @@ namespace alaska {
     }
     if (getenv("RECLAIM_DEBUG")) {
       fprintf(stderr, "[reclaim] candidates=%zu present_marks=%lu freed=%zu\n",
-              candidates, alaska::gc::g_mark_count, (size_t)to_free.size());
+              candidates, alaska::gc::g_mark_count, (size_t)to_free.size() + proven_freed);
     }
 #if ALASKA_ENABLE_EVENT_COUNTERS
-    alaska::events::gc_free_event((uint64_t)to_free.size());
+    alaska::events::gc_free_event((uint64_t)(to_free.size() + proven_freed));
 #endif
-    return (size_t)to_free.size();
+    return (size_t)to_free.size() + proven_freed;
   }
 
 }  // namespace alaska

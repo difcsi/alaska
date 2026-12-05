@@ -102,12 +102,19 @@ namespace alaska {
     // ThreadCache (do not wrap it in a LockedThreadCache).
     size_t collect(alaska::ThreadCache &tc);
 
-    // A node that only a root the count does not see (a pin) kept live in a
-    // collection is watched, not traced again at every collection. Each barrier
-    // calls this with the world stopped and this barrier's pins set: a watched
-    // node that is no longer a root becomes a candidate.
+    // A node that only a root the count does not see (a pin, or a present mark
+    // such as a global) kept live in a collection is watched, not traced again at
+    // every collection. Each barrier calls this with the world stopped and this
+    // barrier's roots marked: a watched node that is no longer a root becomes a
+    // candidate.
     void recheck_roots(void);
     size_t watched_count(void) const { return watched_roots.size(); }
+
+    // Members the collections since the last reclaim proved garbage. Their
+    // out-edges are already gone, so the reclaim frees them without dec-on-free,
+    // and only all together; otherwise it calls restore_proven. World stopped.
+    ck::vec<alaska::Mapping *> proven;
+    void restore_proven(alaska::ThreadCache &tc);
 
     size_t candidate_count(void) const {
       return __atomic_load_n(&total_buffered, __ATOMIC_RELAXED);
@@ -141,7 +148,7 @@ namespace alaska {
     void scan(alaska::ThreadCache &tc, alaska::Mapping *root);
     void scan_black(alaska::ThreadCache &tc, alaska::Mapping *root);
     void collect_white(alaska::ThreadCache &tc, alaska::Mapping *root, ck::vec<alaska::Mapping *> &out);
-    // Is `m` kept live by a reference the count does not see (a pin)?
+    // Is `m` kept live by a reference the count does not see (a pin or a present mark)?
     bool is_root(alaska::Mapping *m);
     bool try_register_candidate(alaska::Mapping *m);
 
