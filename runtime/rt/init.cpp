@@ -321,10 +321,14 @@ static void alaska_stop_barrier_thread(void) {
   // dump) are whole. In a barrier: another thread may still be appending to its log.
   auto &rt = alaska::Runtime::get();
   alaska::ThreadCache::current();  // before with_barrier: making one needs its locks
-  rt.with_barrier([&]() {
+  bool ran = rt.with_barrier([&]() {
     for (auto *tcx : rt.tcs)
       tcx->drain_inc_locked();
   });
+  if (!ran)
+    fprintf(stderr,
+        "alaska: the increments logged since the last barrier were not applied at exit (a "
+        "thread did not stop): the counts at exit are short by them\n");
 #endif
 }
 #endif  // ALASKA_BARRIER_THREAD_ENABLED
