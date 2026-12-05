@@ -116,7 +116,9 @@ TEST_F(Liballocs, InteriorPointersResolve) {
     EXPECT_EQ(alaska_object_base(base + 5), base) << sz;
     EXPECT_EQ(alaska_object_base(base + size / 2), base) << sz;
     EXPECT_EQ(alaska_object_base(base + size - 1), base) << sz;
-    EXPECT_NE(alaska_object_base(base + size), base) << sz;
+    // One past the end is the next slot's header, or the first byte of a run or
+    // mapping: never an object's data.
+    EXPECT_EQ(alaska_object_base(base + size), nullptr) << sz;
     EXPECT_EQ(alaska_object_size(base + size - 1), size) << sz;
     EXPECT_EQ(alaska_liballocs_backing_base(p), base) << sz;
     alaska_hfree(p);
