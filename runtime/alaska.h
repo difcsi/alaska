@@ -52,8 +52,10 @@ struct alaska_blob_config {
   uintptr_t code_start, code_end;
   void *stackmap;
 };
-// In barrier.cpp
+// In barrier.cpp. A blob registers itself when it is loaded and unregisters when
+// it is unloaded; the stub linked into every compiled module does both.
 void alaska_blob_init(struct alaska_blob_config *cfg);
+void alaska_blob_fini(struct alaska_blob_config *cfg);
 
 // Not a good function to call. This is always an external function in the
 // compiler's eyes
