@@ -245,6 +245,23 @@ namespace alaska {
     }
   }
 
+  void CycleCollector::recheck_roots(bool present_roots) {
+    use_present = present_roots;
+    ck::vec<alaska::Mapping *> gone;
+    for (auto *s : watched_roots) {
+      // Freed, recycled or at 0 (the reclaim's then), or still a root: done with it,
+      // or not yet. A recycled slot made a candidate is only a wasted trace.
+      if (!is_collectable(s) || s->get_refcount() == 0) {
+        gone.push(s);
+      } else if (!is_root(s)) {
+        register_candidate(s);
+        gone.push(s);
+      }
+    }
+    for (auto *s : gone)
+      watched_roots.remove(s);
+  }
+
   size_t CycleCollector::collect(alaska::ThreadCache &tc, bool present_roots) {
     ck::vec<alaska::Mapping *> to_free;
     use_present = present_roots;
@@ -323,10 +340,11 @@ namespace alaska {
       set_color(s, Color::Black);
 
     // A cycle that only a stack, register, global or pin kept alive this time is
-    // garbage once that goes, with no count changing to make it a candidate again.
-    // (One the members' edges left at 0 is on the zero-refcount set instead.)
+    // garbage once that goes, with no count changing to make it a candidate again:
+    // watch its root (recheck_roots). (One the members' edges left at 0 is on the
+    // zero-refcount set instead.)
     for (auto *s : uncounted_roots)
-      if (s->get_refcount() > 0) register_candidate(s);
+      if (s->get_refcount() > 0) watched_roots.add(s);
 
     // Hand the proven members over. Nothing is freed here.
     size_t freed = 0;

@@ -176,6 +176,9 @@ namespace alaska {
     size_t freed = 0;
 #if ALASKA_ENABLE_CYCLE_COLLECTION
     if (no_gc_free()) return 0;
+    // A cycle root that a stack, register, global or pin alone kept is a candidate
+    // again once this barrier's marks no longer find it.
+    rt.cycle_collector.recheck_roots(/*present_roots=*/true);
     if (collect && rt.cycle_collector.candidate_count() > 0) {
       // The present marks root what stacks, registers and globals hold.
       size_t n = rt.cycle_collector.collect(tc, /*present_roots=*/true);
