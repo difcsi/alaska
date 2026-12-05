@@ -194,7 +194,7 @@ do
 				OUTFILE="$2"
 				shift
 				shift
-				COLLECT_CLANG_ARGS+=("-o $OUTFILE")
+				COLLECT_CLANG_ARGS+=("-o" "$OUTFILE")
 				;;
 			-c)
 				phase="compile"
@@ -285,8 +285,8 @@ do
     esac
 done
 
-COLLECT_CLANG_ARGS+=("-Xclang -disable-O0-optnone -fno-slp-vectorize -fno-discard-value-names")
-COLLECT_CLANG_ARGS+=("-gdwarf-4 ")
+COLLECT_CLANG_ARGS+=(-Xclang -disable-O0-optnone -fno-slp-vectorize -fno-discard-value-names)
+COLLECT_CLANG_ARGS+=(-gdwarf-4)
 # COLLECT_CLANG_ARGS+=("$OPT ")
 
 
@@ -307,17 +307,17 @@ done < <(alaska-config --cflags --ldflags)
 if [ "$phase" = "preprocess" ]; then
 	# Preprocess only: plain clang -E with alaska's cflags (no ldflags / no
 	# bitcode pipeline). Used when a driver-wrapper (cilly/allocscc) drives us.
-	$CLANG -Wno-unused-command-line-argument -I${PFX}/include ${COLLECT_CLANG_ARGS[@]} $(alaska-config --cflags)
+	$CLANG -Wno-unused-command-line-argument "-I${PFX}/include" "${COLLECT_CLANG_ARGS[@]}" $(alaska-config --cflags)
 	exit $?
 elif [ "$phase" = "reloc" ]; then
 	# Relocatable/partial link: forward to clang as-is. No alaska ldscript,
 	# runtime libs, or bitcode pipeline; the embedded bitcode sections are
 	# preserved through ld -r and consumed at the final link. -no-pie because
 	# clang defaults to -pie, which the linker rejects together with -r.
-	$CLANG -no-pie -Wno-unused-command-line-argument ${COLLECT_CLANG_ARGS[@]} ${LDFLAGS}
+	$CLANG -no-pie -Wno-unused-command-line-argument "${COLLECT_CLANG_ARGS[@]}" ${LDFLAGS}
 	exit $?
 elif [ "$phase" = "compile" ]; then
-	$GCLANG -O1 -Xclang -disable-llvm-passes -Wno-unused-command-line-argument -I${PFX}/include -c ${COLLECT_CLANG_ARGS[@]} ${ALASKA_CFG_FLAGS[@]}
+	$GCLANG -O1 -Xclang -disable-llvm-passes -Wno-unused-command-line-argument "-I${PFX}/include" -c "${COLLECT_CLANG_ARGS[@]}" "${ALASKA_CFG_FLAGS[@]}"
 	exit
 else
 
@@ -328,34 +328,34 @@ else
 
 	# If the program is being linked, link it as the user requests, then
 	# use get-bc to run our pass on it behind the scenes :)
-	$GCLANG -O1 -Xclang -disable-llvm-passes -Wno-unused-command-line-argument -I${PFX}/include ${COLLECT_CLANG_ARGS[@]} ${ALASKA_CFG_FLAGS[@]} ${LDFLAGS}
+	$GCLANG -O1 -Xclang -disable-llvm-passes -Wno-unused-command-line-argument "-I${PFX}/include" "${COLLECT_CLANG_ARGS[@]}" "${ALASKA_CFG_FLAGS[@]}" ${LDFLAGS}
 
-	get-bc $OUTFILE >/dev/null
-	TMPFILE=${OUTFILE}.bc
+	get-bc "$OUTFILE" >/dev/null
+	TMPFILE="${OUTFILE}.bc"
 
 
-  alaska-type-infer ${TMPFILE}
+  alaska-type-infer "${TMPFILE}"
 	"${OPT_BIN}" $OPT "${TMPFILE}" -o "${TMPFILE}"
 
 	if [ "$BASELINE" == "true" ]; then
 
-		mv $OUTFILE $OUTFILE.base_input
-		cp ${OUTFILE}.bc ${OUTFILE}.base.bc
-		BASETMPFILE=${OUTFILE}.base.bc
-		$PFX/bin/alaska-transform --baseline ${BASETMPFILE} ${OPT_ARGS[@]}
+		mv "$OUTFILE" "$OUTFILE.base_input"
+		cp "${OUTFILE}.bc" "${OUTFILE}.base.bc"
+		BASETMPFILE="${OUTFILE}.base.bc"
+		"$PFX/bin/alaska-transform" --baseline "${BASETMPFILE}" "${OPT_ARGS[@]}"
 
-    llc -O3 "${LLC_FLAGS[@]}" ${BASETMPFILE} --relocation-model=pic --filetype=obj -o ${BASETMPFILE}.o
-	$CLANG -gdwarf-4 ${BASETMPFILE}.o -o $OUTFILE.base ${LINK_FLAGS[@]} -ldl ${ALASKA_CFG_FLAGS[@]} ${LDFLAGS}
+    llc -O3 "${LLC_FLAGS[@]}" "${BASETMPFILE}" --relocation-model=pic --filetype=obj -o "${BASETMPFILE}.o"
+	$CLANG -gdwarf-4 "${BASETMPFILE}.o" -o "$OUTFILE.base" "${LINK_FLAGS[@]}" -ldl "${ALASKA_CFG_FLAGS[@]}" ${LDFLAGS}
 	fi
 
 	[ "$KEEP" == "true" ] && "${LLVMDIS_BIN}" "${TMPFILE}" -o "${OUTFILE}.in.ll"
-	$PFX/bin/alaska-transform ${TMPFILE} ${OPT_ARGS[@]}
+	"$PFX/bin/alaska-transform" "${TMPFILE}" "${OPT_ARGS[@]}"
 	"${OPT_BIN}" --load-pass-plugin="${PFX}/lib/Alaska.so" --passes=alaska-lower "${TMPFILE}" -o "${TMPFILE}"
 	[ "$KEEP" == "true" ] && "${LLVMDIS_BIN}" "${TMPFILE}" -o "${OUTFILE}.out.ll"
 
 	# Compile the bitcode to object code
 	"${LLC_BIN}" -O3 "${LLC_FLAGS[@]}" "${TMPFILE}" --relocation-model=pic --filetype=obj -o "${TMPFILE}.o"
-	$CLANG -gdwarf-4 ${TMPFILE}.o -o $OUTFILE ${LINK_FLAGS[@]} -ldl ${ALASKA_CFG_FLAGS[@]} ${LDFLAGS}
-	rm ${TMPFILE} ${TMPFILE}.o
+	$CLANG -gdwarf-4 "${TMPFILE}.o" -o "$OUTFILE" "${LINK_FLAGS[@]}" -ldl "${ALASKA_CFG_FLAGS[@]}" ${LDFLAGS}
+	rm "${TMPFILE}" "${TMPFILE}.o"
 fi
 
