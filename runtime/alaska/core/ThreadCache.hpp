@@ -20,6 +20,8 @@
 #include "ck/lock.h"
 #include <ck/vec.h>
 #include <alaska/util/RateCounter.hpp>
+#include <alaska/util/NoStop.hpp>
+#include <alaska/core/EventCounters.hpp>
 
 
 #define TC_ALIGNED(p) ((__typeof__(p))__builtin_assume_aligned((p), sizeof(uintptr_t)))
@@ -156,6 +158,38 @@ namespace alaska {
     void drain_deferred_locked(ThreadCache &freer);
 #endif
 
+#if ALASKA_ENABLE_DEFER_RC
+    // Deferred increments (Levanoni-Petrank). The increment barrier appends the
+    // target here (alaska_defer_inc) instead of doing the handle-table CAS, and
+    // drain_inc applies the log in one batch: at every barrier first, before any
+    // free or GC decision reads a count, and on this thread before a dec-on-free it
+    // runs itself. False when the log is full: the caller increments eagerly.
+    //
+    // The append takes no lock but is a no-stop region, so a stopped thread has
+    // never written an entry without publishing it, nor read the head the drain is
+    // about to reset. The drain runs under `lock`, so the barrier never stops this
+    // thread halfway through one either.
+    bool defer_inc(alaska::Mapping *m) {
+      alaska::NoStopRegion ns;
+      size_t h = inc_log_head;
+      if (unlikely(h >= inc_log_cap)) {
+#if ALASKA_ENABLE_EVENT_COUNTERS
+        alaska::events::rc_overflow_event();
+#endif
+        return false;
+      }
+      inc_log[h] = m;
+      inc_log_head = h + 1;
+#if ALASKA_ENABLE_EVENT_COUNTERS
+      alaska::events::rc_deferred_event();
+#endif
+      return true;
+    }
+    void drain_inc(void);
+    // The caller holds `lock` (the barrier holds every thread cache's).
+    void drain_inc_locked(void);
+#endif
+
 
     static ThreadCache *current() noexcept;
 
@@ -167,6 +201,13 @@ namespace alaska {
     ck::vec<void *> deferred_frees;        // handles queued by defer_free
     ck::vec<void *> deferred_child_decs;   // the live children they held at enqueue
     size_t deferred_bytes = 0;             // object bytes held by deferred_frees
+#endif
+#if ALASKA_ENABLE_DEFER_RC
+    // Preallocated, as the append must not allocate: entries [0, inc_log_head)
+    // are pending. inc_log_cap is 0 if the log could not be mapped.
+    alaska::Mapping **inc_log = nullptr;
+    size_t inc_log_cap = 0;
+    size_t inc_log_head = 0;
 #endif
 
     alaska::Mapping *reverse_lookup(void *heap_ptr);

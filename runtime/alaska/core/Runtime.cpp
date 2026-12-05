@@ -127,6 +127,10 @@ namespace alaska {
     tcs_lock.lock();
 #if ALASKA_ENABLE_REFCOUNT
     // A dying thread never drains its deferred frees again: do it now, or they leak.
+    // Its logged increments go first, as at a barrier.
+#if ALASKA_ENABLE_DEFER_RC
+    tc->drain_inc();
+#endif
     tc->drain_deferred();
 #endif
     tcs.remove(tc);

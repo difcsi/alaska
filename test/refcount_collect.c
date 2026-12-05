@@ -82,9 +82,10 @@ int main(void) {
   printf("[refcount_collect] baseline nullcount map size = %d\n", baseline);
 
   create_unreferenced_handles();
-  scrub_stack();  // erase any stale handle words left on the stack (see above)
-
+  // Counting the set first applies this thread's deferred increments (the -defer
+  // preset), which leaves the handles in dead stack slots too: scrub after it.
   int after = alaska_nullcount_map_size();
+  scrub_stack();  // erase any stale handle words left on the stack (see above)
   printf("[refcount_collect] after dropping %d references, nullcount map size = %d\n",
       NUM_HANDLES, after);
 

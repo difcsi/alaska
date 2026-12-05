@@ -475,6 +475,49 @@ TEST(Reclaim, ConcurrentGraphSurvivesTheBarrier) {
   EXPECT_EQ(graph_left(), 0u);
 }
 
+#if ALASKA_ENABLE_DEFER_RC
+// At 0 and on the zero-refcount set, as a decrement to 0 leaves it, then counted
+// by an increment that only reaches this thread's log.
+__attribute__((noinline)) static uintptr_t counted_in_the_log(void) {
+  void *h = alaska_halloc(32);
+  alaska_nullcount_add(h);
+  alaska_inc_refcount(h);
+  return hide(h);
+}
+
+// The barrier applies every logged increment before the reclaim reads a count.
+TEST(DeferRC, DrainBeforeReclaim) {
+  volatile uintptr_t h = counted_in_the_log();
+  reclaim();
+  ASSERT_FALSE(freed(h));
+  EXPECT_FALSE(nullcount_has(unhide(h)));
+  EXPECT_EQ(alaska_get_refcount(unhide(h)), 1ul);
+  alaska_dec_refcount(unhide(h));
+  alaska_hfree(unhide(h));
+}
+
+// a <-> b, whose last outside reference is dropped before its increment leaves the
+// log: the decrement takes a to 0 instead of making it a cycle candidate.
+__attribute__((noinline)) static void cycle_dropped_before_its_count(volatile uintptr_t out[2]) {
+  void *a = alaska_halloc(32), *b = alaska_halloc(32);
+  store(a, 0, b);
+  store(b, 0, a);
+  (void)alaska_get_refcount(a);  // applies this thread's log: a and b at 1
+  alaska_inc_refcount(a);        // a local reference, logged
+  alaska_dec_refcount(a);        // dropped: a at 0
+  out[0] = hide(a), out[1] = hide(b);
+}
+
+// The drain makes a a candidate once its increment lifts it off 0.
+TEST(DeferRC, CycleDroppedBeforeItsIncrementIsCollected) {
+  volatile uintptr_t c[2];
+  cycle_dropped_before_its_count(c);
+  collect();
+  EXPECT_TRUE(freed(c[0]));
+  EXPECT_TRUE(freed(c[1]));
+}
+#endif
+
 #else
 
 TEST(Reclaim, WithoutCollectionNothingIsReclaimed) {

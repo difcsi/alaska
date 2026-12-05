@@ -42,6 +42,14 @@ static inline void nullcount_update(void* ptr, bool add) {
 // The calling thread's thread cache.
 static inline alaska::ThreadCache *get_tc_r(void) { return alaska::ThreadCache::current(); }
 
+// The introspection calls report counts as the calling thread's own stores left
+// them: with deferred increments, its log is applied first.
+static inline void apply_own_increments(void) {
+#if ALASKA_ENABLE_DEFER_RC
+  get_tc_r()->drain_inc();
+#endif
+}
+
 // The inc/dec barrier fast paths now live in core/translate.cpp (so they inline at
 // each store site instead of being a cross-library call); declare them for the few
 // in-library callers below (alaska_inc_handles_in_range / alaska_hfree_dec_children).
@@ -164,8 +172,12 @@ namespace alaska {
   // proved garbage goes to `*proven`.
   size_t gc_in_barrier(alaska::ThreadCache &tc, bool collect, size_t *proven) {
     auto &rt = alaska::Runtime::get();
-    // (Task 9, ALASKA_ENABLE_DEFER_RC: apply every thread's deferred increments
-    // here, FIRST, before any free or GC decision reads a count.)
+#if ALASKA_ENABLE_DEFER_RC
+    // Every thread's logged increments, FIRST: a free or GC decision below must
+    // not read a count an increment is still owed to.
+    for (auto *tcx : rt.tcs)
+      tcx->drain_inc_locked();
+#endif
 
     // Every thread's deferred frees, before anything is traced or reclaimed: a
     // queued handle still reads live, so the collector could trace it as a member
@@ -295,6 +307,11 @@ void alaska_defer_inc(alaska::Mapping *m) {
   if (likely(tc != nullptr && tc->defer_inc(m))) return;  // appended -> applied at the barrier
   // Overflow / no thread cache: apply eagerly (rare). Mirror the inc fast path's nullcount
   // resurrection fixup so a GC build stays correct on this path too.
+  static int warned = 0;
+  if (!__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED))
+    fprintf(stderr,
+        "alaska: a thread's deferred-increment log is full (or could not be mapped): its "
+        "increments are eager until the next barrier drains it; raise ALASKA_INC_LOG_CAP\n");
 #if ALASKA_ENABLE_CYCLE_COLLECTION
   bool resurrected;
   m->inc_refcount_gc(&resurrected);
@@ -474,15 +491,18 @@ unsigned long alaska_get_refcount(void *ptr) {
     return 0;
   }
   
+  apply_own_increments();
   // Get and return the refcount using the mapping's method
   return (unsigned long)mapping->get_refcount();
 }
 
 int alaska_nullcount_map_size(){
+  apply_own_increments();
   return (int)alaska::gc::nullcount_bm_count();
 }
 
 void alaska_nullcount_map_foreach(void (*fn)(void* ptr)) {
+  apply_own_increments();
   ck::vec<alaska::Mapping *> cands;
   alaska::gc::nullcount_bm_collect(cands);
   for (auto *m : cands) fn(m->to_handle());
@@ -492,6 +512,7 @@ void alaska_nullcount_map_foreach(void (*fn)(void* ptr)) {
 // Returns the *total* number of entries; if that exceeds `cap` the caller should
 // grow `out` and call again.
 size_t alaska_nullcount_snapshot(void **out, size_t cap) {
+  apply_own_increments();
   ck::vec<alaska::Mapping *> cands;
   alaska::gc::nullcount_bm_collect(cands);
   size_t n = 0;
