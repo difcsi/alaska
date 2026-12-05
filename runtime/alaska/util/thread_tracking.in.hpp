@@ -61,14 +61,29 @@ namespace alaska::thread_tracking {
   }
 
 
+  // A thread can end without returning from its start function (pthread_exit,
+  // cancellation), and the registry must not keep it: the barrier would signal a
+  // dead thread and write into its freed `my_state`. A key destructor runs on every
+  // exit path, after the thread's C++ thread_local destructors.
+  static pthread_key_t leave_key;
+  static pthread_once_t leave_key_once = PTHREAD_ONCE_INIT;
+  static void leave_at_exit(void*) { alaska::thread_tracking::threads().leave(); }
+  static void make_leave_key(void) { pthread_key_create(&leave_key, leave_at_exit); }
+
   void join(void) {
 #ifdef ALASKA_THREAD_TRACK_INIT
     ALASKA_THREAD_TRACK_INIT;
 #endif
     alaska::thread_tracking::threads().join(&alaska::thread_tracking::my_state);
+    pthread_once(&leave_key_once, make_leave_key);
+    pthread_setspecific(leave_key, (void*)1);
   }
 
-  void leave(void) { alaska::thread_tracking::threads().leave(); }
+  void leave(void) {
+    pthread_once(&leave_key_once, make_leave_key);
+    pthread_setspecific(leave_key, nullptr);  // left already: no destructor call
+    alaska::thread_tracking::threads().leave();
+  }
 }  // namespace alaska::thread_tracking
 
 
