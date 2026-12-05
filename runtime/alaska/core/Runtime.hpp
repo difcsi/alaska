@@ -117,6 +117,8 @@ namespace alaska {
       return work_count;
     }
 
+    // Run `cb` with the world stopped. True if it ran: false if too soon after the
+    // last barrier, or if a thread did not stop.
     template <typename Fn>
     bool with_barrier(Fn &&cb) {
       auto now = alaska_timestamp();
@@ -147,12 +149,13 @@ namespace alaska {
 
         in_barrier = false;
         barrier_manager->end();
-      } else {
-        alaska::printf("Barrier failed\n");
-        barrier_manager->end();
+        unlock_all_thread_caches();
+        return true;
       }
+      // A thread did not stop: nothing ran (the barrier said so, once per thread).
+      barrier_manager->end();
       unlock_all_thread_caches();
-      return true;
+      return false;
     }
 
 

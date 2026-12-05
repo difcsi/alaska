@@ -86,6 +86,10 @@ int alaska_is_pinned(void *ptr);
 // set). A handle keeps its identity: only what alaska_translate gives changes.
 unsigned long alaska_compact(void);
 
+// The barrier thread's current wait between barriers, in ms: 50, longer while
+// barriers fail (a thread does not stop). 0 if there is no barrier thread.
+unsigned long alaska_barrier_period_ms(void);
+
 // liballocs (rt/liballocs_export.cpp). These take a raw backing pointer, interior
 // ones allowed, and never a handle. A raw object (one alaska_halloc did not make a
 // handle) lives outside [alaska_heap_start(), + alaska_heap_size()).
