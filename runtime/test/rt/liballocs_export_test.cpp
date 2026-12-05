@@ -21,7 +21,9 @@ static constexpr uint64_t kInsert = 0x2ull << 60;
 enum Kind { ALLOC, FREE, REALLOC };
 struct Event {
   Kind kind;
-  void *base, *new_base;  // for FREE, new_base is the handle base still led to
+  // For FREE, new_base is the complement of the handle the base still led to:
+  // the events are in a global, which the GC scans for handles.
+  void *base, *new_base;
   unsigned long size;
 };
 // The free hook can run on the barrier thread with the world stopped: no locks.
@@ -46,7 +48,7 @@ extern "C" void __liballocs_notify_alaska_alloc(void *base, unsigned long size) 
 // liballocs keys its record by handle, which it finds from the base: the base
 // must still lead to it.
 extern "C" void __liballocs_notify_alaska_free(void *base) {
-  record(FREE, base, alaska_handle_for(base), 0);
+  record(FREE, base, (void *)~(uintptr_t)alaska_handle_for(base), 0);
 }
 extern "C" void __liballocs_notify_alaska_realloc(void *old_base, void *new_base,
     unsigned long size) {
@@ -60,6 +62,8 @@ static size_t count(Kind kind, void *base = nullptr) {
     if (g_events[i].kind == kind && (base == nullptr || g_events[i].base == base)) c++;
   return c;
 }
+
+static void *freed_handle(const Event *e) { return (void *)~(uintptr_t)e->new_base; }
 
 static const Event *find(Kind kind, void *base) {
   size_t n = g_nevents.load();
@@ -168,7 +172,7 @@ TEST_F(Liballocs, AllocAndFreeNotifyOnce) {
     if (kReserve) EXPECT_EQ(*insert_of(base), kInsert) << sz;  // not zeroed after the hook
     alaska_hfree(p);
     EXPECT_EQ(count(FREE), 1u) << sz;
-    if (alaska_is_handle_ptr(p)) EXPECT_EQ(find(FREE, base)->new_base, p) << sz;
+    if (alaska_is_handle_ptr(p)) EXPECT_EQ(freed_handle(find(FREE, base)), p) << sz;
     EXPECT_EQ(count(FREE, base), 1u) << sz;
     EXPECT_EQ(count(ALLOC), 1u) << sz;
   }
@@ -203,7 +207,7 @@ TEST_F(Liballocs, ReallocNullAndZero) {
   EXPECT_EQ(count(ALLOC, base), 1u);
   EXPECT_EQ(alaska_hrealloc(p, 0), nullptr);
   ASSERT_EQ(count(FREE, base), 1u);
-  EXPECT_EQ(find(FREE, base)->new_base, p);
+  EXPECT_EQ(freed_handle(find(FREE, base)), p);
 }
 
 // 7d0710b3: the handle stays, liballocs' record follows it to the new backing,
@@ -263,7 +267,7 @@ TEST_F(Liballocs, ReallocAcrossTheHandleLine) {
     EXPECT_EQ(count(FREE, old_base), 1u) << c.from << " -> " << c.to;
     if (alaska_is_handle_ptr(p)) {
       ASSERT_NE(find(FREE, old_base), nullptr);
-      EXPECT_EQ(find(FREE, old_base)->new_base, p) << c.from << " -> " << c.to;
+      EXPECT_EQ(freed_handle(find(FREE, old_base)), p) << c.from << " -> " << c.to;
     }
     ASSERT_EQ(count(ALLOC), 1u) << c.from << " -> " << c.to;
     auto *e = find(ALLOC, new_base);
@@ -279,3 +283,101 @@ TEST_F(Liballocs, ReallocAcrossTheHandleLine) {
     alaska_hfree(q);
   }
 }
+
+#if ALASKA_ENABLE_REFCOUNT && ALASKA_ENABLE_CYCLE_COLLECTION
+// The GC frees a dead handle without the program's hfree; liballocs is told all
+// the same, with the object's base (rt/refcount.cpp gc_let_go). An object
+// liballocs' manual lifetime policy holds is kept, by the reclaim and as a root
+// of the cycle collector. As in reclaim_test.cpp, an unreferenced handle is kept
+// only as its complement, and dead stack and registers are scrubbed first.
+
+// The base whose object liballocs' manual policy holds.
+static void *volatile g_held_base;
+extern "C" int __liballocs_alaska_manual_pinned(void *base) {
+  return base != nullptr && base == g_held_base;
+}
+
+static uintptr_t hide(void *h) { return ~(uintptr_t)h; }
+static void *unhide(uintptr_t x) { return (void *)~x; }
+static bool freed(uintptr_t hidden) { return !alaska_is_live_handle(unhide(hidden)); }
+
+__attribute__((noinline)) static void scrub(void) {
+  volatile char buf[64 * 1024];
+  for (size_t i = 0; i < sizeof(buf); i += 8) *(volatile uint64_t *)&buf[i] = 0;
+  __asm__ volatile("xor %%eax, %%eax\n\txor %%ecx, %%ecx\n\txor %%edx, %%edx\n\t"
+                   "xor %%esi, %%esi\n\txor %%edi, %%edi\n\txor %%r8d, %%r8d\n\t"
+                   "xor %%r9d, %%r9d\n\txor %%r10d, %%r10d\n\txor %%r11d, %%r11d" ::
+                       : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "memory");
+}
+
+#define CLEAR_SAVED_REGS()                                                         \
+  __asm__ volatile("xor %%ebx, %%ebx\n\txor %%r12d, %%r12d\n\txor %%r13d, %%r13d\n\t" \
+                   "xor %%r14d, %%r14d\n\txor %%r15d, %%r15d" ::                       \
+                       : "rbx", "r12", "r13", "r14", "r15", "memory")
+#define reclaim() ({ CLEAR_SAVED_REGS(); scrub(); alaska_refcount_reclaim(); })
+#define collect() ({ CLEAR_SAVED_REGS(); scrub(); alaska_collect_cycles(); })
+
+// An unreferenced object at refcount 0, on the zero-refcount set; its base out.
+__attribute__((noinline)) static uintptr_t dead_object(void *volatile *base) {
+  void *h = alaska_halloc(32);
+  alaska_inc_refcount(h);
+  *base = alaska_translate(h);
+  alaska_dec_refcount(h);
+  return hide(h);
+}
+
+TEST_F(Liballocs, ReclaimNotifiesFree) {
+  void *volatile base = nullptr;
+  volatile uintptr_t h = dead_object(&base);
+  reclaim();
+  EXPECT_TRUE(freed(h));
+  EXPECT_EQ(count(FREE, base), 1u);
+}
+
+// The handle is unhidden in this frame only, so it leaves no copy in the test's.
+__attribute__((noinline)) static bool kept(volatile uintptr_t *h) { return !freed(*h); }
+
+TEST_F(Liballocs, ManuallyPinnedIsKeptByTheReclaim) {
+  void *volatile base = nullptr;
+  volatile uintptr_t h = dead_object(&base);
+  g_held_base = base;
+  reclaim();
+  EXPECT_TRUE(kept(&h));
+  EXPECT_EQ(count(FREE, base), 0u);
+  g_held_base = nullptr;  // detached: reclaimable on a later barrier
+  reclaim();
+  EXPECT_TRUE(freed(h));
+  EXPECT_EQ(count(FREE, base), 1u);
+}
+
+// a <-> b, unreferenced, both cycle candidates; the bases out.
+__attribute__((noinline)) static void dead_cycle(volatile uintptr_t c[2], void *volatile b[2]) {
+  void *x = alaska_halloc(32), *y = alaska_halloc(32);
+  ((void **)alaska_translate(x))[0] = y;
+  alaska_inc_refcount(y);
+  ((void **)alaska_translate(y))[0] = x;
+  alaska_inc_refcount(x);
+  alaska_inc_refcount(x), alaska_dec_refcount(x);
+  alaska_inc_refcount(y), alaska_dec_refcount(y);
+  b[0] = alaska_translate(x), b[1] = alaska_translate(y);
+  c[0] = hide(x), c[1] = hide(y);
+}
+
+TEST_F(Liballocs, ManuallyPinnedCycleMemberIsARoot) {
+  volatile uintptr_t c[2];
+  void *volatile b[2];
+  dead_cycle(c, b);
+  g_held_base = b[0];
+  collect();
+  reclaim();
+  EXPECT_TRUE(kept(&c[0]));
+  EXPECT_TRUE(kept(&c[1]));
+  g_held_base = nullptr;
+  collect();
+  reclaim();
+  EXPECT_TRUE(freed(c[0]));
+  EXPECT_TRUE(freed(c[1]));
+  EXPECT_EQ(count(FREE, b[0]), 1u);
+  EXPECT_EQ(count(FREE, b[1]), 1u);
+}
+#endif
