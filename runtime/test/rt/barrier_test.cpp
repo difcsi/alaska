@@ -4,6 +4,7 @@
 #include <signal.h>
 #include <sched.h>
 #include <unistd.h>
+#include <errno.h>
 #include <atomic>
 #include <string>
 #include <thread>
@@ -59,6 +60,26 @@ TEST(Barrier, AThreadThatNeverStopsFailsTheBarrierCleanly) {
   EXPECT_EQ(err.find("alaska_refcount_reclaim did nothing"), std::string::npos) << err;
   step = 4;
   t.join();
+}
+
+// The barrier signals every thread: a blocking call is restarted, not failed.
+TEST(Barrier, ABlockingReadSurvivesTheBarrier) {
+  int fds[2];
+  ASSERT_EQ(pipe(fds), 0);
+  std::atomic<long> got{-2};
+  std::atomic<int> err{0};
+  std::thread t([&] {
+    char c;
+    long n = read(fds[0], &c, 1);
+    err = n < 0 ? errno : 0;
+    got = n;
+  });
+  for (int i = 0; i < 5; i++) alaska_refcount_reclaim();  // each signals the reader
+  ASSERT_EQ(write(fds[1], "x", 1), 1);
+  t.join();
+  EXPECT_EQ(got.load(), 1) << "errno " << err.load();
+  close(fds[0]);
+  close(fds[1]);
 }
 
 #endif

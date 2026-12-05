@@ -728,8 +728,11 @@ static void setup_signal_handlers(void) {
   sigaddset(&sa.sa_mask, SIGUSR2);
 
   // Store siginfo (ucontext) on the stack of the signal
-  // handlers (so we can grab the return address)
-  sa.sa_flags = SA_SIGINFO;
+  // handlers (so we can grab the return address). dev-rc: SA_RESTART, as the
+  // barrier now signals every thread 20 times a second: a read, accept, wait...
+  // resumes instead of failing with EINTR. Sleeps (usleep, nanosleep, select with
+  // a timeout) still return early, as Linux never restarts them.
+  sa.sa_flags = SA_SIGINFO | SA_RESTART;
   // Go to the `barrier_signal_handler`
   sa.sa_sigaction = alaska_barrier_signal_handler;
   // Attach this action on two signals:
