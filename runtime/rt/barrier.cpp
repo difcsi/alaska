@@ -233,6 +233,13 @@ static void record_handle(void* possible_handle, bool marked) {
 // dev-rc: armed per orchestrator (alaska_gc_present_scan_set arms the calling
 // thread), and begin() clears the bitmap under barrier_lock, so two threads that
 // both want a barrier cannot clear each other's marks.
+// dev-rc: the reclaim and the collector take what no scanned stack, register or
+// global holds as unreferenced. Only x86-64 scans a stopped thread's stack and
+// registers; elsewhere they would free what a thread still holds.
+#if ALASKA_ENABLE_CYCLE_COLLECTION && !defined(__amd64__)
+#error "ALASKA_ENABLE_CYCLE_COLLECTION needs the barrier's stack and register scan, x86-64 only"
+#endif
+
 #if ALASKA_ENABLE_REFCOUNT
 static volatile int g_present_scan = 0;
 static thread_local bool present_scan_armed = false;
