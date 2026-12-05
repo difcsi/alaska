@@ -191,11 +191,19 @@ TEST_F(Liballocs, AllocAndFreeNotifyOnce) {
 }
 
 TEST_F(Liballocs, CallocNotifies) {
-  void *p = alaska_hcalloc(10, 4);
-  auto *e = find(ALLOC, base_of(p));
-  ASSERT_NE(e, nullptr);
-  EXPECT_EQ(e->size, 40ul);
-  alaska_hfree(p);
+  struct {
+    size_t nmemb, size;
+  } cases[] = {{10, 4}, {2, 4096}, {16, 65536}};  // a handle, a page run, a mapping
+  for (auto c : cases) {
+    void *p = alaska_hcalloc(c.nmemb, c.size);
+    ASSERT_NE(p, nullptr);
+    auto *e = find(ALLOC, base_of(p));
+    ASSERT_NE(e, nullptr) << c.nmemb * c.size;
+    EXPECT_EQ(e->size, c.nmemb * c.size);
+    void *base = e->base;
+    alaska_hfree(p);
+    EXPECT_EQ(count(FREE, base), 1u) << c.nmemb * c.size;
+  }
 }
 
 // a4f85fad: as malloc(0), an object, distinct, and liballocs is told of it.
@@ -214,14 +222,18 @@ TEST_F(Liballocs, HallocZeroIsAnObject) {
 }
 
 TEST_F(Liballocs, ReallocNullAndZero) {
-  void *p = alaska_hrealloc(nullptr, 40);
-  char *base = base_of(p);
-  EXPECT_EQ(count(ALLOC, base), 1u);
-  EXPECT_EQ(alaska_hrealloc(p, 0), nullptr);
-  ASSERT_EQ(count(FREE, base), 1u);
-  EXPECT_EQ(freed_handle(find(FREE, base)), p);
-  drain();
-  EXPECT_EQ(count(FREE, base), 1u);
+  for (size_t sz : kSizes) {
+    g_nevents = 0;
+    void *p = alaska_hrealloc(nullptr, sz);
+    char *base = base_of(p);
+    ASSERT_EQ(count(ALLOC, base), 1u) << sz;
+    EXPECT_EQ(find(ALLOC, base)->size, sz);
+    EXPECT_EQ(alaska_hrealloc(p, 0), nullptr);
+    ASSERT_EQ(count(FREE, base), 1u) << sz;
+    if (alaska_is_handle_ptr(p)) EXPECT_EQ(freed_handle(find(FREE, base)), p) << sz;
+    drain();
+    EXPECT_EQ(count(FREE, base), 1u) << sz;
+  }
 }
 
 // 7d0710b3: the handle stays, liballocs' record follows it to the new backing,
