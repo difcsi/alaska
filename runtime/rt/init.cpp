@@ -152,7 +152,6 @@ static void *barrier_thread_func(void *) {
   // to a second: after one, wait twice as long, up to kMaxWait, until one runs.
   static constexpr float kWait = 0.050, kMaxWait = 6.4;
   float toWait = kWait;
-  barrier_period_ms = 50;
   int iteration = 0;
 
 #if defined(ALASKA_SWAP_SUPPORT) && defined(ALASKA_FAULT_LOG)
@@ -498,6 +497,7 @@ void __attribute__((constructor(102))) alaska_init(void) {
     for (int sig : kTaken)
       sigdelset(&only, sig);
     pthread_sigmask(SIG_BLOCK, &only, &old);
+    barrier_period_ms = 50;  // before the thread runs: a reader at startup sees it
     pthread_create(&barrier_thread, NULL, barrier_thread_func, NULL);
     pthread_sigmask(SIG_SETMASK, &old, NULL);
     atexit(alaska_stop_barrier_thread);
