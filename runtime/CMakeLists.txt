@@ -79,7 +79,7 @@ file(GLOB_RECURSE CORE_SOURCES CONFIGURE_DEPENDS
 # runtime yet; each port task removes its entries. rt/liballocs_export.cpp is
 # kept out by not being listed in ALASKA_RT_SOURCES.
 set(ALASKA_UNPORTED_REGEX
-  "/alaska/core/InternalOperators\\.cpp$|/test/reusecache_test\\.cpp$")
+  "/test/reusecache_test\\.cpp$")
 list(FILTER CORE_SOURCES EXCLUDE REGEX "${ALASKA_UNPORTED_REGEX}")
 
 # The cycle collector and its gtests exist only with ALASKA_ENABLE_CYCLE_COLLECTION.
