@@ -8,6 +8,7 @@
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
+#include <llvm/IR/Function.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Intrinsics.h>
@@ -20,6 +21,17 @@ namespace alaska {
 // reads it and never recomputes the predicate -- so the two passes cannot disagree and
 // asymmetric elision (which would leak or prematurely free) is impossible.
 static constexpr const char *kRefcountElidedMD = "alaska.refcount.elided";
+
+// True if `F` is the runtime's own code, which the barrier passes must never instrument
+// (a barrier inside alaska_inc_refcount would recurse). translate.bc is linked in before
+// they run, and PinTracking puts user functions in .text.alaska too, so the section does
+// not tell them apart: the alaska_ / __alaska names do (the runtime's namespace, as
+// TranslationInlinePass and StackPromote also assume).
+inline bool isRuntimeFunction(const llvm::Function &F) {
+  if (F.getSection().starts_with("$__ALASKA__")) return true;
+  llvm::StringRef n = F.getName();
+  return n.starts_with("alaska_") || n.starts_with("__alaska");
+}
 
 // True if `cb` is a translation: the `alaska.translate` marker before AlaskaLowerPass, or
 // one of the alaska_translate* entry points it lowers to (the profile-selected _uncond /

@@ -290,10 +290,7 @@ llvm::PreservedAnalyses RefcountDecPass::run(llvm::Module &M, llvm::ModuleAnalys
     if (F.empty()) continue;
 
     // Skip Alaska runtime functions
-    auto section = F.getSection();
-    if (section.starts_with("$__ALASKA__")) {
-      continue;
-    }
+    if (alaska::isRuntimeFunction(F)) continue;
 
     // Per-function analyses for the first-store-into-fresh-allocation elision.
     llvm::DominatorTree DT(F);
