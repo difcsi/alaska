@@ -26,7 +26,12 @@ extern void *alaska_hcalloc(size_t nmemb, size_t size);
 // on realloc returning something different, you should be careful!
 extern void *alaska_hrealloc(void *handle, size_t sz);
 
-// Free a given handle. Is a no-op if ptr=null
+// Free a given handle. Is a no-op if ptr=null.
+//
+// When liballocs is loaded it may interpose this symbol (lifetime policies): a
+// call then only detaches the manual lifetime policy, and the object is freed
+// once no policy holds it. Callers that must free the object regardless use
+// alaska_hfree_now.
 extern void alaska_hfree(void *ptr);
 
 // Free a handle's object now: the genuine backing free that alaska_hfree wraps,
@@ -73,6 +78,25 @@ extern void *alaska_translate(void *ptr);
 void alaska_pin(void *ptr);
 void alaska_unpin(void *ptr);
 int alaska_is_pinned(void *ptr);
+
+// liballocs (rt/liballocs_export.cpp). These take a raw backing pointer, interior
+// ones allowed, and never a handle. A raw object (one alaska_halloc did not make a
+// handle) lives outside [alaska_heap_start(), + alaska_heap_size()).
+void *alaska_heap_start(void);
+unsigned long alaska_heap_size(void);
+// The start of the object holding `backing`, or NULL if alaska has none there.
+void *alaska_object_base(void *backing);
+// That object's size, which ends with the trailing insert reserve
+// (ALASKA_LIBALLOCS_INSERT_RESERVE bytes); 0 if alaska has no object there.
+unsigned long alaska_object_size(void *backing);
+// The handle (with offset) by which the object holding `backing` is reached, or
+// NULL if it has none (a raw object, a free slot).
+void *alaska_handle_for(void *backing);
+// The heap page or raw mapping holding a live object at `backing`: 1 and its
+// extent, or 0.
+int alaska_heap_page_extent(void *backing, void **out_base, unsigned long *out_size);
+// The backing base of what alaska_halloc returned (NULL for a freed handle).
+void *alaska_liballocs_backing_base(void *result);
 
 // Reference counting. Compiled out unless ALASKA_ENABLE_REFCOUNT is defined (set
 // by the toolchain via `alaska-config` when the runtime was built with it on).

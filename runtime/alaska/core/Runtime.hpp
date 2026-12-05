@@ -219,8 +219,9 @@ namespace alaska {
 
   // Spin until the runtime has been initialized somehow
   void wait_for_initialization(void);
-  // Has the runtime been initialized?
-  bool is_initialized(void);
+  // Has the runtime been initialized? Exported: liballocs looks it up by its
+  // mangled name, and calls it before any other query.
+  ALASKA_EXPORT bool is_initialized(void);
 
 
   // called from translate.cpp This function takes a handle (as a

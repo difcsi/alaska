@@ -141,12 +141,12 @@ if(NOT ALASKA_CORE_ONLY) # -----------------------------------------------------
   find_library(LIBUNWIND_LIBRARIES NAMES unwind)
   message(STATUS "UNWIND: ${LIBUNWIND_LIBRARIES}")
 
-  # dev-rc: rt/liballocs_export.cpp is kept out by not being listed here.
   set(ALASKA_RT_SOURCES
     rt/init.cpp
     rt/halloc.cpp
     rt/compat.c
     rt/barrier.cpp
+    rt/liballocs_export.cpp
   )
   if(ALASKA_ENABLE_REFCOUNT)
     list(APPEND ALASKA_RT_SOURCES rt/refcount.cpp)
@@ -235,7 +235,13 @@ if(NOT ALASKA_CORE_ONLY) # -----------------------------------------------------
   )
 
 
-  target_link_libraries(alaska PRIVATE alaska_translate_native)
+  # The whole of translate, so alaska_translate, alaska_pin and the rest are
+  # exported libalaska symbols, not archive members the link drops when nothing
+  # in libalaska calls them: hand-written callers (tests, liballocs, pycallocs)
+  # bind to them. The archive is named by path to keep the flags adjacent to it.
+  target_link_libraries(alaska PRIVATE
+    -Wl,--whole-archive "$<TARGET_FILE:alaska_translate_native>" -Wl,--no-whole-archive)
+  add_dependencies(alaska alaska_translate_native)
   endif(ALASKA_CORE_BITCODE)
 
 endif(NOT ALASKA_CORE_ONLY)

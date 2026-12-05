@@ -182,7 +182,8 @@ TEST_F(ThreadCacheTest, Hrealloc) {
 TEST_F(ThreadCacheTest, HreallocSize) {
   void *h = t1->halloc(16);
   void *h2 = t1->hrealloc(h, 32);
-  ASSERT_EQ(t1->get_size(h2), 32);
+  // with room for liballocs' insert, if the build reserves one
+  ASSERT_EQ(t1->get_size(h2), alaska::round_up_size(32 + alaska::insert_reserve));
 }
 
 TEST_F(ThreadCacheTest, HreallocHandleToHandle) {
