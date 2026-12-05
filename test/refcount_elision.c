@@ -69,7 +69,7 @@ struct node {
 __attribute__((noinline)) static struct node *build(long n) {
   struct node *head = NULL;
   for (long i = 0; i < n; i++) {
-    struct node *p = (struct node *)halloc(sizeof *p);
+    struct node *p = (struct node *)alaska_halloc(sizeof *p);
     if (!p) {
       fprintf(stderr, "[refcount_elision] halloc failed at %ld\n", i);
       exit(1);

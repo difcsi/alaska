@@ -57,8 +57,8 @@ static unsigned long now_ms(void) { return alaska_timestamp() / 1000000UL; }
 // returns they are on no live stack slot or callee-saved register and the
 // conservative present-scan cannot keep them alive.
 __attribute__((noinline)) static void build_garbage_cycle(void) {
-  void *a = halloc(OBJ_SIZE);
-  void *b = halloc(OBJ_SIZE);
+  void *a = alaska_halloc(OBJ_SIZE);
+  void *b = alaska_halloc(OBJ_SIZE);
   if (a == NULL || b == NULL) {
     fprintf(stderr, "[refcount_collect_cycle] halloc failed\n");
     exit(1);

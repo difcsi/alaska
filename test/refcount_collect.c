@@ -49,7 +49,7 @@ int main(void) {
 // the conservative present-scan cannot keep them alive.
 __attribute__((noinline)) static void create_unreferenced_handles(void) {
   for (int i = 0; i < NUM_HANDLES; i++) {
-    void *obj = halloc(OBJ_SIZE);
+    void *obj = alaska_halloc(OBJ_SIZE);
     if (obj == NULL) {
       fprintf(stderr, "[refcount_collect] halloc failed at %d\n", i);
       exit(1);

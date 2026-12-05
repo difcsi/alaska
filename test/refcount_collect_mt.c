@@ -60,7 +60,7 @@ static pthread_barrier_t verified;
 // it returns they are on no live stack slot or callee-saved register.
 __attribute__((noinline)) static void produce_garbage(void) {
   for (int i = 0; i < HANDLES_PER_THREAD; i++) {
-    void *obj = halloc(OBJ_SIZE);
+    void *obj = alaska_halloc(OBJ_SIZE);
     if (obj == NULL) {
       fprintf(stderr, "[refcount_collect_mt] halloc failed\n");
       exit(1);

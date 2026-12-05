@@ -478,6 +478,116 @@ add_custom_target(sanity
   COMMENT "Building and running sanity test"
 )
 
+# heap-promote: exercise the Yukon stack-to-heap promotion pass in all three
+# modes (off / promote-all / heap-hints). The program self-checks and exits
+# non-zero on mismatch, so any divergence fails the target.
+add_custom_target(heap-promote
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/heap_hints.c -o ${CMAKE_BINARY_DIR}/heap_hints_off
+  COMMAND ${CMAKE_BINARY_DIR}/heap_hints_off
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 --stack-promote ${CMAKE_SOURCE_DIR}/test/heap_hints.c -o ${CMAKE_BINARY_DIR}/heap_hints_all
+  COMMAND ${CMAKE_BINARY_DIR}/heap_hints_all
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 --heap-hints ${CMAKE_SOURCE_DIR}/test/heap_hints.txt ${CMAKE_SOURCE_DIR}/test/heap_hints.c -o ${CMAKE_BINARY_DIR}/heap_hints_hinted
+  COMMAND ${CMAKE_BINARY_DIR}/heap_hints_hinted
+  COMMENT "Building and running the stack-to-heap promotion test (off/all/hinted)"
+)
+
+# keep-raw: exercise the keep-raw optimization for non-escaping malloc/calloc.
+# Keep-raw is ON by default; the test also builds a --no-keep-raw baseline. The
+# program self-checks and exits non-zero on mismatch, so any divergence between
+# the two builds fails the target -- keeping non-escaping objects raw must be
+# transparent.
+add_custom_target(keep-raw
+  COMMAND bash ${CMAKE_SOURCE_DIR}/test/keep_raw_events.sh ${CMAKE_INSTALL_PREFIX}/bin/alaska ${CMAKE_SOURCE_DIR}/test/keep_raw.c ${CMAKE_BINARY_DIR}
+  COMMENT "Building and running the keep-raw non-escaping malloc test (off/on)"
+)
+
+# keep-raw-events: build keep_raw.c off/on and assert (via the runtime event
+# counters) that the keep-raw build performs strictly fewer hallocs with
+# identical output. SKIPS the halloc-delta check on a non-measurement build
+# (event counters off) rather than failing. Needs ALASKA_MEASURE=1 to be useful.
+add_custom_target(keep-raw-events
+  COMMAND bash ${CMAKE_SOURCE_DIR}/test/keep_raw_events.sh ${CMAKE_INSTALL_PREFIX}/bin/alaska ${CMAKE_SOURCE_DIR}/test/keep_raw.c ${CMAKE_BINARY_DIR}
+  COMMENT "Comparing halloc counts with/without keep-raw (needs ALASKA_MEASURE=1 build)"
+)
+
+# refcount-collect: integration test that a handle with no references is
+# reclaimed automatically (in bounded time) by the background barrier thread,
+# with no explicit hfree and no forced barrier. The program self-checks and
+# exits non-zero if the collector does not free the garbage in time.
+add_custom_target(refcount-collect
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_collect.c -o ${CMAKE_BINARY_DIR}/refcount_collect
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_collect
+  COMMENT "Building and running the refcount auto-reclamation integration test"
+)
+
+# refcount-collect-mt: the multithreaded counterpart. Several producer threads
+# create+drop handles and then park, alive, while the background collector
+# reclaims their garbage -- so the stop-the-world barrier must coordinate every
+# thread, not just main. Self-checks and exits non-zero on failure.
+add_custom_target(refcount-collect-mt
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_collect_mt.c -o ${CMAKE_BINARY_DIR}/refcount_collect_mt
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_collect_mt
+  COMMENT "Building and running the multithreaded refcount auto-reclamation integration test"
+)
+
+# refcount-collect-cycle: integration test that a heap *cycle* of handles that
+# reference only each other -- which plain reference counting can never reclaim --
+# is collected automatically by the background cycle collector, with no explicit
+# hfree and no forced barrier. Self-checks and exits non-zero on failure.
+add_custom_target(refcount-collect-cycle
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_collect_cycle.c -o ${CMAKE_BINARY_DIR}/refcount_collect_cycle
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_collect_cycle
+  COMMENT "Building and running the cycle-collection auto-reclamation integration test"
+)
+
+# refcount-reclaim-reuse: regression test for a handle-reuse fault in the reclamation
+# path -- an explicitly hfree'd refcount-0 handle was left in the GC nullcount set, so a
+# later allocation that recycled its mapping slot could be reclaimed while live. Builds
+# and explicitly tears down linked lists across rounds (recycling slots while the
+# background collector runs) and self-checks integrity; exits non-zero on corruption.
+add_custom_target(refcount-reclaim-reuse
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_reclaim_reuse.c -o ${CMAKE_BINARY_DIR}/refcount_reclaim_reuse
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_reclaim_reuse
+  COMMENT "Building and running the refcount reclamation handle-reuse regression test"
+)
+
+# refcount-elision: soundness gate for the compiler's reference-count barrier
+# elisions (Tier 1 non-handle stores, Tier 2 self-copies). Builds linked lists that
+# mix real child handles (whose inc must be kept) with non-handle fields (whose inc
+# is elided), churns the allocator to reuse any wrongly-freed slot, and re-verifies
+# integrity. The program self-checks and exits non-zero on any corruption / premature
+# free / leak / crash. (It uses the COMPILER-inserted store barriers, so it exercises
+# the elision passes themselves.)
+add_custom_target(refcount-elision
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_elision.c -o ${CMAKE_BINARY_DIR}/refcount_elision
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_elision
+  COMMENT "Building and running the refcount barrier-elision soundness test"
+)
+
+# refcount-huge-children: regression test for huge-object dec-on-free. A huge container
+# full of handles used to leak its children's refcounts on free because the dec-on-free
+# scan keyed its base/size on the Mapping. Fills a huge handle array, frees it, and
+# checks each child (kept live by a second array) dropped exactly one reference. Exits
+# non-zero if any child was not dec'd.
+add_custom_target(refcount-huge-children
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_huge_children.c -o ${CMAKE_BINARY_DIR}/refcount_huge_children
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_huge_children
+  COMMENT "Building and running the huge-object dec-on-free regression test"
+)
+
+# own-names: a program may use the old allocator names (halloc, hfree) for its own
+# symbols; only the runtime's alaska_* names are reserved. own_hfree.c must build and
+# run (also with --stack-promote, which inserts allocator calls), and a program that
+# defines alaska_hfree must be refused by alaska-transform.
+add_custom_target(own-names
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/own_hfree.c -o ${CMAKE_BINARY_DIR}/own_hfree
+  COMMAND ${CMAKE_BINARY_DIR}/own_hfree
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 --stack-promote ${CMAKE_SOURCE_DIR}/test/own_hfree.c -o ${CMAKE_BINARY_DIR}/own_hfree_promote
+  COMMAND ${CMAKE_BINARY_DIR}/own_hfree_promote
+  COMMAND bash ${CMAKE_SOURCE_DIR}/test/own_names.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/own_alaska_hfree.c ${CMAKE_BINARY_DIR}
+  COMMENT "Building and running the own-allocator-names test"
+)
+
 # unit: run the compiler unit-test suite via tools/unittest.py
 add_custom_target(unit
   COMMAND ${CMAKE_SOURCE_DIR}/tools/unittest.py --prefix ${CMAKE_INSTALL_PREFIX} --llvm ${LLVM_TOOLS_BINARY_DIR}
