@@ -23,6 +23,7 @@
 #include <alaska/core/ThreadCache.hpp>
 #include <alaska/core/EventCounters.hpp>
 #include <alaska.h>
+#include <rt/refcount.hpp>
 #include <errno.h>
 #include <stdlib.h>
 
@@ -45,6 +46,21 @@ extern "C" void __liballocs_notify_alaska_free(void *backing_base) __attribute__
 // liballocs' record of the object (keyed by backing base) has to follow it.
 extern "C" void __liballocs_notify_alaska_realloc(void *old_base, void *new_base,
     unsigned long requested_size) __attribute__((weak));
+// liballocs with lifetime policies: alaska's hold on an object is one policy
+// among the others, and liballocs frees the object (alaska_liballocs_free) once
+// none holds it. Alaska lets go here: on the program's free, and in the GC.
+extern "C" int __liballocs_alaska_release(void *base, unsigned long how) __attribute__((weak));
+
+// An older liballocs tells us of nothing but frees: the GC frees dead handles
+// itself, honouring the manual policy only. Said at load (the GC's frees run
+// with the world stopped, where nothing may print).
+__attribute__((constructor)) static void liballocs_check_release(void) {
+  if (&__liballocs_notify_alaska_free && !&__liballocs_alaska_release)
+    fprintf(stderr,
+        "alaska: liballocs has no __liballocs_alaska_release; dead handles are freed without "
+        "asking its lifetime policies other than the manual pin. Fix: update liballocs to a "
+        "version with the Alaska release hand-off.\n");
+}
 
 // Base-level notifications: bind/drop liballocs metadata for an already-resolved
 // backing base (used by the realloc path, which must capture the OLD base before
@@ -126,7 +142,7 @@ void *alaska_hrealloc(void *handle, size_t new_size) {
   if (handle == NULL) return alaska_halloc(new_size);
   // realloc(handle, 0) is free(handle), with the children dropped as on free.
   if (new_size == 0) {
-    alaska_hfree_now(handle);
+    alaska_program_free(handle);
     return NULL;
   }
   if (__liballocs_notify_alaska_alloc == nullptr && __liballocs_notify_alaska_free == nullptr &&
@@ -173,17 +189,8 @@ void *alaska_hrealloc(void *handle, size_t new_size) {
 
 
 
-// The genuine backing free, which alaska_hfree wraps.
-void alaska_hfree_now(void *ptr) {
-#ifdef MALLOC_BYPASS
-  return ::free(ptr);
-#endif
-  if (unlikely(ptr == NULL)) return;
-
-  // Drop liballocs' record now, while a handle still resolves to its backing;
-  // the deferred free below does not notify again.
-  notify_free(ptr);
-
+// The backing free, once liballocs' record of the object is gone.
+static void hfree_unnotified(void *ptr) {
 #if ALASKA_ENABLE_REFCOUNT
   // Deferred dec-on-free is the default: queue the handle, with the live children
   // it holds, instead of scanning and freeing it on this hot path (see
@@ -216,7 +223,113 @@ void alaska_hfree_now(void *ptr) {
   alaska::hfree(ptr);
 }
 
-void alaska_hfree(void *ptr) { alaska_hfree_now(ptr); }
+// The genuine backing free, which alaska_hfree wraps.
+void alaska_hfree_now(void *ptr) {
+#ifdef MALLOC_BYPASS
+  return ::free(ptr);
+#endif
+  if (unlikely(ptr == NULL)) return;
+
+  // Drop liballocs' record now, while a handle still resolves to its backing;
+  // the deferred free below does not notify again.
+  notify_free(ptr);
+  hfree_unnotified(ptr);
+}
+
+#if ALASKA_ENABLE_REFCOUNT
+// Is a handle referenced, by the count as this thread's own stores left it?
+static bool counted(alaska::Mapping *m) {
+#if ALASKA_ENABLE_DEFER_RC
+  alaska::ThreadCache::current()->drain_inc();
+#endif
+  return m->get_refcount() > 0;
+}
+#endif
+
+void alaska_program_free(void *ptr) {
+#ifdef MALLOC_BYPASS
+  return ::free(ptr);
+#endif
+  if (unlikely(ptr == NULL)) return;
+  if (&__liballocs_alaska_release == nullptr) {
+    alaska_hfree_now(ptr);
+    return;
+  }
+  auto *m = alaska::Mapping::from_handle_safe(ptr);
+  // A foreign pointer (glibc's) is not liballocs' to release.
+  if (m == nullptr && !alaska::Runtime::get().huge_allocator.owns(ptr)) {
+    alaska_hfree_now(ptr);
+    return;
+  }
+  void *base = alaska_liballocs_backing_base(ptr);
+  if (m != nullptr && base == nullptr) return;  // freed already
+#if ALASKA_ENABLE_REFCOUNT
+  // Still referenced: the program's word does not free it under liballocs, the
+  // GC does once the references go. One of them may be held by garbage only.
+  if (m != nullptr && counted(m)) {
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    alaska::Runtime::get().cycle_collector.register_candidate(m);
+#endif
+    return;
+  }
+#else
+  // No counts: whether a handle is still referenced is unknown (a client such as
+  // pycallocs counts its hold on a handle, and has nothing to count here). It is
+  // kept, as before the hand-off.
+  if (m != nullptr) {
+    static int said = 0;
+    if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+      fprintf(stderr,
+          "alaska: this runtime keeps no reference counts, so under liballocs a handle the "
+          "program frees is kept: it may still be referenced (memory grows). Fix: use a "
+          "reference-counting runtime (refcount-gc-anchorage).\n");
+    return;
+  }
+#endif
+  // `ptr` stays in a register or on the stack throughout (ALASKA_KEEP_HANDLE_ALIVE
+  // below): a barrier meanwhile finds it present, so its reclaim does not free
+  // the handle under us and compaction does not move the insert liballocs updates.
+  int r = __liballocs_alaska_release(base, ALASKA_REL_PROGRAM);
+  if (r < 0) {
+    hfree_unnotified(ptr);  // liballocs has forgotten it
+  } else if (r == 0 && m != nullptr) {
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    // Another policy holds it, and its last detach frees it: it is not the GC's
+    // any more.
+    alaska::Runtime::get().cycle_collector.forget(m);
+    alaska_nullcount_forget(ptr);
+#endif
+  }
+  ALASKA_KEEP_HANDLE_ALIVE(ptr);
+}
+
+int alaska_liballocs_free(void *base, unsigned long how) {
+  void *h = alaska_handle_for(base);
+  if (how & ALASKA_REL_BARRIER) {
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    // The GC's own release: the world is stopped and it frees through its cache.
+    if (h != nullptr && alaska::gc_free_released(h, !(how & ALASKA_REL_NO_DEC))) return 1;
+#endif
+    return 0;
+  }
+#if ALASKA_ENABLE_REFCOUNT
+  // A client's last detach of a handle the program freed: counted again since
+  // (stored after the free), it is the GC's again.
+  if (h != nullptr) {
+    auto *m = alaska::Mapping::from_handle(h);
+    if (counted(m)) {
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+      alaska::Runtime::get().cycle_collector.register_candidate(m);
+#endif
+      return 0;
+    }
+  }
+#endif
+  hfree_unnotified(h != nullptr ? h : base);
+  return 1;
+}
+
+void alaska_hfree(void *ptr) { alaska_program_free(ptr); }
 
 
 

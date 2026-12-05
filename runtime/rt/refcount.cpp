@@ -24,10 +24,13 @@
 // torn (unlike a hashmap mid-rehash), so a mutator the barrier parks mid-update is
 // harmless and the reclaim scan needs no lock and never has to skip a cycle.
 
-// liballocs (weak: alaska runs without it). __liballocs_alaska_manual_pinned: does
-// liballocs' manual lifetime policy hold the object at this base? Then the GC
-// keeps it (it reads the object's insert, no lock). __liballocs_notify_alaska_free
-// drops liballocs' record of a base the GC frees.
+// liballocs (weak: alaska runs without it). __liballocs_alaska_release: alaska
+// lets go of an object; liballocs frees it (through alaska_liballocs_free) if no
+// other lifetime policy holds it. An older liballocs has only the other two:
+// __liballocs_alaska_manual_pinned, does its manual policy hold the object at
+// this base (then the GC keeps it), and __liballocs_notify_alaska_free, which
+// drops its record of a base the GC frees. All read the insert, with no lock.
+extern "C" int __liballocs_alaska_release(void *base, unsigned long how) __attribute__((weak));
 extern "C" int __liballocs_alaska_manual_pinned(void *base) __attribute__((weak));
 extern "C" void __liballocs_notify_alaska_free(void *base) __attribute__((weak));
 
@@ -95,25 +98,47 @@ namespace alaska {
   // frees through `tc`, the orchestrator's own cache, never the public hfree:
   // with_barrier holds every thread cache's lock, which the deferred path takes.
   //
-  // Under liballocs this is the hand-off point: liballocs is told, with the
-  // object's base, as main-rc's reclaim told it (the drain and the program's
-  // frees told it at alaska_hfree_now). Its hook runs in the stop-the-world.
-  // (Later: alaska's count becomes one lifetime policy among liballocs' ones,
-  // detached here, and liballocs frees once no policy holds the object.)
-  static void gc_let_go(alaska::ThreadCache &tc, alaska::Mapping *m, bool dec_children) {
+  // Under liballocs alaska's hold is one lifetime policy among the others: the
+  // GC releases it, only if it is the last one, and liballocs then forgets the
+  // object and hands it back for the free (gc_free_released, in the same call).
+  // Returns false if another policy holds it: it stays on the zero-refcount set
+  // and is asked about again at the next barrier. An older liballocs is told of
+  // the free and asked only about its manual policy.
+  static alaska::ThreadCache *let_go_tc;
+
+  static bool gc_let_go(alaska::ThreadCache &tc, alaska::Mapping *m, bool dec_children) {
     void *h = m->to_handle();
-    if (&__liballocs_notify_alaska_free) __liballocs_notify_alaska_free(m->get_pointer());
+    if (&__liballocs_alaska_release) {
+      let_go_tc = &tc;
+      int r = __liballocs_alaska_release(m->get_pointer(),
+          ALASKA_REL_IF_LAST | ALASKA_REL_BARRIER | (dec_children ? 0 : ALASKA_REL_NO_DEC));
+      let_go_tc = nullptr;
+      if (r >= 0) return r == 1;
+      // Not liballocs' to say (it has forgotten the object): freed as without it.
+    } else if (&__liballocs_notify_alaska_free) {
+      if (&__liballocs_alaska_manual_pinned && __liballocs_alaska_manual_pinned(m->get_pointer()))
+        return false;
+      __liballocs_notify_alaska_free(m->get_pointer());
+    }
     if (dec_children) ::alaska_hfree_dec_children(h);
     tc.hfree(h, /*allow_reuse=*/false);
+    return true;
   }
 
-  // One pass of the stackscan reclaim: free every zero-refcount handle that the
-  // barrier's conservative scan did NOT mark present -- not on any thread's stack,
-  // in its registers or in the program's globals -- and that is not pinned. With
-  // the world stopped the present set is a perfect snapshot. Its children are
+  bool gc_free_released(void *h, bool dec_children) {
+    if (let_go_tc == nullptr) return false;
+    if (dec_children) ::alaska_hfree_dec_children(h);
+    let_go_tc->hfree(h, /*allow_reuse=*/false);
+    return true;
+  }
+
+  // One pass of the stackscan reclaim: let go of every zero-refcount handle that
+  // the barrier's conservative scan did NOT mark present -- not on any thread's
+  // stack, in its registers or in the program's globals -- and that is not pinned.
+  // With the world stopped the present set is a perfect snapshot. Its children are
   // dropped first (dec-on-free): a plain zero-refcount handle still owes them that,
   // unlike a cycle member (see gc_in_barrier). A child that drops to 0 lands on the
-  // set for the next pass.
+  // set for the next pass. A handle another lifetime policy holds stays on the set.
   //
   // The zero-refcount set is the lock-free bitmap (alaska::gc::nullcount_bm_*),
   // mutated only by atomic OR/AND. A mutator the barrier stopped mid-update
@@ -138,25 +163,20 @@ namespace alaska {
       // A pinned handle is kept even at refcount 0; it is reconsidered on later
       // barriers, reclaimable once unpinned.
       if (m->is_pinned()) continue;
-      // So is one liballocs' manual lifetime policy holds.
-      if (&__liballocs_alaska_manual_pinned && __liballocs_alaska_manual_pinned(m->get_pointer()))
-        continue;
+      to_free.push(m);
+    }
+    // All decided before any is freed: a free drops its children's counts, and
+    // the snapshot above is this pass's. hfree clears a freed handle's bit and
+    // hint; a kept one keeps both.
+    size_t freed = 0;
+    for (auto *m : to_free) {
       if (unlikely(reclaim_trace_on)) {
         fprintf(stderr, "[reclaim] FREE handle=%p mapping=%p backing=%p\n", m->to_handle(),
             (void *)m, m->get_pointer());
       }
-      to_free.push(m);
+      if (gc_let_go(tc, m, /*dec_children=*/true)) freed++;
     }
-    // Clear the reclaimed handles' bits AND the per-Mapping hint, keeping the two in
-    // lockstep (see nullcount_update). Clearing the hint also means the hfree below
-    // skips its own redundant nullcount_forget.
-    for (auto *m : to_free) {
-      alaska::gc::nullcount_bm_clear(m);
-      m->set_on_nullcount(false);
-    }
-    for (auto *m : to_free)
-      gc_let_go(tc, m, /*dec_children=*/true);
-    return (size_t)to_free.size();
+    return freed;
   }
 
   // A chain of zero-refcount objects frees one level per pass; bound the pause.
@@ -222,10 +242,10 @@ namespace alaska {
       // the edges to the rest went through the decrement routing in collect).
       ck::vec<alaska::Mapping *> garbage;
       rt.cycle_collector.take_garbage(garbage);
+      // None is held by another lifetime policy (is_root), so each is let go.
       for (auto *m : garbage) {
         if (!rt.handle_table.is_live_handle(m)) continue;
-        gc_let_go(tc, m, /*dec_children=*/false);
-        freed++;
+        if (gc_let_go(tc, m, /*dec_children=*/false)) freed++;
       }
     }
     // Then the zero-refcount handles, among them what the members' edges left at 0.

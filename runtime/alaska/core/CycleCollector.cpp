@@ -34,8 +34,12 @@
 #include <alaska/handles/gc_bitmaps.hpp>
 #include <alaska/util/NoStop.hpp>
 
-// Does liballocs' manual lifetime policy hold the object at this base? Then it is
-// a root, as a pinned handle is (weak: alaska runs without liballocs).
+// Does a liballocs lifetime policy other than alaska's hold the object at this
+// base? Then it is a root, as a pinned handle is: the GC never lets go of it.
+// An older liballocs (no release hook) is asked about its manual policy only.
+// Weak: alaska runs without liballocs.
+extern "C" int __liballocs_alaska_release(void *base, unsigned long how) __attribute__((weak));
+extern "C" int __liballocs_alaska_held_by_others(void *base) __attribute__((weak));
 extern "C" int __liballocs_alaska_manual_pinned(void *base) __attribute__((weak));
 
 namespace alaska {
@@ -121,8 +125,13 @@ namespace alaska {
 
   bool CycleCollector::is_root(alaska::Mapping *s) const {
     if (s->is_pinned()) return true;
-    if (&__liballocs_alaska_manual_pinned && __liballocs_alaska_manual_pinned(s->get_pointer()))
+    if (&__liballocs_alaska_release) {
+      if (&__liballocs_alaska_held_by_others && __liballocs_alaska_held_by_others(s->get_pointer()))
+        return true;
+    } else if (&__liballocs_alaska_manual_pinned &&
+               __liballocs_alaska_manual_pinned(s->get_pointer())) {
       return true;
+    }
     return use_present && alaska::gc::present_test(s);
   }
 

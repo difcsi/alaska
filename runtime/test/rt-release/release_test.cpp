@@ -1,0 +1,475 @@
+#include <gtest/gtest.h>
+#include <alaska.h>
+#include <fcntl.h>
+#include <spawn.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <atomic>
+#include <string>
+
+// alaska with a liballocs that has the release hand-off: alaska's hold on an
+// object is one lifetime policy (A) among others, alaska lets go of it on the
+// program's free and in the GC (__liballocs_alaska_release), and liballocs frees
+// the object (alaska_liballocs_free) once no policy holds it. liballocs is faked
+// here: each object's policy mask is kept in a lock-free table, keyed as
+// liballocs keys its records (the handle, or a raw object's base), since the
+// release hook runs with the world stopped. A binary of its own: which hooks
+// resolve is decided at load, for every test in it.
+
+static constexpr unsigned kA = 1u << 1;  // alaska's policy (liballocs' first GC id)
+static constexpr unsigned kM = 1u << 0;  // the manual policy
+static constexpr unsigned kP = 1u << 2;  // a client's policy
+
+struct Entry {
+  std::atomic<uintptr_t> key;
+  std::atomic<unsigned> mask;
+};
+static constexpr size_t kEntries = 1 << 16;
+static Entry g_table[kEntries];
+
+// Complemented: the table is a global, which the GC's scan reads for handles.
+static uintptr_t key_of(void *base) {
+  void *h = alaska_handle_for(base);
+  return ~(uintptr_t)(h != nullptr ? h : base);
+}
+
+// The entry for `base`, made if `make`. Keys are never removed: a handle freed
+// and allocated again finds its entry again.
+static Entry *entry(void *base, bool make) {
+  uintptr_t k = key_of(base);
+  size_t i = (k * 0x9E3779B97F4A7C15ull) >> 48;
+  for (size_t n = 0; n < kEntries; n++, i = (i + 1) % kEntries) {
+    uintptr_t cur = g_table[i].key.load();
+    if (cur == k) return &g_table[i];
+    if (cur == 0) {
+      if (!make) return nullptr;
+      if (g_table[i].key.compare_exchange_strong(cur, k) || cur == k) return &g_table[i];
+    }
+  }
+  return nullptr;
+}
+
+// What liballocs was asked and did, counted. Its hooks may run with the world
+// stopped: atomics only.
+static std::atomic<int> g_frees{0};     // alaska_liballocs_free calls that freed
+static std::atomic<int> g_notified{0};  // __liballocs_notify_alaska_free calls
+static std::atomic<unsigned long> g_last_how{0};
+static std::atomic<int> g_released{0};  // __liballocs_alaska_release calls
+
+extern "C" void __liballocs_notify_alaska_alloc(void *base, unsigned long) {
+  entry(base, true)->mask = kA;
+}
+extern "C" void __liballocs_notify_alaska_free(void *) { g_notified++; }
+extern "C" void __liballocs_notify_alaska_realloc(void *, void *, unsigned long) {}
+
+static int hand_over(Entry *e, void *base, unsigned long how) {
+  if (alaska_liballocs_free(base, how) == 1) {
+    g_frees++;
+    g_last_how = how;
+    return 1;
+  }
+  e->mask.fetch_or(kA);
+  return 0;
+}
+
+extern "C" int __liballocs_alaska_release(void *base, unsigned long how) {
+  g_released++;
+  Entry *e = entry(base, false);
+  if (e == nullptr) return -1;
+  if (how & ALASKA_REL_IF_LAST) {
+    unsigned a = kA;
+    if (!e->mask.compare_exchange_strong(a, 0)) return 0;
+  } else if (e->mask.fetch_and(~kA) != kA) {
+    return 0;
+  }
+  return hand_over(e, base, how);
+}
+
+extern "C" int __liballocs_alaska_held_by_others(void *base) {
+  Entry *e = entry(base, false);
+  return e != nullptr && (e->mask.load() & ~kA) != 0;
+}
+
+// A client attaches and detaches its policy, as __liballocs_*_lifetime_policy do.
+static void attach(void *base, unsigned p) { entry(base, false)->mask.fetch_or(p); }
+static void detach(void *base, unsigned p) {
+  Entry *e = entry(base, false);
+  if (e->mask.fetch_and(~p) == p) hand_over(e, base, 0);
+}
+static unsigned mask(void *base) { return entry(base, false)->mask.load(); }
+
+static char *base_of(void *p) { return (char *)alaska_translate(p); }
+
+// A refcount build queues the program's frees; a barrier drains the queues.
+static void drain(void) {
+#if ALASKA_ENABLE_REFCOUNT
+  alaska_refcount_reclaim();
+#endif
+}
+
+class Release : public ::testing::Test {
+ public:
+  void SetUp() override {
+    g_frees = 0;
+    g_notified = 0;
+    g_released = 0;
+  }
+};
+
+// The program's free of a raw object, which nothing else holds: freed at once.
+TEST_F(Release, ProgramFreeOfARawObjectFreesItAtOnce) {
+  for (size_t sz : {(size_t)8192, (size_t)1 << 20}) {
+    g_frees = 0;
+    void *p = alaska_halloc(sz);
+    ASSERT_EQ(alaska_handle_for(p), nullptr) << sz;
+    EXPECT_EQ(mask(p), kA) << sz;
+    alaska_hfree(p);
+    EXPECT_EQ(g_frees.load(), 1) << sz;
+    EXPECT_EQ(g_last_how.load(), ALASKA_REL_PROGRAM) << sz;
+    EXPECT_EQ(alaska_object_base(p), nullptr) << sz;
+    EXPECT_EQ(g_notified.load(), 0) << sz;  // liballocs forgot it itself
+  }
+}
+
+// A client's policy keeps a raw object the program freed, until it detaches.
+TEST_F(Release, ARawObjectAClientHoldsIsFreedAtItsDetach) {
+  void *p = alaska_halloc(8192);
+  attach(p, kP);
+  alaska_hfree(p);
+  EXPECT_EQ(g_frees.load(), 0);
+  EXPECT_EQ(alaska_object_base(p), p);
+  EXPECT_EQ(mask(p), kP);
+  drain();
+  EXPECT_EQ(alaska_object_base(p), p);
+  detach(p, kP);
+  EXPECT_EQ(g_frees.load(), 1);
+  EXPECT_EQ(g_last_how.load(), 0ul);
+  EXPECT_EQ(alaska_object_base(p), nullptr);
+}
+
+#if ALASKA_ENABLE_REFCOUNT
+// A handle nothing references, freed by the program: freed (after the drain).
+TEST_F(Release, ProgramFreeOfAnUnreferencedHandleFreesIt) {
+  void *h = alaska_halloc(40);
+  char *base = base_of(h);
+  ASSERT_EQ(alaska_handle_for(base), h);
+  alaska_hfree(h);
+  EXPECT_EQ(g_frees.load(), 1);
+  EXPECT_EQ(g_last_how.load(), ALASKA_REL_PROGRAM);
+  drain();
+  EXPECT_EQ(alaska_liballocs_backing_base(h), nullptr);
+  EXPECT_EQ(g_frees.load(), 1);
+  EXPECT_EQ(g_notified.load(), 0);
+}
+
+TEST_F(Release, ReallocToZeroOfAHandleIsTheProgramsFree) {
+  void *h = alaska_halloc(40);
+  EXPECT_EQ(alaska_hrealloc(h, 0), nullptr);
+  EXPECT_EQ(g_frees.load(), 1);
+  EXPECT_EQ(g_last_how.load(), ALASKA_REL_PROGRAM);
+}
+
+// The program's free drops alaska's policy only: a manual pin or a client's
+// policy keeps the handle until that one is detached.
+TEST_F(Release, AHandleAnotherPolicyHoldsIsFreedAtItsDetach) {
+  for (unsigned p : {kM, kP}) {
+    g_frees = 0;
+    void *h = alaska_halloc(40);
+    char *base = base_of(h);
+    alaska_pin(h);  // the test keeps the base: nothing may move it
+    attach(base, p);
+    alaska_hfree(h);
+    EXPECT_EQ(g_frees.load(), 0) << p;
+    EXPECT_EQ(mask(base), p) << p;
+    drain();
+    drain();
+    EXPECT_NE(alaska_liballocs_backing_base(h), nullptr) << p;
+    detach(base, p);
+    alaska_unpin(h);
+    EXPECT_EQ(g_frees.load(), 1) << p;
+    drain();
+    EXPECT_EQ(alaska_liballocs_backing_base(h), nullptr) << p;
+  }
+}
+#else
+// Without counts alaska cannot tell whether a handle the program frees is still
+// referenced (a client such as pycallocs counts its hold on a handle, and has no
+// count here): it keeps it, as before the hand-off.
+TEST_F(Release, WithoutCountsAHandleTheProgramFreesIsKept) {
+  void *h = alaska_halloc(40), *k = alaska_halloc(40);
+  char *base = base_of(h);
+  alaska_hfree(h);
+  alaska_hfree(k);
+  EXPECT_EQ(g_released.load(), 0);
+  EXPECT_EQ(g_frees.load(), 0);
+  EXPECT_EQ(alaska_liballocs_backing_base(h), base);
+  EXPECT_EQ(mask(base), kA);
+}
+#endif
+
+TEST_F(Release, ReallocToZeroOfARawObjectIsTheProgramsFree) {
+  void *p = alaska_halloc(8192);
+  EXPECT_EQ(alaska_hrealloc(p, 0), nullptr);
+  EXPECT_EQ(g_frees.load(), 1);
+  EXPECT_EQ(alaska_object_base(p), nullptr);
+}
+
+// Freeing twice is the program's error, as in C; the second free finds alaska's
+// policy gone and does nothing more while another policy holds the object.
+TEST_F(Release, ASecondProgramFreeOfAHeldObjectDoesNothing) {
+  void *p = alaska_halloc(8192);
+  attach(p, kP);
+  alaska_hfree(p);
+  alaska_hfree(p);
+  EXPECT_EQ(g_frees.load(), 0);
+  EXPECT_EQ(alaska_object_base(p), p);
+  detach(p, kP);
+  EXPECT_EQ(g_frees.load(), 1);
+}
+
+// A pointer from glibc's malloc is not alaska's, nor liballocs' to release: it
+// goes to glibc's free, as before.
+TEST_F(Release, ProgramFreeOfAForeignPointerIsGlibcs) {
+  void *p = malloc(64);
+  memset(p, 1, 64);
+  alaska_hfree(p);
+  EXPECT_EQ(g_released.load(), 0);
+  EXPECT_EQ(g_frees.load(), 0);
+}
+
+// Spawn this binary again, listing its tests, and return its stderr: what the
+// runtime says at load.
+static std::string load_messages(const char *filter = nullptr) {
+  int fds[2];
+  if (pipe(fds) != 0) return "pipe failed";
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_adddup2(&fa, fds[1], 2);
+  posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+  posix_spawn_file_actions_addclose(&fa, fds[0]);
+  char self[] = "/proc/self/exe", list[] = "--gtest_list_tests";
+  std::string f = filter ? std::string("--gtest_filter=") + filter : "";
+  char *argv[] = {self, filter ? &f[0] : list, nullptr};
+  pid_t pid;
+  extern char **environ;
+  int rc = posix_spawn(&pid, "/proc/self/exe", &fa, nullptr, argv, environ);
+  posix_spawn_file_actions_destroy(&fa);
+  close(fds[1]);
+  std::string out;
+  char buf[512];
+  ssize_t n;
+  while ((n = read(fds[0], buf, sizeof buf)) > 0) out.append(buf, (size_t)n);
+  close(fds[0]);
+  if (rc == 0) waitpid(pid, nullptr, 0);
+  return out;
+}
+
+TEST_F(Release, NoWarningWithTheReleaseHook) {
+  std::string err = load_messages();
+  EXPECT_EQ(err.find("__liballocs_alaska_release"), std::string::npos) << err;
+#if ALASKA_ENABLE_REFCOUNT
+  err = load_messages("Release.ProgramFreeOfAnUnreferencedHandleFreesIt");
+  EXPECT_EQ(err.find("alaska:"), std::string::npos) << err;
+#else
+  // The kept handles are said once.
+  err = load_messages("Release.WithoutCountsAHandleTheProgramFreesIsKept");
+  const char *msg = "alaska: this runtime keeps no reference counts";
+  size_t at = err.find(msg);
+  EXPECT_NE(at, std::string::npos) << err;
+  if (at != std::string::npos) { EXPECT_EQ(err.find(msg, at + 1), std::string::npos) << err; }
+#endif
+}
+
+#if ALASKA_ENABLE_REFCOUNT && ALASKA_ENABLE_CYCLE_COLLECTION
+// As in reclaim_test.cpp: an unreferenced handle is kept only as its complement,
+// and dead stack and registers are scrubbed before each barrier.
+static uintptr_t hide(void *h) { return ~(uintptr_t)h; }
+static void *unhide(uintptr_t x) { return (void *)~x; }
+static bool freed(uintptr_t hidden) { return !alaska_is_live_handle(unhide(hidden)); }
+__attribute__((noinline)) static bool kept(volatile uintptr_t *h) { return !freed(*h); }
+
+__attribute__((noinline)) static void scrub(void) {
+  volatile char buf[64 * 1024];
+  for (size_t i = 0; i < sizeof(buf); i += 8) *(volatile uint64_t *)&buf[i] = 0;
+  __asm__ volatile("xor %%eax, %%eax\n\txor %%ecx, %%ecx\n\txor %%edx, %%edx\n\t"
+                   "xor %%esi, %%esi\n\txor %%edi, %%edi\n\txor %%r8d, %%r8d\n\t"
+                   "xor %%r9d, %%r9d\n\txor %%r10d, %%r10d\n\txor %%r11d, %%r11d" ::
+                       : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "memory");
+}
+#define CLEAR_SAVED_REGS()                                                         \
+  __asm__ volatile("xor %%ebx, %%ebx\n\txor %%r12d, %%r12d\n\txor %%r13d, %%r13d\n\t" \
+                   "xor %%r14d, %%r14d\n\txor %%r15d, %%r15d" ::                       \
+                       : "rbx", "r12", "r13", "r14", "r15", "memory")
+#define reclaim() ({ CLEAR_SAVED_REGS(); scrub(); alaska_refcount_reclaim(); })
+#define collect() ({ CLEAR_SAVED_REGS(); scrub(); alaska_collect_cycles(); })
+
+// Unreferenced, at refcount 0, on the zero-refcount set; pinned, so its base
+// (out) stays put until `release_pin`.
+__attribute__((noinline)) static uintptr_t dead_object(void *volatile *base) {
+  void *h = alaska_halloc(32);
+  alaska_pin(h);
+  alaska_inc_refcount(h);
+  alaska_dec_refcount(h);
+  *base = alaska_translate(h);
+  return hide(h);
+}
+__attribute__((noinline)) static void release_pin(volatile uintptr_t *h) { alaska_unpin(unhide(*h)); }
+// After the unpin compaction may move the object: its base is asked afresh.
+__attribute__((noinline)) static void detach_h(volatile uintptr_t *h, unsigned p) {
+  detach(alaska_translate(unhide(*h)), p);
+}
+__attribute__((noinline)) static unsigned mask_h(volatile uintptr_t *h) {
+  return mask(alaska_translate(unhide(*h)));
+}
+
+// The GC releases alaska's policy in the barrier and liballocs frees the handle
+// in the same call, once; liballocs is not told of a free besides.
+TEST_F(Release, TheGCsReleaseFreesOnceInTheBarrier) {
+  void *volatile base = nullptr;
+  volatile uintptr_t h = dead_object(&base);
+  release_pin(&h);
+  reclaim();
+  EXPECT_TRUE(freed(h));
+  EXPECT_EQ(g_frees.load(), 1);
+  EXPECT_EQ(g_last_how.load(), ALASKA_REL_IF_LAST | ALASKA_REL_BARRIER);
+  reclaim();
+  EXPECT_EQ(g_frees.load(), 1);
+  EXPECT_EQ(g_notified.load(), 0);
+}
+
+// Another policy holds a dead handle: the GC keeps it, on the zero-refcount set,
+// and frees it at a barrier after that policy is detached.
+TEST_F(Release, AHeldDeadHandleIsFreedAfterTheHoldGoes) {
+  for (unsigned p : {kM, kP}) {
+    g_frees = 0;
+    void *volatile base = nullptr;
+    volatile uintptr_t h = dead_object(&base);
+    attach(base, p);
+    release_pin(&h);
+    reclaim();
+    reclaim();
+    EXPECT_TRUE(kept(&h)) << p;
+    EXPECT_EQ(alaska_nullcount_map_size() > 0, true) << p;
+    EXPECT_EQ(mask_h(&h), kA | p) << p;
+    detach_h(&h, p);  // alaska's policy is left: nothing freed yet
+    EXPECT_EQ(g_frees.load(), 0) << p;
+    reclaim();
+    EXPECT_TRUE(freed(h)) << p;
+    EXPECT_EQ(g_frees.load(), 1) << p;
+  }
+}
+
+// The program frees a handle that is still referenced: it is left to the GC, a
+// cycle candidate with alaska's policy on, and freed once the reference goes.
+__attribute__((noinline)) static uintptr_t counted_freed(void *volatile *base) {
+  void *h = alaska_halloc(32);
+  alaska_pin(h);
+  alaska_inc_refcount(h);
+  *base = alaska_translate(h);
+  alaska_hfree(h);
+  return hide(h);
+}
+__attribute__((noinline)) static void drop(volatile uintptr_t *h) { alaska_dec_refcount(unhide(*h)); }
+
+TEST_F(Release, ProgramFreeOfAReferencedHandleLeavesItToTheGC) {
+  void *volatile base = nullptr;
+  volatile uintptr_t h = counted_freed(&base);
+  EXPECT_EQ(g_frees.load(), 0);
+  EXPECT_EQ(mask(base), kA);
+  EXPECT_GT(alaska_cycle_candidate_count(), 0ul);
+  release_pin(&h);
+  reclaim();
+  EXPECT_TRUE(kept(&h));
+  drop(&h);
+  reclaim();
+  EXPECT_TRUE(freed(h));
+  EXPECT_EQ(g_frees.load(), 1);
+  EXPECT_EQ(g_last_how.load(), ALASKA_REL_IF_LAST | ALASKA_REL_BARRIER);
+}
+
+// A handle the program freed while a client held it, referenced again since:
+// the client's last detach is refused, alaska's policy comes back, and the GC
+// frees it once the reference goes.
+__attribute__((noinline)) static uintptr_t held_freed(void *volatile *base) {
+  void *h = alaska_halloc(32);
+  alaska_pin(h);
+  *base = alaska_translate(h);
+  attach(*base, kP);
+  alaska_hfree(h);
+  alaska_inc_refcount(h);
+  return hide(h);
+}
+
+TEST_F(Release, ADetachOfAReferencedHandleIsRefused) {
+  void *volatile base = nullptr;
+  volatile uintptr_t h = held_freed(&base);
+  EXPECT_EQ(mask(base), kP);
+  detach(base, kP);
+  EXPECT_EQ(g_frees.load(), 0);
+  EXPECT_EQ(mask(base), kA);
+  EXPECT_TRUE(kept(&h));
+  release_pin(&h);
+  drop(&h);
+  reclaim();
+  EXPECT_TRUE(freed(h));
+  EXPECT_EQ(g_frees.load(), 1);
+}
+
+// a <-> b, unreferenced, both cycle candidates; pinned (bases out) till unpinned.
+__attribute__((noinline)) static void dead_cycle(volatile uintptr_t c[2], void *volatile b[2]) {
+  void *x = alaska_halloc(32), *y = alaska_halloc(32);
+  alaska_pin(x);
+  alaska_pin(y);
+  ((void **)alaska_translate(x))[0] = y;
+  alaska_inc_refcount(y);
+  ((void **)alaska_translate(y))[0] = x;
+  alaska_inc_refcount(x);
+  alaska_inc_refcount(x);
+  alaska_dec_refcount(x);
+  alaska_inc_refcount(y);
+  alaska_dec_refcount(y);
+  b[0] = alaska_translate(x);
+  b[1] = alaska_translate(y);
+  c[0] = hide(x);
+  c[1] = hide(y);
+}
+
+// The collector's members are released without dec-on-free, each once.
+TEST_F(Release, CycleMembersAreReleasedOnceWithoutDecrements) {
+  volatile uintptr_t c[2];
+  void *volatile b[2];
+  dead_cycle(c, b);
+  release_pin(&c[0]);
+  release_pin(&c[1]);
+  collect();
+  reclaim();
+  EXPECT_TRUE(freed(c[0]));
+  EXPECT_TRUE(freed(c[1]));
+  EXPECT_EQ(g_frees.load(), 2);
+  EXPECT_EQ(g_last_how.load(), ALASKA_REL_IF_LAST | ALASKA_REL_BARRIER | ALASKA_REL_NO_DEC);
+}
+
+// A member another policy holds is a root: the whole cycle is kept, and collected
+// once the hold goes.
+TEST_F(Release, ACycleMemberAnotherPolicyHoldsIsARoot) {
+  volatile uintptr_t c[2];
+  void *volatile b[2];
+  dead_cycle(c, b);
+  attach(b[1], kP);
+  release_pin(&c[0]);
+  release_pin(&c[1]);
+  collect();
+  reclaim();
+  EXPECT_TRUE(kept(&c[0]));
+  EXPECT_TRUE(kept(&c[1]));
+  EXPECT_EQ(g_frees.load(), 0);
+  detach_h(&c[1], kP);
+  collect();
+  reclaim();
+  EXPECT_TRUE(freed(c[0]));
+  EXPECT_TRUE(freed(c[1]));
+  EXPECT_EQ(g_frees.load(), 2);
+}
+#endif

@@ -23,4 +23,9 @@ namespace alaska {
   // armed in a GC build. Returns how many handles the GC freed; the number the
   // collector proved garbage goes to `*proven`.
   size_t gc_in_barrier(alaska::ThreadCache &tc, bool collect, size_t *proven);
+
+  // The free of a handle the GC let go of, which liballocs hands back to
+  // alaska_liballocs_free (ALASKA_REL_BARRIER) from within gc_let_go. False when
+  // no let-go is in progress.
+  bool gc_free_released(void *handle, bool dec_children);
 }  // namespace alaska

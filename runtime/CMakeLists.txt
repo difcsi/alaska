@@ -341,8 +341,8 @@ if (ALASKA_ENABLE_TESTING)
   enable_testing()
   include(GoogleTest)
   file(GLOB_RECURSE TEST_SOURCES CONFIGURE_DEPENDS "test/*.cpp")
-  # test/rt/ goes into alaska_rt_test below.
-  list(FILTER TEST_SOURCES EXCLUDE REGEX "/test/rt/")
+  # test/rt/ and test/rt-*/ go into the alaska_rt_*test binaries below.
+  list(FILTER TEST_SOURCES EXCLUDE REGEX "/test/rt[/-]")
   list(FILTER TEST_SOURCES EXCLUDE REGEX "${ALASKA_NO_SWAP_REGEX}") # dev-rc: swap is not supported
   if(NOT ALASKA_ENABLE_CYCLE_COLLECTION)
     list(FILTER TEST_SOURCES EXCLUDE REGEX "${ALASKA_NO_CYCLE_REGEX}")
@@ -393,6 +393,21 @@ if (ALASKA_ENABLE_TESTING)
         PASS_REGULAR_EXPRESSION "\\[  PASSED  \\] 2 tests\\."
         FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]")
     endif()
+    # Which liballocs hooks resolve is fixed at load, for a whole binary. test/rt/
+    # has an older liballocs' (no release hand-off); test/rt-release/ one with the
+    # hand-off, whose free paths run queued and inline; test/rt-nohook/ none.
+    foreach(v release nohook)
+      file(GLOB V_SOURCES CONFIGURE_DEPENDS "test/rt-${v}/*.cpp")
+      add_executable(alaska_rt_${v}_test ${V_SOURCES})
+      target_link_libraries(alaska_rt_${v}_test GTest::gtest_main alaska dl pthread)
+      if(ALASKA_CORE_BITCODE)
+        target_link_libraries(alaska_rt_${v}_test alaska_translate_native)
+      endif()
+      target_link_options(alaska_rt_${v}_test PRIVATE -Wl,--disable-new-dtags)
+      gtest_discover_tests(alaska_rt_${v}_test)
+    endforeach()
+    gtest_discover_tests(alaska_rt_release_test TEST_PREFIX nodefer.
+      PROPERTIES ENVIRONMENT ALASKA_NO_FREE_DEC_DEFER=1)
   endif()
 
 endif(ALASKA_ENABLE_TESTING)

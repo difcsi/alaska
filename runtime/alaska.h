@@ -28,11 +28,26 @@ extern void *alaska_hrealloc(void *handle, size_t sz);
 
 // Free a given handle. Is a no-op if ptr=null.
 //
-// When liballocs is loaded it may interpose this symbol (lifetime policies): a
-// call then only detaches the manual lifetime policy, and the object is freed
-// once no policy holds it. Callers that must free the object regardless use
+// When liballocs is loaded (lifetime policies) it interposes this symbol and
+// hands the call to alaska_program_free: the object is freed once no lifetime
+// policy holds it. Callers that must free the object regardless use
 // alaska_hfree_now.
 extern void alaska_hfree(void *ptr);
+// The program's free when liballocs is loaded: alaska lets go of the object as
+// the program's (liballocs' release, ALASKA_REL_PROGRAM), and liballocs frees it
+// if no other policy holds it. A handle still referenced (refcount > 0) is left
+// to the GC, as a cycle candidate. Without liballocs it is alaska_hfree_now.
+extern void alaska_program_free(void *ptr);
+// liballocs' real free of the object at `backing_base`, called by liballocs only,
+// once no lifetime policy holds the object; it never notifies liballocs back.
+// `how` is liballocs' ALASKA_REL_* flags of the release that emptied the mask
+// (0 for a client's last detach). Returns 1 freed, 0 refused: a handle that is
+// referenced again (liballocs then gives alaska its policy back).
+extern int alaska_liballocs_free(void *backing_base, unsigned long how);
+#define ALASKA_REL_IF_LAST 1ul  // GC: only if alaska's policy is the last one
+#define ALASKA_REL_BARRIER 2ul  // alaska's barrier thread, the world stopped
+#define ALASKA_REL_NO_DEC 4ul   // a cycle member: its out-edges are gone already
+#define ALASKA_REL_PROGRAM 8ul  // the program's free
 
 // Free a handle's object now: the genuine backing free that alaska_hfree wraps,
 // for callers that must not be caught by an interposed alaska_hfree.

@@ -1,7 +1,11 @@
 #include <gtest/gtest.h>
 #include <alaska.h>
+#include <fcntl.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <atomic>
 #include <string>
 
@@ -98,6 +102,42 @@ class Liballocs : public ::testing::Test {
   }
   void TearDown() override { g_seed = false; }
 };
+
+// Spawn this binary again, listing its tests, and return its stderr: what the
+// runtime says at load.
+static std::string load_messages(void) {
+  int fds[2];
+  if (pipe(fds) != 0) return "pipe failed";
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_adddup2(&fa, fds[1], 2);
+  posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+  posix_spawn_file_actions_addclose(&fa, fds[0]);
+  char self[] = "/proc/self/exe", list[] = "--gtest_list_tests";
+  char *argv[] = {self, list, nullptr};
+  pid_t pid;
+  extern char **environ;
+  int rc = posix_spawn(&pid, "/proc/self/exe", &fa, nullptr, argv, environ);
+  posix_spawn_file_actions_destroy(&fa);
+  close(fds[1]);
+  std::string out;
+  char buf[512];
+  ssize_t n;
+  while ((n = read(fds[0], buf, sizeof buf)) > 0) out.append(buf, (size_t)n);
+  close(fds[0]);
+  if (rc == 0) waitpid(pid, nullptr, 0);
+  return out;
+}
+
+// These hooks are an older liballocs': no release hand-off. The GC frees dead
+// handles itself, asking only about the manual policy (below), and says so once.
+TEST_F(Liballocs, AnOlderLiballocsIsNamedOnce) {
+  std::string err = load_messages();
+  const char *msg = "alaska: liballocs has no __liballocs_alaska_release";
+  size_t at = err.find(msg);
+  EXPECT_NE(at, std::string::npos) << err;
+  if (at != std::string::npos) { EXPECT_EQ(err.find(msg, at + 1), std::string::npos) << err; }
+}
 
 // liballocs uses inserts only if alaska reserves room for them.
 TEST_F(Liballocs, InsertReserveIsReported) {
