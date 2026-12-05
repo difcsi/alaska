@@ -1,12 +1,12 @@
 name: Continuous Integration
 
 # On the self-hosted runner on er-colo-inf01, in its alaska-ci image (Ubuntu 22.04 with Alaska's
-# LLVM 16 and gclang), which is defined and built on that machine. The runner only takes jobs from
+# LLVM 21 and gclang), which is defined and built on that machine. The runner only takes jobs from
 # difcsi or stephenrkell, so pull requests from forks don't run.
 on:
   pull_request:
   push:
-    branches: [main, main-rc]
+    branches: [main, main-rc, dev-rc]
   workflow_dispatch:
 
 concurrency:
@@ -17,7 +17,7 @@ jobs:
   # The runtime alone, built with the image's gcc, and its unit tests.
   runtime:
     runs-on: [self-hosted, alaska]
-    container: localhost:5000/alaska-ci:1
+    container: localhost:5000/alaska-ci:2
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
@@ -33,13 +33,25 @@ jobs:
       - name: Run Tests
         run: ctest --test-dir build/runtime --output-on-failure --no-tests=error -j $(nproc)
 
+      # event_counters_test.cpp only does anything with the counters on, so no other job runs it.
+      - name: Configure With Event Counters
+        run: >
+          cmake -S . -B build-counters -G Ninja
+          -DALASKA_ENABLE_COMPILER=OFF -DALASKA_ENABLE_TESTING=ON -DALASKA_ENABLE_EVENT_COUNTERS=ON
+
+      - name: Compile With Event Counters
+        run: cmake --build build-counters
+
+      - name: Run Tests With Event Counters
+        run: ctest --test-dir build-counters/runtime --output-on-failure --no-tests=error -j $(nproc)
+
   # The compiler and the full runtime (refcount, cycle collection, anchorage), installed as
   # build.sh would, then the unit tests, the programs it compiles that check themselves, and
   # gcc's tests (test/unit) through alaska-transform.
   compiler:
     needs: runtime
     runs-on: [self-hosted, alaska]
-    container: localhost:5000/alaska-ci:1
+    container: localhost:5000/alaska-ci:2
     timeout-minutes: 60
     env:
       PRESET: refcount-gc-anchorage
@@ -65,8 +77,9 @@ jobs:
       - name: Run Compiled Tests
         run: >
           cmake --build --preset $PRESET --target
-          sanity heap-promote keep-raw refcount-collect refcount-collect-mt refcount-collect-cycle
-          refcount-reclaim-reuse refcount-elision refcount-huge-children
+          sanity heap-promote keep-raw keep-raw-events refcount-collect refcount-collect-mt
+          refcount-collect-cycle refcount-reclaim-reuse refcount-elision refcount-huge-children
+          own-names computed-goto own-libc
 
       - name: Run GCC Tests
         run: cmake --build --preset $PRESET --target unit
