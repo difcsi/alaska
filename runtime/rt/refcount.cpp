@@ -169,10 +169,8 @@ namespace alaska {
     size_t freed = 0;
 #if ALASKA_ENABLE_CYCLE_COLLECTION
     if (no_gc_free()) return 0;
-    // Plain zero-refcount handles first: freeing one drops its children, which
-    // may leave a cycle with no outside count for the collection below.
-    freed += reclaim_dead_handles(tc);
     if (collect && rt.cycle_collector.candidate_count() > 0) {
+      // The present marks root what stacks, registers and globals hold.
       size_t n = rt.cycle_collector.collect(tc, /*present_roots=*/true);
       if (proven) *proven = n;
       // Free the members now, in this stop-the-world, WITHOUT dec-on-free: trial
@@ -186,6 +184,8 @@ namespace alaska {
         freed++;
       }
     }
+    // Then the zero-refcount handles, among them what the members' edges left at 0.
+    freed += reclaim_dead_handles(tc);
 #if ALASKA_ENABLE_EVENT_COUNTERS
     alaska::events::gc_free_event((uint64_t)freed);
 #endif
