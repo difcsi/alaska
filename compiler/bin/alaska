@@ -182,7 +182,7 @@ do
 			# A library given by path is searched again at the final link, as an
 			# -l one is. An archive member whose bitcode get-bc read back defines
 			# nothing left undefined there, so only the others are linked.
-			*.a|*.so|*.so.*)
+			*.a|*.so|*.so.[0-9]*)
 				COLLECT_CLANG_ARGS+=("$1")
 				LINK_FLAGS+=("$1")
 				shift
