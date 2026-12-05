@@ -168,6 +168,20 @@ do
 				LINK_FLAGS+=("$1")
 				shift
 				;;
+			-Xlinker)
+				COLLECT_CLANG_ARGS+=("$1" "$2")
+				LINK_FLAGS+=("$1" "$2")
+				shift
+				shift
+				;;
+			# A library given by path is searched again at the final link, as an
+			# -l one is. An archive member whose bitcode get-bc read back defines
+			# nothing left undefined there, so only the others are linked.
+			*.a|*.so|*.so.*)
+				COLLECT_CLANG_ARGS+=("$1")
+				LINK_FLAGS+=("$1")
+				shift
+				;;
 			# An object without bitcode (one gcc compiled) is not in what
 			# get-bc reads back, so it goes to the final link as it is.
 			*.o|*.os)
