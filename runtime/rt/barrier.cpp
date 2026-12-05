@@ -882,8 +882,10 @@ static void setup_signal_handlers(void) {
   sigaddset(&sa.sa_mask, SIGUSR2);
 
   // Store siginfo (ucontext) on the stack of the signal
-  // handlers (so we can grab the return address)
-  sa.sa_flags = SA_SIGINFO;
+  // handlers (so we can grab the return address), and restart the
+  // system call a barrier interrupted (read, accept, ...): the program
+  // must not see EINTR for a signal it never asked for.
+  sa.sa_flags = SA_SIGINFO | SA_RESTART;
   // Go to the `barrier_signal_handler`
   sa.sa_sigaction = alaska_barrier_signal_handler;
   // Attach this action on two signals:
