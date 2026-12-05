@@ -349,3 +349,18 @@ TEST_F(CycleTest, ForgottenHandleIsDropped) {
   ASSERT_EQ(reclaimed, 0u);
   ASSERT_FALSE(is_freed(a));
 }
+
+
+#if ALASKA_ENABLE_DEFER_RC
+// A logged increment that lifts a handle off 0 makes it a cycle candidate: the
+// (eager) decrement it precedes in program order landed on 0 instead of above it,
+// and so registered none.
+TEST_F(CycleTest, DrainLiftingOffZeroRegistersCandidate) {
+  auto *a = node();
+  a->set_on_nullcount(true);
+  ASSERT_TRUE(tc->defer_inc(a));
+  tc->drain_inc();
+  EXPECT_EQ(a->get_refcount(), 1u);
+  EXPECT_EQ(runtime.cycle_collector.candidate_count(), 1u);
+}
+#endif
