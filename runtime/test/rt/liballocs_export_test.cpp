@@ -98,6 +98,11 @@ class Liballocs : public ::testing::Test {
   void TearDown() override { g_seed = false; }
 };
 
+// liballocs uses inserts only if alaska reserves room for them.
+TEST_F(Liballocs, InsertReserveIsReported) {
+  EXPECT_EQ(alaska_liballocs_insert_reserve(), (unsigned long)kReserve);
+}
+
 TEST_F(Liballocs, HeapRange) {
   char *start = (char *)alaska_heap_start();
   unsigned long size = alaska_heap_size();
