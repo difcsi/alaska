@@ -85,6 +85,13 @@ namespace alaska {
     // handle still owes its children their decrements.
     void take_garbage(ck::vec<alaska::Mapping *> &out);
 
+    // dev-rc: a node only a root the count does not see (pinned, or present with
+    // `present_roots`) kept live in a collection is watched instead of traced at
+    // every collection. Each barrier with this barrier's marks calls this: a
+    // watched node that is no longer a root becomes a candidate.
+    void recheck_roots(bool present_roots);
+    size_t watched_count(void) const { return watched_roots.size(); }
+
     size_t candidate_count(void) const {
       return __atomic_load_n(&total_buffered, __ATOMIC_RELAXED);
     }
@@ -171,6 +178,7 @@ namespace alaska {
     size_t num_collected = 0;
     bool use_present = false;              // this collect's present_roots
     ck::vec<alaska::Mapping *> uncounted_roots;  // kept live by is_root alone
+    ck::set<alaska::Mapping *> watched_roots;    // see recheck_roots
     ck::vec<alaska::Mapping *> garbage;    // proven members, for take_garbage
   };
 

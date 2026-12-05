@@ -475,11 +475,21 @@ TEST_F(CycleTest, PresentMemberKeepsItsCycle) {
   EXPECT_EQ(runtime.cycle_collector.collect(*tc, true), 0u);
   EXPECT_EQ(map(ha)->get_refcount(), 1u);
   EXPECT_EQ(map(hb)->get_refcount(), 1u);
-  // a stays a candidate: no count changes when its mark goes.
-  EXPECT_EQ(runtime.cycle_collector.candidate_count(), 1u);
+  // a is watched, not traced again at every collection while it is marked...
+  EXPECT_EQ(runtime.cycle_collector.candidate_count(), 0u);
+  EXPECT_EQ(runtime.cycle_collector.watched_count(), 1u);
+  for (int i = 0; i < 3; i++) {
+    runtime.cycle_collector.recheck_roots(true);
+    EXPECT_EQ(runtime.cycle_collector.candidate_count(), 0u);
+  }
 
-  // Without the marks it is garbage.
-  EXPECT_EQ(runtime.cycle_collector.collect(*tc), 2u);
+  // ...and once its mark goes, no count changing, it is a candidate again: the
+  // cycle is garbage.
+  alaska::gc::present_clear();
+  runtime.cycle_collector.recheck_roots(true);
+  EXPECT_EQ(runtime.cycle_collector.candidate_count(), 1u);
+  EXPECT_EQ(runtime.cycle_collector.watched_count(), 0u);
+  EXPECT_EQ(runtime.cycle_collector.collect(*tc, true), 2u);
   ck::vec<alaska::Mapping *> garbage;
   runtime.cycle_collector.take_garbage(garbage);
   for (auto *m : garbage)
