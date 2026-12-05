@@ -28,15 +28,10 @@
 // with try_lock so it can never block on a mutator the barrier parked mid-append.
 
 #include <assert.h>  // ck/func.h uses assert() but does not include it
-#include <alaska/CycleCollector.hpp>
-#include <alaska/Runtime.hpp>
-#include <alaska/ThreadCache.hpp>
-
-// Hand-off to the stackscan reclaim path (rt/refcount.cpp). Weak because this
-// translation unit links into alaska_core_static, which the unit tests build
-// without refcount.cpp; there the cycle test overrides reclaim() so the default
-// below is never reached and a null bridge is fine.
-extern "C" void alaska_nullcount_add(void *handle) __attribute__((weak));
+#include <alaska/core/CycleCollector.hpp>
+#include <alaska/core/Runtime.hpp>
+#include <alaska/core/ThreadCache.hpp>
+#include <alaska/handles/gc_bitmaps.hpp>
 
 namespace alaska {
 
@@ -104,10 +99,14 @@ namespace alaska {
   // conservative stack scan confirms the handle is off every thread's stack, which
   // is where its liballocs "heap tag" is finally dropped. Both phases run in the
   // same barrier, so a genuinely dead member is reclaimed this same cycle.
+  //
+  // dev-rc: the zero-refcount set is in the core, so this is rt/refcount.cpp's
+  // alaska_nullcount_add done in place (bit and hint together).
   void CycleCollector::reclaim(alaska::ThreadCache &tc, alaska::Mapping *m) {
     (void)tc;
     if (m == nullptr || m->is_free()) return;
-    if (&alaska_nullcount_add) alaska_nullcount_add(m->to_handle());
+    alaska::gc::nullcount_bm_set(m);
+    m->set_on_nullcount(true);
   }
 
   // Map a handle to its candidate shard. The low bits of a Mapping pointer are
@@ -241,7 +240,7 @@ namespace alaska {
       roots.clear_with_capacity();
       buffered.clear();
       for (auto &sh : candidate_shards) {
-        if (sh.lock.try_lock() != 0) continue;
+        if (!sh.lock.try_lock()) continue;  // dev-rc: ck::mutex try_lock is nonzero on success
         for (auto *m : sh.roots) {
           // Skip entries dropped by forget() (no longer in sh.buffered) and any
           // cross-shard duplicate (defensive; a handle maps to a single shard).

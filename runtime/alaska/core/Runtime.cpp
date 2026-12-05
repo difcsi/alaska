@@ -58,7 +58,11 @@ namespace alaska {
   Runtime::Runtime(alaska::Configuration config)
       : config(config)
       , handle_table(config)
-      , heap(config) {
+      , heap(config)
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+      , cycle_collector(*this)
+#endif
+  {
     if (g_runtime != nullptr) {
       log_error("Cannot create a new Alaska Runtime, one already exists at %p", g_runtime);
       abort();
