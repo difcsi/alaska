@@ -704,6 +704,14 @@ static void clear_pending_signals(void) {
 
 
 
+// Register the CALLING thread as a barrier participant NOW (install its signal handler, record its
+// stack top, add it to the registry). alaska_init calls this on the main thread BEFORE creating the
+// periodic barrier thread, closing the startup race where the first barriers fired while the main
+// thread was not yet registered -- so the barrier waited for nobody and reclaimed or moved the
+// still-running main thread's objects. Idempotent: ThreadRegistry::join keys by pthread_self() and
+// record_stack_top guards on a set top.
+extern "C" void alaska_barrier_register_self(void) { alaska::thread_tracking::join(); }
+
 // void alaska::barrier::add_self_thread(void) {
 //   setup_signal_handlers();
 //   alaska::thread_tracking::join();

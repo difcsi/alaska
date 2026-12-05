@@ -75,6 +75,10 @@ __attribute__((noinline)) static void scrub(void) {
 #define reclaim() ({ CLEAR_SAVED_REGS(); scrub(); alaska_refcount_reclaim(); })
 #define collect() ({ CLEAR_SAVED_REGS(); scrub(); alaska_collect_cycles(); })
 
+// Has the handle been freed (by this thread's barrier or the periodic one)? Only
+// valid while nothing allocates its slot again.
+static bool freed(uintptr_t hidden) { return !alaska_is_live_handle(unhide(hidden)); }
+
 // Is the slot of `hidden` handed out again by this thread? A slot freed by this
 // thread comes back first; one freed by another thread once the local list runs dry.
 static bool reused(uintptr_t hidden, size_t size = 32, int tries = 3 * 8192) {
@@ -93,33 +97,39 @@ static bool reused(uintptr_t hidden, size_t size = 32, int tries = 3 * 8192) {
   return found;
 }
 
-// A 32-byte object at refcount 0 on the zero-refcount set, with a mark in word 3.
-__attribute__((noinline)) static uintptr_t zero_object(uint64_t mark) {
+// A 32-byte object with a mark in word 3, held by one count: the periodic barrier
+// may run at any time, so it stays counted until the test has rooted it as it
+// means to. drop() then puts it at 0, on the zero-refcount set.
+__attribute__((noinline)) static uintptr_t counted_object(uint64_t mark) {
   void *h = alaska_halloc(32);
   words_of(h)[3] = (void *)mark;
-  make_zero(h);
+  alaska_inc_refcount(h);
   return hide(h);
 }
+
+static void drop(uintptr_t hidden) { alaska_dec_refcount(unhide(hidden)); }
 
 static uint64_t mark_of(uintptr_t hidden) { return (uint64_t)words_of(unhide(hidden))[3]; }
 
 // (a)
 TEST(Reclaim, UnreferencedZeroRefcountHandleIsFreed) {
-  volatile uintptr_t h = zero_object(0x1111);
-  ASSERT_TRUE(nullcount_has(unhide(h)));
+  volatile uintptr_t h = counted_object(0x1111);
+  drop(h);  // unreferenced now: the periodic barrier may free it before we do
   reclaim();
   EXPECT_FALSE(nullcount_has(unhide(h)));
-  EXPECT_TRUE(reused(h));
+  EXPECT_TRUE(freed(h));
+  EXPECT_TRUE(reused(h));  // its slot is handed out again
 }
 
 // (b)
 TEST(Reclaim, HandleInALiveLocalIsKept) {
-  void *volatile keep = unhide(zero_object(0x2222));
+  void *volatile keep = unhide(counted_object(0x2222));
+  drop(hide(keep));
   reclaim();
   void *h = keep;
   EXPECT_TRUE(nullcount_has(h));
   EXPECT_EQ((uint64_t)words_of(h)[3], 0x2222u);
-  EXPECT_FALSE(reused(hide(h)));
+  EXPECT_FALSE(freed(hide(h)));
   EXPECT_EQ((uint64_t)words_of(keep)[3], 0x2222u);
   alaska_hfree(keep);
 }
@@ -127,15 +137,16 @@ TEST(Reclaim, HandleInALiveLocalIsKept) {
 // (c)
 static void *volatile g_root;
 TEST(Reclaim, HandleInAGlobalIsKept) {
-  volatile uintptr_t h = zero_object(0x3333);
+  volatile uintptr_t h = counted_object(0x3333);
   g_root = unhide(h);
+  drop(h);
   reclaim();
   EXPECT_TRUE(nullcount_has(unhide(h)));
   EXPECT_EQ(mark_of(h), 0x3333u);
-  EXPECT_FALSE(reused(h));
+  EXPECT_FALSE(freed(h));
   g_root = nullptr;
   reclaim();
-  EXPECT_TRUE(reused(h));
+  EXPECT_TRUE(freed(h));
 }
 
 // (d)
@@ -143,6 +154,7 @@ TEST(Reclaim, HandleOnAnotherThreadsStackIsKeptUntilDropped) {
   std::atomic<uintptr_t> handoff{0};
   std::atomic<int> step{0};
   std::thread t([&] {
+    while (handoff == 0) usleep(100);
     void *volatile local = unhide(handoff.load());
     step = 1;
     while (step != 2) usleep(100);
@@ -153,17 +165,18 @@ TEST(Reclaim, HandleOnAnotherThreadsStackIsKeptUntilDropped) {
     while (step != 4) usleep(100);
     (void)local;
   });
-  volatile uintptr_t h = zero_object(0x4444);
+  volatile uintptr_t h = counted_object(0x4444);
   handoff = h;
   while (step != 1) usleep(100);
+  drop(h);
   reclaim();
   EXPECT_TRUE(nullcount_has(unhide(h)));
   EXPECT_EQ(mark_of(h), 0x4444u);
-  EXPECT_FALSE(reused(h));
+  EXPECT_FALSE(freed(h));
   step = 2;
   while (step != 3) usleep(100);
   reclaim();
-  EXPECT_TRUE(reused(h));
+  EXPECT_TRUE(freed(h));
   step = 4;
   t.join();
 }
@@ -185,7 +198,7 @@ TEST(Reclaim, GarbageCyclesAreFreed) {
   garbage_cycles(c);
   collect();
   EXPECT_GE(alaska_cycles_collected(), before + 3);
-  for (int i = 0; i < (int)(sizeof(c) / sizeof(c[0])); i++) EXPECT_TRUE(reused(c[i])) << i;
+  for (int i = 0; i < (int)(sizeof(c) / sizeof(c[0])); i++) EXPECT_TRUE(freed(c[i])) << i;
 }
 
 __attribute__((noinline)) static void *cycle_held_by_a(volatile uintptr_t *b_out) {
@@ -209,8 +222,8 @@ __attribute__((noinline)) static void check_cycle_held_by_a(volatile uintptr_t *
   EXPECT_EQ(words_of(unhide(*hb))[0], (void *)a);
   EXPECT_EQ(alaska_get_refcount(a), 1ul);
   EXPECT_EQ(alaska_get_refcount(unhide(*hb)), 1ul);
-  EXPECT_FALSE(reused(*hb));
-  EXPECT_FALSE(reused(hide(a)));
+  EXPECT_FALSE(freed(*hb));
+  EXPECT_FALSE(freed(hide(a)));
   EXPECT_EQ(words_of(a)[0], unhide(*hb));
   *ha = hide(a);
 }
@@ -221,8 +234,8 @@ TEST(Reclaim, CycleHeldOnlyByAStackLocalIsKept) {
   // Dropped from the stack (the helper's frame is gone), the cycle is garbage. No
   // count changed: a stayed a candidate since the collection that kept it.
   collect();
-  EXPECT_TRUE(reused(a));
-  EXPECT_TRUE(reused(b));
+  EXPECT_TRUE(freed(a));
+  EXPECT_TRUE(freed(b));
 }
 
 __attribute__((noinline)) static void cycle_holding(void *live, volatile uintptr_t out[2]) {
@@ -245,7 +258,7 @@ TEST(Reclaim, GarbageCycleDropsItsEdgeToALiveObjectOnce) {
   EXPECT_EQ(alaska_get_refcount(live), 2ul);
   collect();
   reclaim();
-  for (int i = 0; i < (int)(sizeof(c) / sizeof(c[0])); i++) EXPECT_TRUE(reused(c[i])) << i;
+  for (int i = 0; i < (int)(sizeof(c) / sizeof(c[0])); i++) EXPECT_TRUE(freed(c[i])) << i;
   EXPECT_EQ(alaska_get_refcount(live), 1ul);
   EXPECT_FALSE(nullcount_has(live));
   alaska_dec_refcount(live);
@@ -266,7 +279,7 @@ TEST(Reclaim, ZeroRefcountParentDropsItsChildOnce) {
   volatile uintptr_t p = parent_of(child);
   EXPECT_EQ(alaska_get_refcount(child), 2ul);
   reclaim();
-  EXPECT_TRUE(reused(p));
+  EXPECT_TRUE(freed(p));
   EXPECT_EQ(alaska_get_refcount(child), 1ul);
   alaska_dec_refcount(child);
   alaska_hfree(child);
@@ -283,8 +296,8 @@ TEST(Reclaim, ZeroRefcountChainIsFreed) {
   parent_and_child(pc);
   reclaim();
   if (nullcount_has(unhide(pc[1]))) reclaim();  // the child, if not the same pass
-  EXPECT_TRUE(reused(pc[0]));
-  EXPECT_TRUE(reused(pc[1]));
+  EXPECT_TRUE(freed(pc[0]));
+  EXPECT_TRUE(freed(pc[1]));
 }
 
 // (i) a and b are a cycle that b also has an outside count on, which drops; then
@@ -320,6 +333,8 @@ TEST(Reclaim, AnotherThreadsDeferredFreesDrainBeforeTheCollection) {
   while (step != 1) usleep(100);
   collect();
   reclaim();
+  EXPECT_TRUE(freed(ha));
+  EXPECT_TRUE(freed(hb));
   step = 2;
   t.join();
   EXPECT_EQ(seen_a, 1);
@@ -328,15 +343,16 @@ TEST(Reclaim, AnotherThreadsDeferredFreesDrainBeforeTheCollection) {
 
 // (j)
 TEST(Reclaim, PinnedZeroRefcountHandleIsKept) {
-  volatile uintptr_t h = zero_object(0x5555);
+  volatile uintptr_t h = counted_object(0x5555);
   alaska_pin(unhide(h));
+  drop(h);
   reclaim();
   EXPECT_TRUE(nullcount_has(unhide(h)));
   EXPECT_EQ(mark_of(h), 0x5555u);
-  EXPECT_FALSE(reused(h));
+  EXPECT_FALSE(freed(h));
   alaska_unpin(unhide(h));
   reclaim();
-  EXPECT_TRUE(reused(h));
+  EXPECT_TRUE(freed(h));
 }
 
 // (k) Threads build and drop a shared graph through the C API while the barrier
@@ -348,6 +364,7 @@ namespace stress {
   void *volatile slots[kSlots];  // each holds a counted reference
   std::atomic<bool> stop{false};
   std::atomic<long> bad{0};
+  std::vector<void *> made[4];  // every object each mutator made (malloc'd: no root)
 
   uint64_t tag_of(void *h) { return ((uintptr_t)h * 0x9E3779B97F4A7C15ull) >> 1; }
 
@@ -372,9 +389,10 @@ namespace stress {
     return h;
   }
 
-  void mutator(unsigned seed) {
+  void mutator(int id, unsigned seed) {
     for (int iter = 0; iter < 20000 && !stop.load(std::memory_order_relaxed); iter++) {
       void *n = alaska_halloc(kWords * sizeof(void *));
+      made[id].push_back(n);
       void **w = words_of(n);
       w[0] = (void *)tag_of(n);
       w[1] = (void *)~tag_of(n);
@@ -385,20 +403,49 @@ namespace stress {
         if (c && !intact(c)) bad++;
         w[k] = c;
       }
+      // Once published, n can lose its last count to another thread and be freed
+      // unless this frame holds the handle (compiled code keeps it pinned while a
+      // raw pointer into it is live): read it again through the handle.
+      void *volatile held = n;
       alaska_inc_refcount(n);
       put((seed >> 4) % kSlots, n);
       for (int k = 2; k < kWords; k++) {
-        void *c = w[k];
+        void *c = words_of(held)[k];
         if (c && !intact(c)) bad++;
       }
     }
   }
 }  // namespace stress
 
+__attribute__((noinline)) static void check_and_drop_graph(void) {
+  using namespace stress;
+  for (int i = 0; i < kSlots; i++) {
+    void *h = slots[i];
+    if (!h) continue;
+    EXPECT_TRUE(intact(h));
+    void **w = words_of(h);
+    for (int k = 2; k < kWords; k++)
+      if (w[k]) EXPECT_TRUE(intact(w[k]));
+  }
+  for (int i = 0; i < kSlots; i++) put(i, nullptr);
+}
+
+// How many of the objects the mutators made are still there? (A slot made twice
+// counts twice; any count but 0 is a leak.)
+__attribute__((noinline)) static size_t graph_left(void) {
+  size_t left = 0;
+  for (auto &v : stress::made)
+    for (void *h : v)
+      if (alaska_is_live_handle(h) && stress::intact(h)) left++;
+  return left;
+}
+
 TEST(Reclaim, ConcurrentGraphSurvivesTheBarrier) {
   using namespace stress;
+  stop = false, bad = 0;  // --gtest_repeat
+  for (auto &v : made) v.clear();
   std::vector<std::thread> ts;
-  for (unsigned i = 0; i < 4; i++) ts.emplace_back(mutator, 17 + i);
+  for (int i = 0; i < 4; i++) ts.emplace_back(mutator, i, 17 + i);
   std::thread collector([] {
     while (!stop.load()) {
       alaska_collect_cycles();
@@ -411,20 +458,14 @@ TEST(Reclaim, ConcurrentGraphSurvivesTheBarrier) {
   for (auto &t : ts) t.join();
   collector.join();
   EXPECT_EQ(bad.load(), 0);
-  for (int i = 0; i < kSlots; i++) {
-    void *h = slots[i];
-    if (!h) continue;
-    EXPECT_TRUE(intact(h));
-    void **w = words_of(h);
-    for (int k = 2; k < kWords; k++)
-      if (w[k]) EXPECT_TRUE(intact(w[k]));
-  }
-  for (int i = 0; i < kSlots; i++) put(i, nullptr);
-  for (int i = 0; i < 4; i++) {
+  check_and_drop_graph();
+  // Everything is garbage now: with exact counts it all goes, cycles included. A
+  // stale stack word may hold an object for a round, so give it a few.
+  for (int i = 0; i < 10 && graph_left() > 0; i++) {
     collect();
     reclaim();
   }
-  EXPECT_EQ(alaska_nullcount_map_size(), 0);
+  EXPECT_EQ(graph_left(), 0u);
 }
 
 #else

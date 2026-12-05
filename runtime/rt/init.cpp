@@ -18,6 +18,8 @@
 #include <rt/barrier.hpp>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <signal.h>
 #include <ck/queue.h>
 #include <alaska/util/RateCounter.hpp>
 #include "alaska/heaps/HeapPage.hpp"
@@ -33,9 +35,62 @@ struct CompilerRuntimeBarrierManager : public alaska::BarrierManager {
 
 static CompilerRuntimeBarrierManager the_barrier_manager;
 
+// Defined in barrier.cpp -- register the calling thread as a barrier participant (handler + stack
+// top + registry). Called on the main thread before the periodic barrier thread is created.
+extern "C" void alaska_barrier_register_self(void);
+
+// The periodic barrier thread only exists when some service does work inside the
+// stop-the-world barrier: refcount reclamation (also covers cycle collection,
+// which requires refcount) and/or Anchorage heap compaction. A pure noservice
+// build spawns no thread at all.
+#define ALASKA_BARRIER_THREAD_ENABLED (ALASKA_ENABLE_REFCOUNT || ALASKA_ENABLE_ANCHORAGE)
+
+#if ALASKA_BARRIER_THREAD_ENABLED
+#if ALASKA_ENABLE_REFCOUNT
+// The refcount runtime's stop-the-world step (rt/refcount.cpp), and the present
+// scan's arming for this thread's barriers (rt/barrier.cpp).
+namespace alaska {
+  size_t gc_in_barrier(alaska::ThreadCache &tc, bool collect, size_t *proven);
+}
+extern "C" void alaska_gc_present_scan_set(int on);
+#endif
+
+// One period of the barrier thread: every service's work in a single stop-the-world.
+static void barrier_tick(alaska::Runtime &rt, alaska::ThreadCache &tc, unsigned long tick) {
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+  // Have this barrier mark what stacks, registers and globals hold: the reclaim
+  // frees only zero-refcount handles not marked, and the collector roots them.
+  alaska_gc_present_scan_set(1);
+#endif
+  rt.with_barrier([&]() {
+#if ALASKA_ENABLE_REFCOUNT
+    // Drain every thread's deferred frees, and -- less often, as tracing is more
+    // expensive and only pays once candidates have accumulated -- collect cycles
+    // and free them, then reclaim zero-refcount handles.
+    alaska::gc_in_barrier(tc, /*collect=*/tick % 20 == 0, nullptr);
+#endif
+    // (Task 10: Anchorage compacts here, in the same stop-the-world.)
+  });
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+  alaska_gc_present_scan_set(0);
+#endif
+}
+
 static pthread_t barrier_thread;
+// Set once at process shutdown (from an atexit handler, which runs before
+// _dl_fini/destructors). The barrier thread must stop signalling/barriering
+// before any library teardown begins: otherwise it keeps firing SIGUSR2 at
+// threads that are already inside exit handlers, and the nested barrier handler
+// runs against half-torn-down state. Single writer, single reader.
+static volatile sig_atomic_t barrier_thread_should_stop = 0;
 static void *barrier_thread_func(void *) {
   bool in_marking_state = true;
+
+  // Make sure this thread owns a thread cache before it ever enters a barrier:
+  // lazily creating one needs locks that with_barrier already holds. The reclaim
+  // and the cycle collector free through it.
+  auto *tc = alaska::ThreadCache::current();
+  unsigned long tick = 0;
 
 
   // FILE *log = fopen("heaps.csv", "w");
@@ -43,7 +98,7 @@ static void *barrier_thread_func(void *) {
 
   auto boot_time = alaska::now_ms();
 
-  float toWait = 0.125;  // Seconds to wait before the first barrier.
+  float toWait = 0.050;  // Seconds between barriers.
   int iteration = 0;
 
 #if defined(ALASKA_SWAP_SUPPORT) && defined(ALASKA_FAULT_LOG)
@@ -53,11 +108,13 @@ static void *barrier_thread_func(void *) {
           "timestamp,total_objects,total_waiting_faults,total_bytes,bytes_waiting,pct_faults\n");
 #endif
 
-  while (1) {
+  while (!barrier_thread_should_stop) {
     auto &rt = alaska::Runtime::get();
     useconds_t sleep_time = (useconds_t)(toWait * 1000000);
     usleep(sleep_time);
+    if (barrier_thread_should_stop) break;
 
+    barrier_tick(rt, *tc, tick++);
     continue;
 
 #ifdef ALASKA_SWAP_SUPPORT
@@ -193,6 +250,17 @@ static void *barrier_thread_func(void *) {
 
   return NULL;
 }
+
+// Runs at the very start of normal process shutdown (atexit, before _dl_fini).
+// Quiesce the periodic barrier so no barrier / SIGUSR2 traffic overlaps library
+// teardown. The thread observes the flag on its next wakeup; if it happens to be
+// mid-barrier, the join below still completes because this thread can service
+// the in-flight SIGUSR2 (runtime state is still intact here).
+static void alaska_stop_barrier_thread(void) {
+  barrier_thread_should_stop = 1;
+  pthread_join(barrier_thread, NULL);
+}
+#endif  // ALASKA_BARRIER_THREAD_ENABLED
 
 
 #include <arpa/inet.h>
@@ -331,9 +399,30 @@ void __attribute__((constructor(102))) alaska_init(void) {
 #endif
   // Trigger the current() bootstrap swap now so the hot path skips init checks.
   alaska::ThreadCache::current();
+#if ALASKA_BARRIER_THREAD_ENABLED
   if (getenv("ALASKA_NO_BARRIER_THREAD") == nullptr) {
+    // Register THIS (main) thread as a barrier participant BEFORE the periodic barrier thread
+    // exists. Otherwise the first ticks can fire while the main thread's own registration
+    // constructor hasn't run yet, so the barrier waits for nobody and reclaims the running main
+    // thread's objects.
+    alaska_barrier_register_self();
     pthread_create(&barrier_thread, NULL, barrier_thread_func, NULL);
+    atexit(alaska_stop_barrier_thread);
+  } else {
+    // Nothing then reclaims on its own: say so (the program may call it by hand).
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    fprintf(stderr,
+        "alaska: ALASKA_NO_BARRIER_THREAD is set: zero-refcount handles and garbage cycles "
+        "are freed, and deferred frees drained, only by alaska_refcount_reclaim() and "
+        "alaska_collect_cycles(); unset it to have the barrier thread do it every 50 ms\n");
+#elif ALASKA_ENABLE_REFCOUNT
+    fprintf(stderr,
+        "alaska: ALASKA_NO_BARRIER_THREAD is set: deferred frees drain only when a queue "
+        "fills or by alaska_refcount_reclaim(); unset it to have the barrier thread drain "
+        "them every 50 ms\n");
+#endif
   }
+#endif
 
   char *port_env = getenv("ALASKA_CMD_PORT");
   if (port_env) {
