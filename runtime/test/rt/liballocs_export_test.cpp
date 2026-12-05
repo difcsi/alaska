@@ -392,8 +392,10 @@ __attribute__((noinline)) static void dead_cycle(volatile uintptr_t c[2], void *
   alaska_inc_refcount(x);
   alaska_inc_refcount(x), alaska_dec_refcount(x);
   alaska_inc_refcount(y), alaska_dec_refcount(y);
-  b[0] = alaska_translate(x), b[1] = alaska_translate(y);
-  c[0] = hide(x), c[1] = hide(y);
+  b[0] = alaska_translate(x);
+  b[1] = alaska_translate(y);
+  c[0] = hide(x);
+  c[1] = hide(y);
 }
 
 TEST_F(Liballocs, ManuallyPinnedCycleMemberIsARoot) {
