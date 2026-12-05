@@ -76,6 +76,7 @@ add_llvm_library(Alaska MODULE
 	passes/ArgPinElision.cpp
 	passes/Normalize.cpp
 	passes/Escape.cpp
+	passes/StackPromote.cpp
 	passes/TranslatePass.cpp
 	passes/Replacement.cpp
 	passes/Lower.cpp

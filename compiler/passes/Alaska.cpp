@@ -394,6 +394,7 @@ extern "C" LLVM_ATTRIBUTE_WEAK ::llvm::PassPluginLibraryInfo llvmGetPassPluginIn
                 return true;
               }
 
+              REGISTER("alaska-stack-promote", AlaskaStackPromotePass);
               REGISTER("alaska-escape", AlaskaEscapePass);
               if (name == "alaska-lower") {
                 MPM.addPass(AlaskaLowerPass());

@@ -83,25 +83,38 @@ static bool loadHintFile(const std::string &path, std::set<std::string> &out) {
 }
 
 // Functions whose bodies must never be touched: declarations, Alaska runtime
-// code (which would recurse if it allocated via halloc), and the allocator
-// entry points themselves.
+// code (which would recurse if it allocated via alaska_halloc), and the allocator
+// entry points themselves. A program function that merely shares an old runtime
+// name (halloc, hfree, ...) is ordinary code: only the alaska_* names are reserved.
 static bool skipFunction(const Function &F) {
   if (F.empty()) return true;
   StringRef n = F.getName();
-  if (n.startswith("alaska") || n.startswith("__alaska") ||
-      n.startswith("anchorage") || n.startswith("yukon") || n.startswith("llvm."))
+  if (n.starts_with("alaska") || n.starts_with("__alaska") ||
+      n.starts_with("anchorage") || n.starts_with("yukon") || n.starts_with("llvm."))
     return true;
-  if (F.getSection().startswith("$__ALASKA__")) return true;
-  if (n == "halloc" || n == "hcalloc" || n == "hrealloc" || n == "hfree" ||
-      n == "malloc" || n == "calloc" || n == "realloc" || n == "free" ||
-      n == "alaska_usable_size")
-    return true;
+  if (F.getSection().starts_with("$__ALASKA__")) return true;
+  if (n == "malloc" || n == "calloc" || n == "realloc" || n == "free") return true;
   return false;
 }
 
 // `EscapeInfo` and `analyzeEscape` live in <alaska/EscapeAnalysis.h>, shared with
 // AlaskaReplacementPass. StackPromote uses the default (allocator-unaware) mode,
 // so its behavior is unchanged by the extraction.
+
+// The runtime function `name`, which the program must not define itself (as
+// AlaskaReplacementPass refuses: getOrInsertFunction would hand back the
+// program's own global, and the promoted object would be allocated by it).
+static FunctionCallee runtimeFunction(Module &M, StringRef name, FunctionType *ty) {
+  if (auto *existing = M.getNamedValue(name)) {
+    auto *func = dyn_cast<Function>(existing);
+    if (func == nullptr || !func->isDeclaration()) {
+      errs() << "alaska: the program defines '" << name
+             << "', which is a runtime function name\n";
+      exit(EXIT_FAILURE);
+    }
+  }
+  return M.getOrInsertFunction(name, ty);
+}
 
 // Decide whether to free promoted objects at function exit, given the mode.
 // Default: free in promote-all mode (leak-free stack semantics), do not free in
@@ -140,9 +153,9 @@ PreservedAnalyses AlaskaStackPromotePass::run(Module &M, ModuleAnalysisManager &
   auto *i64Ty = Type::getInt64Ty(ctx);
   auto *voidTy = Type::getVoidTy(ctx);
   FunctionCallee hallocFn =
-      M.getOrInsertFunction("halloc", FunctionType::get(ptrTy, {i64Ty}, false));
+      runtimeFunction(M, "alaska_halloc", FunctionType::get(ptrTy, {i64Ty}, false));
   FunctionCallee hfreeFn =
-      M.getOrInsertFunction("hfree", FunctionType::get(voidTy, {ptrTy}, false));
+      runtimeFunction(M, "alaska_hfree", FunctionType::get(voidTy, {ptrTy}, false));
 
   const DataLayout &DL = M.getDataLayout();
   unsigned long promoted = 0;
