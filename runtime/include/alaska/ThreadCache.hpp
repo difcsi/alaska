@@ -17,6 +17,7 @@
 #include <alaska/LocalityPage.hpp>
 #include <alaska/alaska.hpp>
 #include <alaska/Localizer.hpp>
+#include <alaska/NoStop.h>
 #include "ck/lock.h"
 #include <ck/vec.h>
 
@@ -64,12 +65,16 @@ namespace alaska {
     // ALASKA_DEFER_RC. defer_inc is the ONLY ThreadCache method that does NOT take
     // this->lock: a single-producer append into a preallocated buffer, made safe against
     // the barrier by the stop-the-world rendezvous (its sole consumer, drain_inc, runs
-    // world-stopped and reads inc_log_head only after every mutator is parked). It returns
+    // world-stopped and reads inc_log_head only after every mutator is parked). The append is
+    // a no-stop region (NoStop.h): stopped between reading the head and publishing h + 1, it
+    // would re-publish the entries the drain just applied, once the drain had reset the head
+    // to 0. It returns
     // false (without appending) when the log is full/unallocated so the caller applies that
     // one increment eagerly -- correctness never depends on the buffer having room.
     // drain_inc DOES require this->lock (the barrier holds it via lock_all_thread_caches,
     // or the freeing thread holds its own before an inline dec-on-free bypass).
     bool defer_inc(alaska::Mapping *m) {
+      alaska::NoStopRegion ns;
       uint32_t h = inc_log_head;
       if (unlikely(inc_log == nullptr || h >= inc_log_cap)) {
 #if ALASKA_ENABLE_EVENT_COUNTERS
@@ -79,10 +84,7 @@ namespace alaska {
       }
       inc_log[h] = m;          // (1) write the slot, THEN
       inc_log_head = h + 1;    // (2) publish it. Plain stores: the stop-the-world barrier is
-                               // the only fence to the (sole) consumer drain_inc. If a barrier
-                               // signal lands between (1) and (2) this entry is just applied
-                               // next epoch; its target is register-live at the store, so the
-                               // conservative present-scan pins it this epoch (INV-LIVE).
+                               // the only fence to the (sole) consumer drain_inc.
 #if ALASKA_ENABLE_EVENT_COUNTERS
       alaska::events::rc_deferred_event();
 #endif

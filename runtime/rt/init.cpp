@@ -192,16 +192,23 @@ static void *barrier_thread_func(void *) {
 static void alaska_stop_barrier_thread(void) {
   barrier_thread_should_stop = 1;
   pthread_join(barrier_thread, NULL);
-#if ALASKA_ENABLE_REFCOUNT
+#if ALASKA_ENABLE_DEFER_RC
   // Final flush of the deferred-RC increment logs now that the periodic barrier is gone, so the
   // exit-time event dump / handle census reflect every increment -- otherwise the last <=1 epoch
   // of logged-but-undrained increments would undercount refcounts in deferred mode (skewing
-  // handles_nonzero_rc and incref). Best-effort: at process shutdown this thread is effectively
-  // alone (same reasoning as the quiesce above) and add_refcount is atomic. A no-op in eager
-  // mode (every inc_log is empty).
+  // handles_nonzero_rc and incref). In a barrier, like every drain: the other threads may still
+  // be running and appending to their logs, which an unstopped drain would race (dropping the
+  // entries appended after it read a head, which it then resets).
   auto &rt = alaska::Runtime::get();
-  for (auto *tcx : rt.tcs)
-    tcx->drain_inc();
+  bool drained = false;
+  rt.with_barrier([&]() {
+    for (auto *tcx : rt.tcs)
+      tcx->drain_inc();
+    drained = true;
+  }, /*force=*/true);
+  if (!drained)
+    fprintf(stderr, "alaska: could not stop the world at exit; the last deferred increments "
+                    "stay unapplied, so the exit-time counts are low\n");
 #endif
 }
 #endif  // ALASKA_BARRIER_THREAD_ENABLED
