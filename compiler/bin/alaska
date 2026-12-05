@@ -57,6 +57,12 @@ do
 				export ALASKA_COMPILER_TRACE=yes
 				shift
 				;;
+			# The DWARF version asked for is kept (a DWARF reader may know no
+			# other); the rest of -g* gives way to the -g3 below.
+			-gdwarf-*)
+				COLLECT_CLANG_ARGS+=("$1")
+				shift
+				;;
 			-g*)
 				shift
 				;;
