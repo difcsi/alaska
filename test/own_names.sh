@@ -9,7 +9,7 @@ set -uo pipefail
 PFX="$1"
 SRC="$2"
 WORK="$3"
-BC="$WORK/own_alaska_hfree.bc"
+BC="$WORK/own_alaska_hfree.in.bc"
 
 export PATH="$(realpath "$PFX/../llvm/bin" 2>/dev/null || echo /nonexistent):$PATH"
 clang -O1 -Xclang -disable-llvm-passes -c -emit-llvm "$SRC" -o "$BC" || exit 1
@@ -26,10 +26,22 @@ if ! grep -q "the program defines 'alaska_hfree', which is a runtime function na
   exit 1
 fi
 
-# The driver must stop there too, not link the untransformed program.
+# The driver must stop there too, for that reason, and leave no untransformed
+# program at the output path (make would take it as up to date).
 rm -f "$WORK/own_alaska_hfree"
-if "$PFX/bin/alaska" "$SRC" -o "$WORK/own_alaska_hfree" >/dev/null 2>&1; then
+OUT="$("$PFX/bin/alaska" "$SRC" -o "$WORK/own_alaska_hfree" 2>&1)"
+RC=$?
+if [ "$RC" -eq 0 ]; then
   echo "[own-names] FAIL: alaska succeeded on a program defining alaska_hfree"
+  exit 1
+fi
+if ! grep -q "the program defines 'alaska_hfree', which is a runtime function name" <<<"$OUT"; then
+  echo "$OUT"
+  echo "[own-names] FAIL: alaska failed without the runtime-name diagnostic"
+  exit 1
+fi
+if [ -e "$WORK/own_alaska_hfree" ]; then
+  echo "[own-names] FAIL: alaska left an untransformed program at the output path"
   exit 1
 fi
 echo "[own-names] PASS: alaska_hfree definition refused"
