@@ -25,6 +25,7 @@
 #include <rt/barrier.hpp>
 #include <alaska/core/Runtime.hpp>
 #include <alaska/core/ThreadRegistry.hpp>
+#include <alaska/handles/gc_bitmaps.hpp>
 #include <alaska/util/NoStop.hpp>
 
 #include <ck/lock.h>
@@ -171,6 +172,120 @@ static void record_handle(void* possible_handle, bool marked) {
   m->set_pinned(marked);
 }
 
+
+
+// --- Stackscan "present" scan during the barrier ------------------------------
+// The stackscan collector reclaims zero-refcount handles that are not on any
+// thread's stack. It reuses THIS barrier: while the world is stopped, each
+// participating thread conservatively scans its own [sp, stack_top) + saved
+// registers and marks every handle-looking word into the present bitmap (a safe
+// superset of its true stack roots -- never frees a live handle, and independent
+// of the precise `pinned` bit). The orchestrator marks its own stack and the
+// program's globals, then runs the reclaim (and the cycle collector, which takes
+// a present handle as a root) in the barrier callback. The scan runs inside the
+// existing barrier signal handler -- no extra signal, no extra rendezvous.
+//
+// dev-rc: armed per orchestrator (alaska_gc_present_scan_set arms the calling
+// thread), and begin() clears the bitmap under barrier_lock, so two threads that
+// both want a barrier cannot clear each other's marks.
+#if ALASKA_ENABLE_REFCOUNT
+static volatile int g_present_scan = 0;
+static thread_local bool present_scan_armed = false;
+
+// Mark one candidate word present iff it names a live (allocated, non-free)
+// handle. Async-signal-safe (is_live_handle does only lock-free loads + pointer
+// arithmetic, no allocation). dev-rc: a pointer to a mapping counts too: runtime
+// code (hfree, the store barriers) keeps the mapping and may drop the handle.
+static inline void scan_mark_present(void* word) {
+  alaska::Mapping* m;
+  auto& ht = alaska::Runtime::get().handle_table;
+  if (alaska::Mapping::could_be_aligned_handle(word)) {  // cheap early-out
+    m = alaska::Mapping::from_handle(word);
+  } else {
+    uintptr_t base = (uintptr_t)ht.get_base();
+    if ((uintptr_t)word - base >= ht.capacity() * alaska::HandleTable::map_granularity) return;
+    m = (alaska::Mapping*)word;
+  }
+  if (not ht.is_live_handle(m)) return;
+  alaska::gc::present_mark(m);
+}
+
+static void scan_conservative_present(void* lo, void* hi) {
+  if (!lo || !hi || lo >= hi) return;
+  for (void** p = (void**)lo; p < (void**)hi; ++p) {
+    scan_mark_present(*p);
+  }
+}
+
+static void scan_registers_present(ucontext_t* uc) {
+#if defined(__amd64__)
+  for (int i = 0; i < NGREG; i++) {
+    scan_mark_present((void*)uc->uc_mcontext.gregs[i]);
+  }
+#endif
+}
+
+// Called from the barrier signal handler on each participating thread when a
+// reclaim cycle is active: conservatively mark this thread's stack+register
+// handles present. `sp_lo` is the thread's stack pointer at the interrupt.
+static inline void present_scan_self(void* sp_lo, ucontext_t* uc) {
+  if (!g_present_scan) return;
+  void* sp_hi = alaska::thread_tracking::my_state.stack_top;
+  scan_conservative_present(sp_lo, sp_hi);
+  scan_registers_present(uc);
+}
+
+// The orchestrator's own stack, as the participants do theirs in the handler.
+// Callee-saved registers may hold a caller's handles: have them all spilled into
+// this frame, then scan from the bottom of it.
+__attribute__((noinline)) static void present_scan_own(void) {
+  void* sp_hi = alaska::thread_tracking::my_state.stack_top;
+  if (!sp_hi) return;
+  __builtin_unwind_init();
+  void* sp_lo = __builtin_alloca(2 * sizeof(void*));
+  scan_conservative_present(sp_lo, sp_hi);
+}
+
+// Arm (or disarm) the present scan for the barriers the calling thread runs.
+extern "C" void alaska_gc_present_scan_set(int on) { present_scan_armed = on != 0; }
+
+// The main executable's initialized data + BSS hold handle-typed C globals, which are GC roots
+// exactly like the stack and registers -- but nothing else scans them. A handle reachable ONLY
+// through a global (or a refcount-0 handle parked there, e.g. a long-lived root in a static) is
+// otherwise invisible to the present-set and reclaim_dead_handles frees it. Conservatively mark
+// every handle-looking word in [__data_start, _end) present, ONCE per barrier (globals are
+// shared, so the orchestrator does this rather than every participant -- unlike the per-thread
+// stack/register scan above). Linker-provided bounds for the main image; this does NOT cover
+// shared-library data segments (libalaska/libc globals are runtime-internal, not app roots).
+// Conservative, so any false positive only over-retains. Weak so an image without these
+// standard linker symbols still loads (they then resolve to 0 and the scan is skipped).
+extern "C" char __data_start[] __attribute__((weak));
+extern "C" char _end[] __attribute__((weak));
+extern "C" void alaska_gc_scan_globals_present(void) {
+  if (!g_present_scan) return;
+  void *lo = (void *)__data_start, *hi = (void *)_end;
+  if (lo == nullptr || hi == nullptr || lo >= hi) return;  // symbols absent/unresolved
+  scan_conservative_present(lo, hi);
+}
+
+// Open a barrier's present scan, if the orchestrator armed one: a clean bitmap
+// before any participant is signalled, then the orchestrator's own roots.
+static void present_scan_begin(void) {
+  if (!present_scan_armed) return;
+  alaska::gc::present_clear();
+  __atomic_store_n(&g_present_scan, 1, __ATOMIC_RELEASE);
+  present_scan_own();
+  alaska_gc_scan_globals_present();
+}
+
+static void present_scan_end(void) { __atomic_store_n(&g_present_scan, 0, __ATOMIC_RELEASE); }
+#else
+// No reclaim pass without reference counting: the barrier handler still calls
+// present_scan_self on every participating thread, so keep it as a no-op.
+static inline void present_scan_self(void*, ucontext_t*) {}
+static inline void present_scan_begin(void) {}
+static inline void present_scan_end(void) {}
+#endif  // ALASKA_ENABLE_REFCOUNT
 
 
 static bool might_be_handle(void* possible_handle) {
@@ -374,6 +489,9 @@ bool alaska::barrier::begin(void) {
   }
 
 
+  // Before anyone is signalled: participants mark present as they join.
+  present_scan_begin();
+
   // now, patch the threads!
   patchSignal();
   int retries = 0;
@@ -428,6 +546,7 @@ void alaska::barrier::end(void) {
   // alaska::barrier::get_pinned_handles(locked);  // TODO: slow!
   // Join the barrier to signal everyone we are done.
   participant_leave(true);
+  present_scan_end();
 
   // Unlock all the locks we took.
   alaska::thread_tracking::threads().unlock_thread_creation();
@@ -504,6 +623,17 @@ static void alaska_barrier_signal_handler(int sig, siginfo_t* info, void* ptr) {
 
   invalid_state_abort = false;
 
+#if defined(__amd64__)
+  // Stackscan: conservatively mark this thread's stack+register handles present
+  // (before joining, so all marks are committed before the reclaim callback runs).
+  // x86-64 SysV red zone: a leaf function may keep live values -- including
+  // handles -- in the 128 bytes BELOW RSP without moving RSP, and the kernel
+  // preserves the interrupted thread's red zone across signal delivery, so the
+  // scan starts below it. Within the mapped stack, so this never faults.
+  static constexpr long kRedZone = 128;
+  present_scan_self((char*)ucontext->uc_mcontext.gregs[REG_RSP] - kRedZone, ucontext);
+#endif
+
   // Simply join the barrier, then leave immediately. This
   // will deal with all the synchronization that needs done.
   participant_join(false);
@@ -519,7 +649,26 @@ static void alaska_barrier_signal_handler(int sig, siginfo_t* info, void* ptr) {
 
 
 
+// Record this thread's stack top (highest address) once, at join, so the barrier
+// can conservatively scan the thread's stack. Safe to call from the initial
+// (non-signal) join; guarded so the repeated calls via clear_pending_signals
+// (which run inside the signal handler) are no-ops and never do the /proc-reading
+// pthread_getattr_np from signal context.
+static void record_stack_top(void) {
+  if (alaska::thread_tracking::my_state.stack_top) return;
+  pthread_attr_t attr;
+  if (pthread_getattr_np(pthread_self(), &attr) != 0) return;
+  void* addr = nullptr;
+  size_t size = 0;
+  if (pthread_attr_getstack(&attr, &addr, &size) == 0 && addr) {
+    alaska::thread_tracking::my_state.stack_top = (char*)addr + size;
+  }
+  pthread_attr_destroy(&attr);
+}
+
 static void setup_signal_handlers(void) {
+  record_stack_top();
+
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
 
