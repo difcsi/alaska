@@ -21,6 +21,11 @@
 // deterministically targets the runtime's reclamation path, and each thread
 // scrubs its own stack after producing so the conservative present-scan does not
 // pin a stale handle word and leave a residual.
+//
+// Each thread keeps one reference to every handle it made until main has counted
+// them: a counted handle cannot be reclaimed, so the count is exact, whenever the
+// periodic barrier runs. Only then do the threads drop the references. The
+// handles are kept complemented, so no scan takes them for roots.
 
 #include <alaska.h>
 #include <stdio.h>
@@ -48,28 +53,39 @@ int main(void) {
 #define DEADLINE_MS 10000
 #define POLL_MS 20
 
-// main + every worker meet here once all garbage is produced, and again once main
-// has finished verifying reclamation. Between the two rendezvous the workers are
-// blocked on the second barrier (a futex), i.e. alive but off-CPU, forcing the
-// collector to stop them via signal to complete its world-stop.
+// main + every worker meet here once all handles are made and referenced, once
+// main has counted them, once the references are dropped, and once main has
+// finished verifying reclamation. Between the last two rendezvous the workers are
+// blocked on a barrier (a futex), i.e. alive but off-CPU, forcing the collector
+// to stop them via signal to complete its world-stop.
 static pthread_barrier_t produced;
+static pthread_barrier_t counted;
+static pthread_barrier_t dropped;
 static pthread_barrier_t verified;
 
-// Allocate HANDLES_PER_THREAD handles and drop each one's single reference, in a
-// noinline frame that returns nothing: the handle values live only here, so after
-// it returns they are on no live stack slot or callee-saved register.
-__attribute__((noinline)) static void produce_garbage(void) {
+// Every handle, complemented: a global the present scan reads, so never as itself.
+static uintptr_t hidden[NUM_THREADS][HANDLES_PER_THREAD];
+
+// Allocate HANDLES_PER_THREAD handles and take one reference to each (refcount
+// 1: not collectable), in a noinline frame that returns nothing: the handle
+// values live only here, so after it returns they are on no live stack slot or
+// callee-saved register.
+__attribute__((noinline)) static void produce(int t) {
   for (int i = 0; i < HANDLES_PER_THREAD; i++) {
     void *obj = alaska_halloc(OBJ_SIZE);
     if (obj == NULL) {
       fprintf(stderr, "[refcount_collect_mt] halloc failed\n");
       exit(1);
     }
-    // Reference taken (refcount 1, leaves the nullcount map) then released
-    // (refcount 0, re-enters it as collectable garbage).
     alaska_inc_refcount(obj);
-    alaska_dec_refcount(obj);
+    hidden[t][i] = ~(uintptr_t)obj;
   }
+}
+
+// Drop each reference (refcount 0: the handle enters the nullcount map as
+// collectable garbage).
+__attribute__((noinline)) static void drop(int t) {
+  for (int i = 0; i < HANDLES_PER_THREAD; i++) alaska_dec_refcount((void *)~hidden[t][i]);
 }
 
 // Overwrite this thread's stack region used by produce_garbage with non-handle
@@ -81,17 +97,41 @@ __attribute__((noinline)) static void scrub_stack(void) {
 }
 
 static void *worker(void *arg) {
-  (void)arg;
-  produce_garbage();
+  int t = (int)(intptr_t)arg;
+  produce(t);
   // Apply this thread's deferred increments (the -defer preset), as counting the
-  // set does, so its garbage is on the set before main counts it. Then scrub.
+  // set does, so main reads whole counts. Then scrub.
+  (void)alaska_nullcount_map_size();
+  scrub_stack();
+  pthread_barrier_wait(&produced);
+  pthread_barrier_wait(&counted);
+  drop(t);
   (void)alaska_nullcount_map_size();
   scrub_stack();
   // Announce "my garbage is published" and then park, staying alive (and thus a
   // mandatory participant in every collection barrier) until main has verified.
-  pthread_barrier_wait(&produced);
+  pthread_barrier_wait(&dropped);
   pthread_barrier_wait(&verified);
   return NULL;
+}
+
+// How many of the handles are live with exactly one reference.
+__attribute__((noinline)) static int count_referenced(void) {
+  int n = 0;
+  for (int t = 0; t < NUM_THREADS; t++)
+    for (int i = 0; i < HANDLES_PER_THREAD; i++) {
+      void *h = (void *)~hidden[t][i];
+      n += alaska_is_live_handle(h) && alaska_get_refcount(h) == 1;
+    }
+  return n;
+}
+
+// How many of the handles are still live.
+__attribute__((noinline)) static int count_live(void) {
+  int n = 0;
+  for (int t = 0; t < NUM_THREADS; t++)
+    for (int i = 0; i < HANDLES_PER_THREAD; i++) n += alaska_is_live_handle((void *)~hidden[t][i]);
+  return n;
 }
 
 static unsigned long now_ms(void) { return alaska_timestamp() / 1000000UL; }
@@ -102,51 +142,61 @@ int main(void) {
       NUM_THREADS, HANDLES_PER_THREAD, baseline);
 
   pthread_barrier_init(&produced, NULL, NUM_THREADS + 1);
+  pthread_barrier_init(&counted, NULL, NUM_THREADS + 1);
+  pthread_barrier_init(&dropped, NULL, NUM_THREADS + 1);
   pthread_barrier_init(&verified, NULL, NUM_THREADS + 1);
 
   pthread_t threads[NUM_THREADS];
   for (int i = 0; i < NUM_THREADS; i++) {
-    if (pthread_create(&threads[i], NULL, worker, NULL) != 0) {
+    if (pthread_create(&threads[i], NULL, worker, (void *)(intptr_t)i) != 0) {
       fprintf(stderr, "[refcount_collect_mt] pthread_create failed\n");
       return 1;
     }
   }
 
-  // Wait until all workers have produced and dropped their references. They are
-  // now blocked on `verified`, alive, holding no live reference to their garbage.
+  // Wait until all workers have produced their handles, each referenced once:
+  // none can be reclaimed yet, so the count is exact. It must be all of them, or
+  // the drain below would pass vacuously.
   pthread_barrier_wait(&produced);
-
-  int after = alaska_nullcount_map_size();
-  printf("[refcount_collect_mt] all threads produced; nullcount = %d\n", after);
-
-  // Sanity: the garbage must actually have entered the collectable set, or the
-  // drain below would pass vacuously. The collector may already have reclaimed
-  // some across threads, so require only a clear majority.
-  if (after < baseline + TOTAL_HANDLES / 2) {
+  int referenced = count_referenced();
+  scrub_stack();
+  printf("[refcount_collect_mt] all threads produced; referenced = %d\n", referenced);
+  if (referenced != TOTAL_HANDLES) {
     fprintf(stderr,
-        "[refcount_collect_mt] FAIL: expected ~%d dead handles across threads, "
-        "only saw %d.\n",
-        TOTAL_HANDLES, after - baseline);
+        "[refcount_collect_mt] FAIL: expected %d referenced handles across threads, "
+        "saw %d.\n",
+        TOTAL_HANDLES, referenced);
     return 1;
   }
+
+  // Now the workers drop their references, and park on `verified`, alive,
+  // holding no live reference to their garbage.
+  pthread_barrier_wait(&counted);
+  pthread_barrier_wait(&dropped);
+  int after = alaska_nullcount_map_size();
 
   // Wait for the background collector to drain the map back to baseline. Every
   // collection here must stop main + all %d parked workers. We never force a
   // barrier and never hfree -- reclamation is entirely the runtime's doing.
   unsigned long start = now_ms();
   int size = after;
-  while (size > baseline && (now_ms() - start) < DEADLINE_MS) {
+  int live = count_live();
+  scrub_stack();
+  while ((size > baseline || live > 0) && (now_ms() - start) < DEADLINE_MS) {
     usleep(POLL_MS * 1000);
     size = alaska_nullcount_map_size();
+    live = count_live();
+    scrub_stack();
   }
   unsigned long elapsed = now_ms() - start;
 
   int rc = 0;
-  if (size > baseline) {
+  if (size > baseline || live > 0) {
     fprintf(stderr,
         "[refcount_collect_mt] FAIL: %d unreferenced handle(s) still uncollected "
-        "after %lums with %d live threads -- collector did not reclaim in time.\n",
-        size - baseline, elapsed, NUM_THREADS);
+        "(%d left on the nullcount map) after %lums with %d live threads -- collector "
+        "did not reclaim in time.\n",
+        live, size - baseline, elapsed, NUM_THREADS);
     rc = 1;
   } else {
     printf("[refcount_collect_mt] PASS: all %d handles from %d threads reclaimed "
@@ -159,6 +209,8 @@ int main(void) {
   for (int i = 0; i < NUM_THREADS; i++) pthread_join(threads[i], NULL);
 
   pthread_barrier_destroy(&produced);
+  pthread_barrier_destroy(&counted);
+  pthread_barrier_destroy(&dropped);
   pthread_barrier_destroy(&verified);
   return rc;
 }
