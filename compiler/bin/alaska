@@ -160,9 +160,18 @@ do
 				OPT_ARGS+=("$1")
 				shift
 				;;
-			-l*|-L*)
+			-l*|-L*|-Wl,*)
 				COLLECT_CLANG_ARGS+=("$1")
 				LINK_FLAGS+=("$1")
+				shift
+				;;
+			# An object without bitcode (one gcc compiled) is not in what
+			# get-bc reads back, so it goes to the final link as it is.
+			*.o|*.os)
+				COLLECT_CLANG_ARGS+=("$1")
+				if [ -f "$1" ] && ! readelf -S "$1" 2>/dev/null | grep -q '\.llvm_bc'; then
+					LINK_FLAGS+=("$1")
+				fi
 				shift
 				;;
 			*)
