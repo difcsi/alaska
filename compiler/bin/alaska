@@ -21,6 +21,7 @@ export LD_LIBRARY_PATH=$PFX/lib:$LD_LIBRARY_PATH:/lib64:/lib
 OUTFILE="a.out"
 KEEP="false"
 BASELINE="false"
+PLAIN="false"
 COLLECT_CLANG_ARGS=() INPUTS=() OPT_ARGS=()
 LINK_FLAGS=()
 OBJECT_TARGET=
@@ -103,9 +104,12 @@ do
 			-dump*)
 				exec "$CLANG" "$1"
 				;;
-			# Preprocess-only (-E). Must NOT run the bitcode/link pipeline.
-			-E)
-				phase="preprocess"
+			# Preprocess-only (-E), and the other outputs that are no object or
+			# program: assembly (-S), a dependency list (-M, -MM), nothing
+			# (-fsyntax-only). Must NOT run the bitcode/link pipeline; plain clang
+			# makes them, whatever else (-c) is asked and in whichever order.
+			-E|-S|-M|-MM|-fsyntax-only)
+				PLAIN="true"
 				COLLECT_CLANG_ARGS+=("$1")
 				shift
 				;;
@@ -200,13 +204,6 @@ do
 				phase="compile"
 				shift
 				;;
-			-E)
-				# Preprocess-only. Keep the flag so clang emits preprocessed
-				# text; the dispatch below skips the bitcode pipeline for it.
-				phase="preprocess"
-				COLLECT_CLANG_ARGS+=("$1")
-				shift
-				;;
 
 			--alaska-*)
 				OPT_ARGS+=("$1")
@@ -285,7 +282,9 @@ do
     esac
 done
 
-COLLECT_CLANG_ARGS+=(-Xclang -disable-O0-optnone -fno-slp-vectorize -fno-discard-value-names)
+[ "$PLAIN" == "true" ] && phase="plain"
+# Only for the bitcode the pipeline below transforms.
+BC_FLAGS=(-Xclang -disable-O0-optnone -fno-slp-vectorize -fno-discard-value-names)
 COLLECT_CLANG_ARGS+=(-gdwarf-4)
 # COLLECT_CLANG_ARGS+=("$OPT ")
 
@@ -304,9 +303,9 @@ while IFS= read -r flag; do
 	ALASKA_CFG_FLAGS+=("$flag")
 done < <(alaska-config --cflags --ldflags)
 
-if [ "$phase" = "preprocess" ]; then
-	# Preprocess only: plain clang -E with alaska's cflags (no ldflags / no
-	# bitcode pipeline). Used when a driver-wrapper (cilly/allocscc) drives us.
+if [ "$phase" = "plain" ]; then
+	# Plain clang with alaska's cflags (no ldflags / no bitcode pipeline): -E
+	# (cilly/allocscc ask for it), -S, -M, -MM, -fsyntax-only.
 	$CLANG -Wno-unused-command-line-argument "-I${PFX}/include" "${COLLECT_CLANG_ARGS[@]}" $(alaska-config --cflags)
 	exit $?
 elif [ "$phase" = "reloc" ]; then
@@ -317,7 +316,7 @@ elif [ "$phase" = "reloc" ]; then
 	$CLANG -no-pie -Wno-unused-command-line-argument "${COLLECT_CLANG_ARGS[@]}" ${LDFLAGS}
 	exit $?
 elif [ "$phase" = "compile" ]; then
-	$GCLANG -O1 -Xclang -disable-llvm-passes -Wno-unused-command-line-argument "-I${PFX}/include" -c "${COLLECT_CLANG_ARGS[@]}" "${ALASKA_CFG_FLAGS[@]}"
+	$GCLANG -O1 -Xclang -disable-llvm-passes -Wno-unused-command-line-argument "-I${PFX}/include" -c "${COLLECT_CLANG_ARGS[@]}" "${BC_FLAGS[@]}" "${ALASKA_CFG_FLAGS[@]}"
 	exit
 else
 
@@ -328,7 +327,7 @@ else
 
 	# If the program is being linked, link it as the user requests, then
 	# use get-bc to run our pass on it behind the scenes :)
-	$GCLANG -O1 -Xclang -disable-llvm-passes -Wno-unused-command-line-argument "-I${PFX}/include" "${COLLECT_CLANG_ARGS[@]}" "${ALASKA_CFG_FLAGS[@]}" ${LDFLAGS}
+	$GCLANG -O1 -Xclang -disable-llvm-passes -Wno-unused-command-line-argument "-I${PFX}/include" "${COLLECT_CLANG_ARGS[@]}" "${BC_FLAGS[@]}" "${ALASKA_CFG_FLAGS[@]}" ${LDFLAGS}
 
 	get-bc "$OUTFILE" >/dev/null
 	TMPFILE="${OUTFILE}.bc"
