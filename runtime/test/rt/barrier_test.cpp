@@ -7,6 +7,11 @@
 #include <errno.h>
 #include <atomic>
 #include <string>
+#include <chrono>
+#include <unwind.h>
+#include <vector>
+#include <dlfcn.h>
+#include <execinfo.h>
 #include <thread>
 
 // The stop-the-world itself, as the refcount runtime's barriers drive it.
@@ -80,6 +85,78 @@ TEST(Barrier, ABlockingReadSurvivesTheBarrier) {
   EXPECT_EQ(got.load(), 1) << "errno " << err.load();
   close(fds[0]);
   close(fds[1]);
+}
+
+// Threads that load and unload libraries, walk their stacks and unwind -- all of
+// which take the dynamic loader's lock -- while they allocate and the barrier
+// stops them wherever they are. Nothing in a barrier may need that lock (main-rc
+// hung in libunwind there). ALASKA_STRESS_SECONDS sets the length (default 2).
+TEST(Barrier, LoaderLockUsersDoNotHangIt) {
+  const char *env = getenv("ALASKA_STRESS_SECONDS");
+  double seconds = env ? atof(env) : 2.0;
+  auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+  static const char *libs[] = {"libz.so.1", "libbz2.so.1", "libexpat.so.1", "libffi.so.8"};
+  std::atomic<bool> stop{false};
+  std::atomic<long> ops{0};
+  testing::internal::CaptureStderr();
+  std::vector<std::thread> ts;
+  for (int id = 0; id < 8; id++) {
+    ts.emplace_back([&, id] {
+      unsigned seed = 7 + id;
+      while (!stop.load(std::memory_order_relaxed)) {
+        seed = seed * 1103515245 + 12345;
+        switch ((seed >> 16) % 4) {
+          case 0: {
+            void *lib = dlopen(libs[(seed >> 8) % 4], RTLD_NOW | RTLD_LOCAL);
+            if (lib) {
+              dlsym(lib, "nonexistent_symbol");
+              dlclose(lib);
+            }
+            break;
+          }
+          case 1: {
+            void *frames[64];
+            backtrace(frames, 64);
+            break;
+          }
+          case 2: {
+            // What a C++ throw's search phase does (the tests build without
+            // exceptions): walk the frames through the unwinder's FDE lookup.
+            int frames = 0;
+            _Unwind_Backtrace([](struct _Unwind_Context *, void *n) {
+              ++*(int *)n;
+              return _URC_NO_REASON;
+            }, &frames);
+            break;
+          }
+          default: {
+            void *h[16];
+            for (auto &x : h) {
+              x = alaska_halloc(32);
+              alaska_inc_refcount(x);
+            }
+            for (auto &x : h) {
+              alaska_dec_refcount(x);
+              alaska_hfree(x);
+            }
+          }
+        }
+        ops++;
+      }
+    });
+  }
+  long barriers = 0;
+  while (std::chrono::steady_clock::now() < end) {
+    alaska_refcount_reclaim();
+    barriers++;
+  }
+  stop = true;
+  for (auto &t : ts) t.join();
+  std::string err = testing::internal::GetCapturedStderr();
+  EXPECT_EQ(err.find("did nothing"), std::string::npos) << err;
+  EXPECT_EQ(err.find("barrier failed"), std::string::npos) << err;
+  EXPECT_GT(barriers, 10);
+  fprintf(stderr, "%ld barriers, %ld operations\n", barriers, ops.load());
 }
 
 #endif
