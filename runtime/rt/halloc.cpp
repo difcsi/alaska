@@ -278,6 +278,8 @@ size_t alaska_usable_size(void *ptr) {
   return get_tc()->get_size(ptr);
 }
 
+int alaska_is_handle(void *ptr) { return alaska::Mapping::is_handle(ptr); }
+
 
 
 
