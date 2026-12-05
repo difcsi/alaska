@@ -69,10 +69,10 @@ namespace alaska {
 
   // A "child" is any word in the object that decodes to a live handle. This is
   // deliberately the same conservative scan the localizer uses (walk_structure):
-  // a word that merely looks like a handle is treated as one. Because the
-  // algorithm only ever *trial* decrements and then restores live nodes, a false
-  // edge can at worst keep real garbage alive -- it can never free a live
-  // object whose refcount is accurate.
+  // a word that merely looks like a handle is treated as one. Sound only if every
+  // handle-shaped word in a handle slot is a counted reference (slots are zeroed,
+  // stores and copies go through the barriers): a white member's trial decrements
+  // are never restored, so a false edge from garbage undercounts its target for good.
   void CycleCollector::visit_children(
       alaska::ThreadCache &tc, alaska::Mapping *m, ck::vec<alaska::Mapping *> &out) {
     if (m == nullptr || m->is_free()) return;
@@ -281,9 +281,8 @@ namespace alaska {
       }
     }
 
-    // Hand the reclaimed handles to the stackscan reclaim path. reclaim() takes the
-    // (separate) nullcount lock; we are still inside the barrier, so the world
-    // remains stopped and this is safe.
+    // Hand the proven members to the zero-refcount set (lock-free bitmap) for the
+    // stackscan reclaim to free. Nothing is freed here.
     size_t freed = 0;
     for (auto *s : to_free) {
       reclaim(tc, s);
