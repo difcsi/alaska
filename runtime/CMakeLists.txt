@@ -380,6 +380,14 @@ if (ALASKA_ENABLE_TESTING)
     endif()
     target_link_options(alaska_rt_test PRIVATE -Wl,--disable-new-dtags)
     gtest_discover_tests(alaska_rt_test)
+    # The reuse cache stashes only on a synchronous free: its liballocs tests run
+    # again with the deferred free off (they skip without it).
+    if(ALASKA_ENABLE_REUSE_CACHE)
+      add_test(NAME LiballocsReuse.SynchronousFree
+        COMMAND alaska_rt_test --gtest_filter=LiballocsReuse.*)
+      set_tests_properties(LiballocsReuse.SynchronousFree
+        PROPERTIES ENVIRONMENT ALASKA_NO_FREE_DEC_DEFER=1)
+    endif()
   endif()
 
 endif(ALASKA_ENABLE_TESTING)
