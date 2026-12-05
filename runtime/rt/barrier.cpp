@@ -269,10 +269,14 @@ static inline void hold_page(uintptr_t a) {
 static void holds_begin(void) {
   if (!kBarrierHolds) return;
   if (g_page_holds == nullptr) {
+    // From the page boundary at or below the heap's start: the heap's pages sit
+    // on page_size boundaries, but mmap gave its start only a 4 KiB one, and a
+    // bit per page must not straddle two pages.
     auto& heap = alaska::Runtime::get().heap;
-    g_heap_lo = (uintptr_t)heap.base_pointer();
-    g_heap_size = heap.size();
-    g_page_hold_words = ((g_heap_size >> alaska::page_shift_factor) + 63) / 64;
+    uintptr_t start = (uintptr_t)heap.base_pointer();
+    g_heap_lo = start & ~(uintptr_t)(alaska::page_size - 1);
+    g_heap_size = start + heap.size() - g_heap_lo;
+    g_page_hold_words = ((g_heap_size >> alaska::page_shift_factor) + 1 + 63) / 64;
     void* mem = mmap(nullptr, g_page_hold_words * sizeof(uint64_t), PROT_READ | PROT_WRITE,
         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     ALASKA_ASSERT(mem != MAP_FAILED, "failed to map the barrier's page holds");
