@@ -216,6 +216,9 @@ void *hrealloc(void *handle, size_t new_size) {
 
 
 
+// Set by the in-barrier reclaim around its hfree calls (see alaska_hfree_now).
+thread_local bool alaska_hfree_in_barrier = false;
+
 // The genuine backing free. liballocs does NOT interpose this symbol, so the
 // lifetime-policy machinery (and internal runtime callers like hrealloc and the
 // in-barrier reclaim's passthrough) use it to actually reclaim a handle.
@@ -225,6 +228,16 @@ void alaska_hfree_now(void *ptr) {
 #endif
   // no-op if NULL is passed
   if (unlikely(ptr == NULL)) return;
+
+  // Called back by the in-barrier reclaim (rt/refcount.cpp), which has already told
+  // liballocs. This thread holds every tc lock, so free inline on the raw tc.
+  if (unlikely(alaska_hfree_in_barrier)) {
+#if ALASKA_ENABLE_REFCOUNT
+    alaska_hfree_dec_children(ptr);
+#endif
+    get_tc_r()->hfree(ptr);
+    return;
+  }
 
 #if ALASKA_ENABLE_EVENT_COUNTERS
   // Program-initiated free. The GC reclaim path frees via tc.hfree directly (not
