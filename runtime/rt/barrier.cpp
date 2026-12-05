@@ -282,6 +282,7 @@ static void scan_registers_present(ucontext_t* uc) {
 // handles present. `sp_lo` is the thread's stack pointer at the interrupt.
 static inline void present_scan_self(void* sp_lo, ucontext_t* uc) {
   if (!g_present_scan) return;
+  if (alaska::thread_tracking::my_state.holds_no_roots) return;
   void* sp_hi = alaska::thread_tracking::my_state.stack_top;
   scan_conservative_present(sp_lo, sp_hi);
   scan_registers_present(uc);
@@ -291,6 +292,7 @@ static inline void present_scan_self(void* sp_lo, ucontext_t* uc) {
 // Callee-saved registers may hold a caller's handles: have them all spilled into
 // this frame, then scan from the bottom of it.
 __attribute__((noinline)) static void present_scan_own(void) {
+  if (alaska::thread_tracking::my_state.holds_no_roots) return;
   void* sp_hi = alaska::thread_tracking::my_state.stack_top;
   if (!sp_hi) return;
   __builtin_unwind_init();
@@ -763,6 +765,11 @@ static void clear_pending_signals(void) {
 
 
 
+
+// The calling thread runs only the runtime (the barrier thread): what its stack
+// holds -- dead words of the last GC step, Mapping pointers among them -- is no
+// root, and scanned it would keep garbage a barrier longer.
+void alaska::barrier::holds_no_roots(void) { alaska::thread_tracking::my_state.holds_no_roots = true; }
 
 // Register the CALLING thread as a barrier participant NOW (install its signal handler, record its
 // stack top, add it to the registry). alaska_init calls this on the main thread BEFORE creating the
