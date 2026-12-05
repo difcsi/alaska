@@ -188,7 +188,9 @@ __attribute__((noinline)) static void garbage_cycles(volatile uintptr_t out[3]) 
   store(b, 0, a);
   store(s, 1, s);
   for (void *h : {a, b, s}) make_candidate(h);
-  out[0] = hide(a), out[1] = hide(b), out[2] = hide(s);
+  out[0] = hide(a);
+  out[1] = hide(b);
+  out[2] = hide(s);
 }
 
 // (e)
@@ -245,7 +247,8 @@ __attribute__((noinline)) static void cycle_holding(void *live, volatile uintptr
   store(b, 1, live);
   make_candidate(a);
   make_candidate(b);
-  out[0] = hide(a), out[1] = hide(b);
+  out[0] = hide(a);
+  out[1] = hide(b);
 }
 
 // (g) The collector already took a garbage member's edge to a live object: freeing
@@ -320,7 +323,8 @@ TEST(Reclaim, AnotherThreadsDeferredFreesDrainBeforeTheCollection) {
     store(b, 0, a);
     alaska_inc_refcount(b);
     alaska_dec_refcount(b);
-    ha = hide(a), hb = hide(b);
+    ha = hide(a);
+    hb = hide(b);
     alaska_hfree(a);
     a = b = nullptr;
     CLEAR_SAVED_REGS();
