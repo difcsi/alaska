@@ -123,6 +123,8 @@ static bool barrier_tick(alaska::Runtime &rt, alaska::ThreadCache &tc, unsigned 
 }
 
 static pthread_t barrier_thread;
+// The barrier thread's current wait between barriers, for alaska_barrier_period_ms.
+static unsigned long barrier_period_ms = 0;
 // Set once at process shutdown (from an atexit handler, which runs before
 // _dl_fini/destructors). The barrier thread must stop signalling/barriering
 // before any library teardown begins: otherwise it keeps firing SIGUSR2 at
@@ -150,6 +152,7 @@ static void *barrier_thread_func(void *) {
   // to a second: after one, wait twice as long, up to kMaxWait, until one runs.
   static constexpr float kWait = 0.050, kMaxWait = 6.4;
   float toWait = kWait;
+  barrier_period_ms = 50;
   int iteration = 0;
 
 #if defined(ALASKA_SWAP_SUPPORT) && defined(ALASKA_FAULT_LOG)
@@ -172,6 +175,7 @@ static void *barrier_thread_func(void *) {
       toWait = kWait;
     else if (toWait < kMaxWait)
       toWait *= 2;
+    __atomic_store_n(&barrier_period_ms, (unsigned long)(toWait * 1000 + 0.5), __ATOMIC_RELAXED);
     continue;
 
 #ifdef ALASKA_SWAP_SUPPORT
@@ -332,6 +336,14 @@ static void alaska_stop_barrier_thread(void) {
 #endif
 }
 #endif  // ALASKA_BARRIER_THREAD_ENABLED
+
+extern "C" unsigned long alaska_barrier_period_ms(void) {
+#if ALASKA_BARRIER_THREAD_ENABLED
+  return __atomic_load_n(&barrier_period_ms, __ATOMIC_RELAXED);
+#else
+  return 0;
+#endif
+}
 
 
 #include <arpa/inet.h>

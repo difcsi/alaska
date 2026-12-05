@@ -248,3 +248,81 @@ TEST(Barrier, NoThreadIsStoppedHoldingTheHugeAllocatorsLock) {
   EXPECT_GT(ran, 0);
   for (auto *m : maps) alaska_hfree(m);
 }
+
+// While a thread does not stop, every barrier fails and parks the others for up
+// to a second: the barrier thread waits longer and longer between tries, and
+// back to 50 ms once the thread answers. A failure prints nothing on stdout.
+static unsigned long wait_for_period(bool (*ok)(unsigned long), int seconds) {
+  auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+  unsigned long p = alaska_barrier_period_ms();
+  while (!ok(p) && std::chrono::steady_clock::now() < give_up) {
+    usleep(10 * 1000);
+    p = alaska_barrier_period_ms();
+  }
+  return p;
+}
+
+TEST(Barrier, TheBarrierThreadBacksOffWhileAThreadDoesNotStop) {
+  if (alaska_barrier_period_ms() == 0) GTEST_SKIP() << "no barrier thread";
+  ASSERT_EQ(wait_for_period([](unsigned long p) { return p == 50; }, 10), 50ul);
+  std::atomic<int> step{0};
+  std::thread t([&] {
+    sigset_t usr2;
+    sigemptyset(&usr2);
+    sigaddset(&usr2, SIGUSR2);
+    pthread_sigmask(SIG_BLOCK, &usr2, nullptr);
+    step = 1;
+    while (step != 2) sched_yield();
+    pthread_sigmask(SIG_UNBLOCK, &usr2, nullptr);
+    step = 3;
+    while (step != 4) sched_yield();
+  });
+  while (step != 1) sched_yield();
+  testing::internal::CaptureStderr();
+  testing::internal::CaptureStdout();
+  // Two failed barriers: 100 ms, then 200 ms.
+  EXPECT_GE(wait_for_period([](unsigned long p) { return p >= 200; }, 10), 200ul);
+  step = 2;
+  while (step != 3) sched_yield();
+  EXPECT_EQ(wait_for_period([](unsigned long p) { return p == 50; }, 10), 50ul);
+  std::string out = testing::internal::GetCapturedStdout();
+  testing::internal::GetCapturedStderr();
+  EXPECT_EQ(out.find("Barrier failed"), std::string::npos) << out;
+  step = 4;
+  t.join();
+}
+
+#if ALASKA_ENABLE_DEFER_RC
+// The increments logged since the last barrier are applied at exit, in one more
+// barrier. If a thread does not stop, that barrier fails, and exit says so, once.
+// The exit is a child's: this test runs itself with ALASKA_TEST_EXIT_CHILD set.
+TEST(Barrier, ExitSaysSoWhenItsLastDrainIsDeclined) {
+  if (getenv("ALASKA_TEST_EXIT_CHILD")) {
+    std::thread([] {
+      sigset_t usr2;
+      sigemptyset(&usr2);
+      sigaddset(&usr2, SIGUSR2);
+      pthread_sigmask(SIG_BLOCK, &usr2, nullptr);
+      while (true) pause();
+    }).detach();
+    usleep(10 * 1000);
+    exit(0);
+  }
+  char self[4096];
+  ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
+  ASSERT_GT(n, 0);
+  self[n] = '\0';
+  std::string cmd = std::string("ALASKA_TEST_EXIT_CHILD=1 '") + self +
+                    "' --gtest_filter=Barrier.ExitSaysSoWhenItsLastDrainIsDeclined 2>&1";
+  FILE *p = popen(cmd.c_str(), "r");
+  ASSERT_NE(p, nullptr);
+  std::string out;
+  char buf[512];
+  while (fgets(buf, sizeof(buf), p)) out += buf;
+  EXPECT_EQ(pclose(p), 0) << out;
+  const std::string said = "were not applied at exit";
+  size_t at = out.find(said);
+  EXPECT_NE(at, std::string::npos) << out;
+  if (at != std::string::npos) { EXPECT_EQ(out.find(said, at + 1), std::string::npos) << out; }
+}
+#endif
