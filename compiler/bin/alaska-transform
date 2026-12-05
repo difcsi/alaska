@@ -39,7 +39,19 @@ parser.add_argument("--disable-tracking", action="store_true")
 parser.add_argument("--disable-hoisting", action="store_true")
 parser.add_argument("--disable-inlining", action="store_true")
 
+# Keep-raw (non-escaping malloc/calloc kept on the libc allocator) is ON by
+# default; --no-keep-raw disables it for this build (read by AlaskaReplacementPass).
+parser.add_argument(
+    "--no-keep-raw",
+    dest="no_keep_raw",
+    action="store_true",
+    help="Disable the keep-raw optimization (promote every malloc/calloc to a handle).",
+)
+
 args = parser.parse_args()
+
+if args.no_keep_raw:
+    os.environ["ALASKA_NO_KEEP_RAW"] = "1"
 
 # print(args)
 
