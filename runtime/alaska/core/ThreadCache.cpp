@@ -23,6 +23,7 @@
 #include <alaska/handles/gc_bitmaps.hpp>
 #endif
 
+#include <errno.h>
 #include <execinfo.h>
 #include <dlfcn.h>
 
@@ -1058,9 +1059,15 @@ namespace alaska {
   }
 
   void *hcalloc(size_t nmemb, size_t size) noexcept {
-    void *handle = ThreadCache::current()->halloc(nmemb * size);
+    size_t bytes;
+    // nmemb * size must not wrap into a small object, as calloc would not.
+    if (__builtin_mul_overflow(nmemb, size, &bytes)) {
+      errno = ENOMEM;
+      return nullptr;
+    }
+    void *handle = ThreadCache::current()->halloc(bytes);
     if (handle != nullptr) {
-      memset(alaska::Mapping::translate(handle), 0, nmemb * size);
+      memset(alaska::Mapping::translate(handle), 0, bytes);
 #if ALASKA_ENABLE_EVENT_COUNTERS
       alaska::events::halloc_event();
 #endif

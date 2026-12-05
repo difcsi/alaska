@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 #include <alaska.h>
+#include <errno.h>
+#include <stdint.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <vector>
@@ -12,6 +14,16 @@ TEST(RtHalloc, SmallIsAHandle) {
   EXPECT_LT((intptr_t)h, 0);
   EXPECT_GE(alaska_usable_size(h), 32ul);
   alaska_hfree(h);
+}
+
+// nmemb * size wraps: calloc fails, it does not hand out the wrapped size.
+TEST(RtHalloc, CallocOverflowFails) {
+  errno = 0;
+  EXPECT_EQ(alaska_hcalloc(SIZE_MAX / 16 + 2, 16), nullptr);  // wraps to 16: a handle
+  EXPECT_EQ(errno, ENOMEM);
+  errno = 0;
+  EXPECT_EQ(alaska_hcalloc(SIZE_MAX / 4096 + 3, 4096), nullptr);  // wraps to 8192: raw
+  EXPECT_EQ(errno, ENOMEM);
 }
 
 TEST(RtHalloc, LargeIsRaw) {

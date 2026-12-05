@@ -60,8 +60,14 @@ void *alaska_hcalloc(size_t nmemb, size_t size) {
 #ifdef MALLOC_BYPASS
   return ::calloc(nmemb, size);
 #endif
+  size_t sz;
+  // nmemb * size must not wrap into a small object, as calloc would not.
+  if (__builtin_mul_overflow(nmemb, size, &sz)) {
+    errno = ENOMEM;
+    return NULL;
+  }
 #if ALASKA_ENABLE_REFCOUNT
-  return zeroed(alaska::halloc(nmemb * size));
+  return zeroed(alaska::halloc(sz));
 #endif
   return alaska::hcalloc(nmemb, size);
 }
