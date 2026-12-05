@@ -52,10 +52,17 @@ namespace alaska {
 #if ALASKA_ENABLE_CYCLE_COLLECTION
   // ALASKA_NO_GC_FREE=1 (diagnostic kill-switch): skip both world-stopped freers,
   // the cycle collector and the stackscan reclaim. If a crash vanishes with it, a
-  // GC freer is releasing a still-live node. Leaks reclaimable garbage.
+  // GC freer is releasing a still-live node. Leaks reclaimable garbage, so it says
+  // so once.
   static bool no_gc_free(void) {
     static int v = -1;
-    if (v < 0) v = (getenv("ALASKA_NO_GC_FREE") != nullptr) ? 1 : 0;
+    if (v < 0) {
+      v = (getenv("ALASKA_NO_GC_FREE") != nullptr) ? 1 : 0;
+      if (v)
+        fprintf(stderr,
+            "alaska: ALASKA_NO_GC_FREE is set: zero-refcount handles and garbage cycles are "
+            "never freed (a diagnostic); unset it to free them\n");
+    }
     return v;
   }
 
