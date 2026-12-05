@@ -432,7 +432,7 @@ __attribute__((noinline)) static void check_and_drop_graph(void) {
     EXPECT_TRUE(intact(h));
     void **w = words_of(h);
     for (int k = 2; k < kWords; k++)
-      if (w[k]) EXPECT_TRUE(intact(w[k]));
+      if (w[k]) { EXPECT_TRUE(intact(w[k])); }
   }
   for (int i = 0; i < kSlots; i++) put(i, nullptr);
 }
