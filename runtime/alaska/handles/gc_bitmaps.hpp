@@ -24,6 +24,9 @@
 
 namespace alaska::gc {
 
+  // Diagnostic: how many present_mark calls have hit a handle so far.
+  extern unsigned long g_mark_count;
+
   // Reset + size to the current handle-table capacity. Barrier thread, pre-barrier.
   void present_clear(void);
   // Mark a handle present. Async-signal-safe (atomic OR, no allocation).
