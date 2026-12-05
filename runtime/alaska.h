@@ -85,6 +85,8 @@ void alaska_dec_refcount(void *ptr);
 unsigned long alaska_get_refcount(void *ptr);
 
 int alaska_is_handle(void *ptr);
+// Is ptr a handle that is allocated now (not freed)?
+int alaska_is_live_handle(void *ptr);
 
 // Decrement every live handle an object holds (dec-on-free). Off with
 // ALASKA_NO_FREE_DEC.

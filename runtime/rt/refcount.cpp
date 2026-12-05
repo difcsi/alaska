@@ -500,6 +500,12 @@ void alaska_nullcount_add(void *ptr) {
 
 int alaska_is_handle(void *ptr) { return alaska::Mapping::is_handle(ptr); }
 
+// Is ptr a live (allocated, not freed) handle?
+int alaska_is_live_handle(void *ptr) {
+  if (not alaska::Mapping::could_be_aligned_handle(ptr)) return 0;
+  return alaska::Runtime::get().handle_table.is_live_handle(alaska::Mapping::from_handle(ptr));
+}
+
 #if ALASKA_ENABLE_CYCLE_COLLECTION
 /**
  * alaska_collect_cycles - Run one cycle collection.
