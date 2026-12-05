@@ -5,7 +5,10 @@
 #include "gtest/gtest.h"
 #include <vector>
 #include <malloc.h>
+#include <errno.h>
+#include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 #include <alaska/heaps/Heap.hpp>
 
 #include <alaska/core/ThreadCache.hpp>
@@ -302,3 +305,20 @@ TEST_F(ThreadCacheTest, HandleFaultAppliesOffset) {
   t1->hfree(h);
 }
 #endif
+
+// alaska::hcalloc's own check (rt's alaska_hcalloc has another): nmemb * size
+// wraps to a small size or to a raw one; neither is handed out.
+static void hcalloc_overflow_in_child(void) {
+  errno = 0;
+  bool ok = alaska::hcalloc(SIZE_MAX / 16 + 2, 16) == nullptr && errno == ENOMEM;
+  errno = 0;
+  ok = ok && alaska::hcalloc(SIZE_MAX / 4096 + 3, 4096) == nullptr && errno == ENOMEM;
+  void *h = alaska::hcalloc(4, 8);  // boots the process-wide runtime
+  ok = ok && h != nullptr;
+  alaska::hfree(h);
+  _exit(ok ? 0 : 1);
+}
+
+TEST(ThreadCacheHcalloc, OverflowFails) {
+  EXPECT_EXIT(hcalloc_overflow_in_child(), ::testing::ExitedWithCode(0), "");
+}
