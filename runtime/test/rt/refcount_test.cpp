@@ -198,6 +198,32 @@ TEST(Refcount, SurvivesAMovingRealloc) {
   alaska_hfree(h);
 }
 
+// A parent queued for deferred dec-on-free recorded h; h then grows into a huge
+// object. The parent's dec, replayed at the drain, must not land on whatever
+// handle got h's slot meanwhile.
+TEST(Refcount, ReallocIntoHugeKeepsTheSlotUntilTheDrain) {
+  void *h = alaska_halloc(32);
+  void *parent = alaska_halloc(32);
+  words_of(parent)[0] = h;
+  alaska_inc_refcount(h);
+  alaska_hfree(parent);  // queued, its dec of h recorded
+  void *big = alaska_hrealloc(h, 8192);
+  ASSERT_FALSE(alaska_is_handle(big));
+  std::vector<void *> fresh;
+  for (int i = 0; i < 64; i++) {
+    void *k = alaska_halloc(32);
+    alaska_inc_refcount(k);
+    fresh.push_back(k);
+  }
+  alaska_refcount_reclaim();  // drains every queue
+  for (void *k : fresh) {
+    EXPECT_EQ(alaska_get_refcount(k), 1ul) << (k == h ? "h's slot" : "");
+    alaska_dec_refcount(k);
+    alaska_hfree(k);
+  }
+  alaska_hfree(big);
+}
+
 TEST(Refcount, MovedReallocZeroesTheNewTail) {
   // A word past the copy must not be a stale handle for dec-on-free to drop.
   void *h = alaska_halloc(16);
