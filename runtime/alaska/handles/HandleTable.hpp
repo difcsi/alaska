@@ -84,8 +84,8 @@ namespace alaska {
     // Implemented at the bottom of this file...
     alaska::Mapping *alloc(void);  // Allocate a mapping from this slab
 
-    // Thread-safe free operation that can be called from any thread.
-    // Uses atomic operations to safely return a mapping to this slab.
+    // dev-rc: a free onto the local list, which is not atomic: only from the thread
+    // allocating from this slab (any other uses free_remote).
     __attribute__((always_inline)) inline void free(Mapping *m) {
       // TODO: local/free???
       free_list.free_local((void *)m);
@@ -251,9 +251,8 @@ namespace alaska {
       return slab;
     }
 
-    // Free/release *some* mapping using thread-safe atomic operations.
-    // The owner parameter is now ignored; the slab uses atomic free operations
-    // that work safely from any thread.
+    // Release a mapping to its slab's local list (HandleSlab::free): only from the
+    // thread allocating from that slab. The owner parameter is ignored.
     inline void put(alaska::Mapping *m,
                     alaska::ThreadCache *owner = (alaska::ThreadCache *)0x1000UL) {
       alaska::HandleSlab *slab = get_slab(m);
