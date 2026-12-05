@@ -48,8 +48,8 @@ def run_test(path):
 
     odir = f'artifacts/unit/{name}'
     os.system(f'mkdir -p {odir}')
-    # gcc's tests are old gnu c, which clang 16 made errors of
-    out = subprocess.run(f'{llvmdir}/clang -O0 -w -Wno-error=implicit-int -Wno-error=implicit-function-declaration -Wno-error=incompatible-function-pointer-types -emit-llvm -c -o {odir}/in.bc {path}', shell=True, capture_output=True)
+    # gcc's tests are old gnu c, which clang 16+ made errors of
+    out = subprocess.run(f'{llvmdir}/clang -O0 -w -Wno-error=implicit-int -Wno-error=implicit-function-declaration -Wno-error=incompatible-function-pointer-types -Wno-error=parentheses -emit-llvm -c -o {odir}/in.bc {path}', shell=True, capture_output=True)
     # print(out)
     if out.returncode != 0:
         return (path, False, time.time_ns() - start)
