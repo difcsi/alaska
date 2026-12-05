@@ -97,6 +97,9 @@ void *alaska_handle_for(void *backing);
 int alaska_heap_page_extent(void *backing, void **out_base, unsigned long *out_size);
 // The backing base of what alaska_halloc returned (NULL for a freed handle).
 void *alaska_liballocs_backing_base(void *result);
+// The bytes every object reserves at its end for liballocs' insert (the build's
+// ALASKA_LIBALLOCS_INSERT_RESERVE); 0: there is no room, liballocs must not write one.
+unsigned long alaska_liballocs_insert_reserve(void);
 
 // Reference counting. Compiled out unless ALASKA_ENABLE_REFCOUNT is defined (set
 // by the toolchain via `alaska-config` when the runtime was built with it on).

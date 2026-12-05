@@ -22,6 +22,7 @@
  */
 
 #include <alaska/core/Runtime.hpp>
+#include <alaska/core/ThreadCache.hpp>
 #include <alaska/heaps/Heap.hpp>
 #include <alaska/heaps/HeapPage.hpp>
 #include <alaska/heaps/HugeAllocator.hpp>
@@ -144,4 +145,11 @@ LIBALLOCS_EXPORT void *alaska_liballocs_backing_base(void *result) {
   auto *m = alaska::Mapping::from_handle_safe(result);
   if (m == nullptr) return result;
   return m->is_free() ? nullptr : m->get_pointer();
+}
+
+// The bytes at the end of every object that are liballocs' insert, as the build
+// set ALASKA_LIBALLOCS_INSERT_RESERVE. With 0 there is no room: liballocs must
+// not write an insert, or it lands on the caller's bytes.
+LIBALLOCS_EXPORT unsigned long alaska_liballocs_insert_reserve(void) {
+  return (unsigned long)alaska::insert_reserve;
 }
