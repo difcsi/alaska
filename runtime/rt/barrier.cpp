@@ -255,9 +255,15 @@ static inline alaska::Mapping* word_mapping(void* word) {
   return ht.is_live_handle(m) ? m : nullptr;
 }
 
+// The bit of the heap page holding `a`, or SIZE_MAX outside the heap.
+static inline size_t page_hold_index(uintptr_t a) {
+  if (a - g_heap_lo >= g_heap_size) return SIZE_MAX;
+  return (a - g_heap_lo) >> alaska::page_shift_factor;
+}
+
 static inline void hold_page(uintptr_t a) {
-  if (a - g_heap_lo >= g_heap_size) return;
-  size_t i = (a - g_heap_lo) >> alaska::page_shift_factor;
+  size_t i = page_hold_index(a);
+  if (i == SIZE_MAX) return;
   __atomic_fetch_or(&g_page_holds[i >> 6], 1ULL << (i & 63), __ATOMIC_RELEASE);
   size_t hi = (i >> 6) + 1, cur = __atomic_load_n(&g_page_hold_hi, __ATOMIC_RELAXED);
   while (cur < hi && !__atomic_compare_exchange_n(
@@ -307,8 +313,9 @@ bool alaska::barrier::holds_complete(void) {
   return !__atomic_load_n(&g_holds_incomplete, __ATOMIC_ACQUIRE);
 }
 bool alaska::barrier::held(alaska::Mapping* m) { return alaska::gc::held_test(m); }
+size_t alaska::barrier::page_hold_index(void* addr) { return ::page_hold_index((uintptr_t)addr); }
 bool alaska::barrier::page_held(alaska::HeapPage* page) {
-  size_t i = ((uintptr_t)page->start() - g_heap_lo) >> alaska::page_shift_factor;
+  size_t i = ::page_hold_index((uintptr_t)page->start());
   return (__atomic_load_n(&g_page_holds[i >> 6], __ATOMIC_ACQUIRE) >> (i & 63)) & 1;
 }
 
