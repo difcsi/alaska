@@ -216,12 +216,16 @@ static size_t run_gc(const char *who, bool collect, size_t *proven) {
   auto *tc = get_tc_r();
   bool ran = false;
   size_t freed = 0;
-  alaska_gc_present_scan_set(1);
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+  alaska_gc_present_scan_set(1);  // only the GC reads the marks
+#endif
   rt.with_barrier([&]() {
     ran = true;
     freed = alaska::gc_in_barrier(*tc, collect, proven);
   });
+#if ALASKA_ENABLE_CYCLE_COLLECTION
   alaska_gc_present_scan_set(0);
+#endif
   if (!ran) {
     fprintf(stderr,
         "alaska: %s did nothing: the runtime declined the barrier (too soon after the last "
