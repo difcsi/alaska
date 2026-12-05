@@ -15,6 +15,7 @@ OUTFILE="a.out"
 KEEP="false"
 BASELINE="false"
 SHARED="false"
+PLAIN="false"
 COLLECT_CLANG_ARGS=() INPUTS=() OPT_ARGS=()
 LINK_FLAGS=()
 OBJECT_TARGET=
@@ -33,8 +34,10 @@ OPT="-O3"
 # three `malloc(sizeof ...)` arms of a switch into one call, after which all
 # three objects have the type of one arm.
 LLC_FLAGS=(${ALASKA_LLC_FLAGS:-})
-# Likewise for opt. LLVM 21's SimplifyCFG (not 16's) sinks calls that differ
-# only in an argument into one (-simplifycfg-sink-common=false keeps them).
+# Likewise for the opt -O3 run before alaska-transform (not the transform's own
+# opt runs); split at whitespace, no quoting. LLVM 21's SimplifyCFG (not 16's)
+# sinks calls that differ only in an argument into one
+# (-simplifycfg-sink-common=false keeps them).
 OPT_FLAGS=(${ALASKA_OPT_FLAGS:-})
 
 phase="link"
@@ -152,9 +155,11 @@ do
 				COLLECT_CLANG_ARGS+=("$1")
 				shift
 				;;
-			# Preprocess only (cilly/allocscc do): no bitcode, no link.
-			-E)
-				phase="preprocess"
+			# What is no object or program -- preprocessed text (cilly/allocscc
+			# ask for it), assembly, a dependency list, nothing -- plain clang
+			# makes, whatever else (-c) is asked, and in whichever order.
+			-E|-S|-M|-MM|-fsyntax-only)
+				PLAIN="true"
 				COLLECT_CLANG_ARGS+=("$1")
 				shift
 				;;
@@ -198,7 +203,8 @@ do
     esac
 done
 
-COLLECT_CLANG_ARGS+=(-Xclang -disable-llvm-passes -fno-slp-vectorize -fno-discard-value-names)
+[ "$PLAIN" == "true" ] && phase="plain"
+BC_FLAGS=(-Xclang -disable-llvm-passes -fno-slp-vectorize -fno-discard-value-names)
 # COLLECT_CLANG_ARGS+=("-gdwarf-4 ")
 # COLLECT_CLANG_ARGS+=("$OPT ")
 
@@ -213,7 +219,7 @@ CLANG="${ALASKA_CLANG:=clang}"
 PIE_FLAGS=(-no-pie)
 [ "$SHARED" == "true" ] && PIE_FLAGS=()
 
-if [ "$phase" = "preprocess" ]; then
+if [ "$phase" = "plain" ]; then
 	$CLANG -Wno-unused-command-line-argument "-I${PFX}/include" "${COLLECT_CLANG_ARGS[@]}" `alaska-config --cflags`
 	exit
 elif [ "$phase" = "reloc" ]; then
@@ -222,13 +228,13 @@ elif [ "$phase" = "reloc" ]; then
 	exit
 elif [ "$phase" = "compile" ]; then
   # -Xclang -disable-llvm-passes
-	$GCLANG -O2 -g3 -Wno-unused-command-line-argument "-I${PFX}/include" -c "${COLLECT_CLANG_ARGS[@]}" `alaska-config --cflags`
+	$GCLANG -O2 -g3 -Wno-unused-command-line-argument "-I${PFX}/include" -c "${COLLECT_CLANG_ARGS[@]}" "${BC_FLAGS[@]}" `alaska-config --cflags`
 	exit
 else
 
 	# If the program is being linked, link it as the user requests, then
 	# use get-bc to run our pass on it behind the scenes :)
-	$GCLANG -O2 -g3 -Wno-unused-command-line-argument "-I${PFX}/include" "${COLLECT_CLANG_ARGS[@]}" `alaska-config --cflags --ldflags`
+	$GCLANG -O2 -g3 -Wno-unused-command-line-argument "-I${PFX}/include" "${COLLECT_CLANG_ARGS[@]}" "${BC_FLAGS[@]}" `alaska-config --cflags --ldflags`
 
 	get-bc "$OUTFILE" >/dev/null
 	TMPFILE="${OUTFILE}.bc"
