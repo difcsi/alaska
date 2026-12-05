@@ -203,3 +203,48 @@ TEST(Barrier, LoaderLockUsersDoNotHangIt) {
 }
 
 #endif
+
+// Code in the stop-the-world takes the huge allocator's lock (here a lookup of a
+// raw object by address, as liballocs makes). Threads that take it all the time
+// are never stopped holding it: every barrier completes. They look up an address
+// no raw object holds, among many mappings, so that each lookup walks them all
+// holding the lock and a barrier signal lands in there often. A hang fails the
+// test: an alarm ends the process (every thread is stopped then).
+static void *g_raw_probe;
+static void probe_raw(void *) { (void)alaska_object_base(g_raw_probe); }
+static void hung(int) {
+  static const char msg[] = "a barrier hung: a thread was stopped holding the huge allocator's lock\n";
+  (void)!write(STDERR_FILENO, msg, sizeof(msg) - 1);
+  _exit(1);
+}
+
+TEST(Barrier, NoThreadIsStoppedHoldingTheHugeAllocatorsLock) {
+  constexpr int kMaps = 2000;  // each a mapping of its own, found by a walk under the lock
+  std::vector<void *> maps(kMaps);
+  for (auto &m : maps) m = alaska_halloc(512 * 1024);
+  g_raw_probe = maps[kMaps / 2];
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 4; t++)
+    threads.emplace_back([&] {
+      int nowhere;
+      while (!stop) (void)alaska_object_base(&nowhere);
+    });
+  struct sigaction sa = {}, old;
+  sa.sa_handler = hung;
+  sigaction(SIGALRM, &sa, &old);
+  alarm(30);
+  struct alaska_barrier_config cfg = {probe_raw, nullptr};
+  auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  int ran = 0;
+  while (std::chrono::steady_clock::now() < end) {
+    if (alaska_ctl(ALASKA_CTL_RUN_BARRIER, (uint64_t)&cfg) == ALASKA_SUCCESS) ran++;
+    usleep(1000);
+  }
+  alarm(0);
+  sigaction(SIGALRM, &old, nullptr);
+  stop = true;
+  for (auto &t : threads) t.join();
+  EXPECT_GT(ran, 0);
+  for (auto *m : maps) alaska_hfree(m);
+}
