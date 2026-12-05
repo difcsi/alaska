@@ -140,7 +140,6 @@ static void *barrier_thread_func(void *) {
   auto *tc = alaska::ThreadCache::current();
   unsigned long tick = 0;
   alaska::barrier::holds_no_roots();
-  pthread_setname_np(pthread_self(), "alaska-barrier");
 
 
   // FILE *log = fopen("heaps.csv", "w");
@@ -499,6 +498,7 @@ void __attribute__((constructor(102))) alaska_init(void) {
     pthread_sigmask(SIG_BLOCK, &only, &old);
     barrier_period_ms = 50;  // before the thread runs: a reader at startup sees it
     pthread_create(&barrier_thread, NULL, barrier_thread_func, NULL);
+    pthread_setname_np(barrier_thread, "alaska-barrier");  // named before main runs
     pthread_sigmask(SIG_SETMASK, &old, NULL);
     atexit(alaska_stop_barrier_thread);
   } else {
