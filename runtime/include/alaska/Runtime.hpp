@@ -92,10 +92,11 @@ namespace alaska {
     int handle_fault(uint64_t handle);
 
 
+    // `force` skips the minimum interval between barriers.
     template <typename Fn>
-    bool with_barrier(Fn &&cb) {
+    bool with_barrier(Fn &&cb, bool force = false) {
       auto now = alaska_timestamp();
-      if (now - last_barrier_time < min_barrier_interval) {
+      if (!force && now - last_barrier_time < min_barrier_interval) {
         return false;
       }
       last_barrier_time = now;
