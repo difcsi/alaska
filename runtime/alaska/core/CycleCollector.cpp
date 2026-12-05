@@ -92,22 +92,32 @@ namespace alaska {
   }
 
   // A handle proven to be part of a garbage cycle. We deliberately do NOT free it
-  // here: the cycle collector only *breaks* cycles. Trial deletion has driven this
-  // handle's refcount to 0, but a word on some thread's stack might still point at
-  // it (conservatively), and the collector's pin view is not the authoritative
-  // check. So we hand it to the zero-refcount set and let the in-barrier stackscan
-  // reclaim (reclaim_dead_handles) do the actual free -- but only after the
-  // conservative stack scan confirms the handle is off every thread's stack, which
-  // is where its liballocs "heap tag" is finally dropped. Both phases run in the
-  // same barrier, so a genuinely dead member is reclaimed this same cycle.
+  // here: an object's words are read by the traversal until collect() is done.
+  // The barrier frees the members right after, in the same stop-the-world (see
+  // rt/refcount.cpp). Trial deletion has driven each member's count to 0 and
+  // taken out every edge it holds, so that free must not run dec-on-free on it.
   //
-  // dev-rc: the zero-refcount set is in the core, so this is rt/refcount.cpp's
-  // alaska_nullcount_add done in place (bit and hint together).
+  // dev-rc: main-rc handed them to the zero-refcount set and let the stackscan
+  // reclaim free them, with dec-on-free like any zero-refcount handle: a second
+  // decrement of every child (a live one could reach 0, in-cycle counts wrapped
+  // to 16383), and a member held only by a stack word was kept while its peers
+  // were freed. Present handles are roots now (is_root) and members go on their
+  // own list.
   void CycleCollector::reclaim(alaska::ThreadCache &tc, alaska::Mapping *m) {
     (void)tc;
     if (m == nullptr || m->is_free()) return;
-    alaska::gc::nullcount_bm_set(m);
-    m->set_on_nullcount(true);
+    garbage.push(m);
+  }
+
+  void CycleCollector::take_garbage(ck::vec<alaska::Mapping *> &out) {
+    for (auto *m : garbage)
+      out.push(m);
+    garbage.clear_with_capacity();
+  }
+
+  bool CycleCollector::is_root(alaska::Mapping *s) const {
+    if (s->is_pinned()) return true;
+    return use_present && alaska::gc::present_test(s);
   }
 
   // Map a handle to its candidate shard. The low bits of a Mapping pointer are
@@ -175,11 +185,11 @@ namespace alaska {
       auto *s = pop_back(trace_stack);
       if (color_of(s) != Color::Gray) continue;
       // A node is live if it still has an external reference (refcount > 0 after
-      // trial deletion) or if it is currently pinned -- i.e. reachable directly
-      // from a thread stack, which the barrier marked for us. Stack references
-      // are not counted in the refcount (deferred reference counting, cf.
-      // Deutsch & Bobrow), so pinning is how we see them here.
-      if (s->get_refcount() > 0 || s->is_pinned()) {
+      // trial deletion) or if it is a root the count does not see -- pinned, or
+      // marked present by the barrier's scan of stacks, registers and globals.
+      // Those references are not counted in the refcount (deferred reference
+      // counting, cf. Deutsch & Bobrow), so this is how we see them here.
+      if (s->get_refcount() > 0 || is_root(s)) {
         scan_black(tc, s);
       } else {
         set_color(s, Color::White);
@@ -232,8 +242,9 @@ namespace alaska {
     }
   }
 
-  size_t CycleCollector::collect(alaska::ThreadCache &tc) {
+  size_t CycleCollector::collect(alaska::ThreadCache &tc, bool present_roots) {
     ck::vec<alaska::Mapping *> to_free;
+    use_present = present_roots;
 
     {
       // Drain the per-handle candidate shards into the working buffer. The world is
@@ -285,8 +296,29 @@ namespace alaska {
       }
     }
 
-    // Hand the proven members to the zero-refcount set (lock-free bitmap) for the
-    // stackscan reclaim to free. Nothing is freed here.
+    // A member's edges to objects outside the garbage stay taken out: those
+    // objects lost a reference for good, as by a decrement barrier, so route them
+    // as it would. One at 0 now (a stack holds it, say) goes on the zero-refcount
+    // set, or nothing would ever free it; one still above 0 may root a cycle.
+    for (auto *s : to_free)
+      set_color(s, Color::White);
+    for (auto *s : to_free) {
+      trace_children.clear_with_capacity();
+      visit_children(tc, s, trace_children);
+      for (auto *t : trace_children) {
+        if (color_of(t) == Color::White) continue;
+        if (t->get_refcount() == 0) {
+          alaska::gc::nullcount_bm_set(t);
+          t->set_on_nullcount(true);
+        } else {
+          register_candidate(t);
+        }
+      }
+    }
+    for (auto *s : to_free)
+      set_color(s, Color::Black);
+
+    // Hand the proven members over. Nothing is freed here.
     size_t freed = 0;
     for (auto *s : to_free) {
       reclaim(tc, s);

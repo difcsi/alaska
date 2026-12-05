@@ -67,12 +67,23 @@ namespace alaska {
     void forget(alaska::Mapping *m);
 
     // Run one synchronous cycle collection and return the number of objects
-    // proven garbage (handed to the zero-refcount set, not freed). This walks and
+    // proven garbage (handed to `reclaim`, not freed). This walks and
     // mutates refcounts, so it MUST be called with the world stopped -- i.e. from
     // inside `Runtime::with_barrier`. `tc` is used to query object sizes; because the barrier
     // already holds every thread cache lock on this thread, pass the *raw*
     // ThreadCache (do not wrap it in a LockedThreadCache).
-    size_t collect(alaska::ThreadCache &tc);
+    //
+    // dev-rc: with `present_roots`, a handle the barrier's conservative scan
+    // marked present (on a stack, in a register or a global) is a root like a
+    // counted or pinned one. Pass it only when this barrier computed the marks.
+    size_t collect(alaska::ThreadCache &tc, bool present_roots = false);
+
+    // The members the last collections proved garbage (by the default `reclaim`),
+    // until the caller takes them. Their counts are 0 and trial deletion already
+    // took out every edge they hold, so the caller frees them WITHOUT dec-on-free,
+    // in the same stop-the-world. Not the zero-refcount set: a plain zero-refcount
+    // handle still owes its children their decrements.
+    void take_garbage(ck::vec<alaska::Mapping *> &out);
 
     size_t candidate_count(void) const {
       return __atomic_load_n(&total_buffered, __ATOMIC_RELAXED);
@@ -97,8 +108,12 @@ namespace alaska {
     // default accepts any valid, non-free handle.
     virtual bool is_collectable(alaska::Mapping *m);
 
-    // Reclaim `m` (it has been proven to be part of a garbage cycle).
+    // Reclaim `m` (it has been proven to be part of a garbage cycle). The default
+    // records it for take_garbage.
     virtual void reclaim(alaska::ThreadCache &tc, alaska::Mapping *m);
+
+    // Is `s` a root besides its count: pinned, or (present_roots) marked present?
+    bool is_root(alaska::Mapping *s) const;
 
    private:
     // --- the trial-deletion phases (see the paper) ---
@@ -154,6 +169,8 @@ namespace alaska {
     ck::vec<alaska::Mapping *> sb_children;
 
     size_t num_collected = 0;
+    bool use_present = false;              // this collect's present_roots
+    ck::vec<alaska::Mapping *> garbage;    // proven members, for take_garbage
   };
 
 }  // namespace alaska
