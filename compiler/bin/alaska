@@ -45,6 +45,40 @@ phase="link"
 GCLANG="${ALASKA_GCLANG:=gclang}"
 CLANG="${ALASKA_CLANG:=${LLVM_PFX}/bin/clang}"
 
+# What of an archive the FINAL link may take. get-bc has already put the bitcode
+# of every member that carries some into the program, so such a member linked
+# again as an object would define its symbols twice (certain under
+# --whole-archive); members without bitcode (gcc-built) must be linked, like
+# bitcode-less objects. Sets LINK_ARCHIVE to the archive itself when no member
+# has bitcode, to nothing when all have, else to a copy holding only the members
+# without, in a temporary directory removed at exit. Must not run in a subshell
+# (the directory has to outlive it).
+ARCHIVE_TMP=
+archive_for_link() {
+	local a="$1" m abs d
+	local -a all with without
+	mapfile -t all < <(ar t "$a" 2>/dev/null)
+	mapfile -t with < <(readelf -S "$a" 2>/dev/null | awk '
+		/^File: / { m = $0; sub(/^File: .*\(/, "", m); sub(/\)$/, "", m) }
+		/\.llvm_bc/ { print m }')
+	for m in "${all[@]}"; do
+		[[ " ${with[*]} " == *" $m "* ]] || without+=("$m")
+	done
+	LINK_ARCHIVE=
+	if [ ${#with[@]} -eq 0 ]; then
+		LINK_ARCHIVE="$a"
+	elif [ ${#without[@]} -gt 0 ]; then
+		if [ -z "$ARCHIVE_TMP" ]; then
+			ARCHIVE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/alaska-ar.XXXXXX")
+			trap 'rm -rf "$ARCHIVE_TMP"' EXIT
+		fi
+		d=$(mktemp -d "$ARCHIVE_TMP/a.XXXXXX")
+		abs=$(realpath "$a")
+		(cd "$d" && ar x "$abs" "${without[@]}" && ar rcs objects.a "${without[@]}")
+		LINK_ARCHIVE="$d/objects.a"
+	fi
+}
+
 # Some tools (CIL's cilly, autoconf, libtool) run the compiler only to query it
 # -- `-dumpversion`, `--version`, `-print-*` -- never to build anything. These
 # must answer like a plain compiler and must NOT enter the bitcode/link pipeline
@@ -187,8 +221,20 @@ do
 				# Linker flags (e.g. -Wl,--dynamic-linker,<allocsld>, -rpath) must
 				# reach the FINAL link, not just the first gclang link, otherwise
 				# things like the allocsld interpreter get dropped from the output.
+				# An archive inside the flag (-Wl,--whole-archive,x.a,...) goes as
+				# one given on its own does (archive_for_link).
 				COLLECT_CLANG_ARGS+=("$1")
-				LINK_FLAGS+=("$1")
+				IFS=, read -ra wl <<< "${1#-Wl,}"
+				flag=-Wl
+				for w in "${wl[@]}"; do
+					if [[ "$w" == *.a && -f "$w" ]]; then
+						archive_for_link "$w"
+						w="$LINK_ARCHIVE"
+						[ -n "$w" ] || continue
+					fi
+					flag+=",$w"
+				done
+				[ "$flag" == -Wl ] || LINK_FLAGS+=("$flag")
 				shift
 				;;
 			*.o|*.os)
@@ -210,6 +256,14 @@ do
 				COLLECT_CLANG_ARGS+=("$1" "$2")
 				LINK_FLAGS+=("$1" "$2")
 				shift
+				shift
+				;;
+			# An archive given by path is searched by the FINAL link as one given
+			# with -l is, for the members it may take (archive_for_link).
+			*.a)
+				COLLECT_CLANG_ARGS+=("$1")
+				archive_for_link "$1"
+				[ -n "$LINK_ARCHIVE" ] && LINK_FLAGS+=("$LINK_ARCHIVE")
 				shift
 				;;
 			# A shared library given by path is needed by the FINAL link as one
