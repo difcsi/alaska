@@ -128,8 +128,9 @@ unsigned long alaska_refcount_reclaim(void);
 // Cycle collection (Bacon & Rajan trial deletion) over the handles whose count
 // dropped to a non-zero value. All three return 0 unless the runtime was built
 // with ALASKA_ENABLE_CYCLE_COLLECTION.
-// Reclaim as alaska_refcount_reclaim does, then collect and free the handles only
-// cycles keep alive, in the same stop-the-world; returns how many those were.
+// In one stop-the-world: drain every thread's deferred frees, collect and free the
+// handles only cycles keep alive, then reclaim as alaska_refcount_reclaim does;
+// returns how many the collection freed.
 unsigned long alaska_collect_cycles(void);
 // Number of candidate cycle roots currently buffered.
 unsigned long alaska_cycle_candidate_count(void);

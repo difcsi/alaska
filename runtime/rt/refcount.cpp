@@ -513,12 +513,9 @@ void alaska_nullcount_forget(void *ptr) {
   }
 }
 
-// Record a handle as zero-refcount. The cycle collector calls this (weakly) to
-// hand a proven garbage-cycle member to the stackscan reclaim path instead of
-// freeing it directly: trial deletion has already driven the handle's refcount to
-// 0, but only reclaim_dead_handles -- after the conservative stack scan -- may
-// actually free it. Both run in the same barrier (see barrier_thread_func), so a
-// genuinely dead member is reclaimed this same cycle.
+// Record a handle as zero-refcount (bit and hint), as a decrement to 0 does: the
+// next reclaim frees it unless a stack, register or global holds it or it is
+// pinned. (The cycle collector keeps its own list of proven members.)
 void alaska_nullcount_add(void *ptr) {
   nullcount_update(ptr, /*add=*/true);
 }
@@ -536,10 +533,10 @@ int alaska_is_live_handle(void *ptr) {
  * alaska_collect_cycles - Run one cycle collection.
  *
  * Stops the world (Runtime::with_barrier) and, in that one stop-the-world: drains
- * every thread's deferred frees, reclaims the zero-refcount handles no stack,
- * register or global holds, runs synchronous trial-deletion cycle collection over
- * the buffered candidate roots (a handle the barrier's scan found is a root) and
- * frees the handles only cycles kept alive. Returns the number of handles proven
+ * every thread's deferred frees, runs synchronous trial-deletion cycle collection
+ * over the buffered candidate roots (a handle the barrier's scan found is a root),
+ * frees the handles only cycles kept alive, then reclaims the zero-refcount
+ * handles no stack, register or global holds. Returns the number of handles proven
  * garbage (and freed). If the runtime declines the barrier, nothing runs and it
  * says so on stderr.
  */

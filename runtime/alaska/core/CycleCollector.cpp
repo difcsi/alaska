@@ -191,7 +191,7 @@ namespace alaska {
       // counting, cf. Deutsch & Bobrow), so this is how we see them here.
       if (s->get_refcount() > 0 || is_root(s)) {
         // dev-rc: live only by a root the count does not see: nothing tells the
-        // collector when that root goes, so it stays a candidate (see collect).
+        // collector when that root goes, so it is watched (see recheck_roots).
         if (s->get_refcount() == 0) uncounted_roots.push(s);
         scan_black(tc, s);
       } else {
