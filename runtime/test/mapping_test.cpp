@@ -84,7 +84,7 @@ TEST_F(MappingTableTest, FreedMappingIsOnTheFreeList) {
   auto *m = alaska::Mapping::from_handle(h);
   EXPECT_FALSE(m->is_free());
   EXPECT_TRUE(rt.handle_table.valid_handle(m));
-  tc->hfree(h);
+  tc->hfree(h, /*allow_reuse=*/false);  // freed now, not kept by the reuse cache
   EXPECT_TRUE(m->is_free());
   EXPECT_FALSE(rt.handle_table.valid_handle(m));
 }
@@ -111,7 +111,7 @@ TEST_F(MappingTableTest, ValidHandleRejectsMisalignedMappings) {
 
 TEST_F(MappingTableTest, ForEachHandleVisitsOnlyLiveMappings) {
   void *a = tc->halloc(32), *b = tc->halloc(32), *c = tc->halloc(32);
-  tc->hfree(b);
+  tc->hfree(b, /*allow_reuse=*/false);  // freed now, not kept by the reuse cache
   int n = 0, seen_b = 0;
   rt.handle_table.for_each_handle([&](alaska::Mapping *m) {
     n++;

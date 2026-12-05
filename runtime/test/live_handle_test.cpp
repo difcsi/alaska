@@ -22,7 +22,7 @@ TEST_F(LiveHandleTest, AllocatedHandleIsLive) {
 TEST_F(LiveHandleTest, FreedHandleIsNotLive) {
   void *h = tc->halloc(32);
   auto *m = alaska::Mapping::from_handle(h);
-  tc->hfree(h);
+  tc->hfree(h, /*allow_reuse=*/false);  // freed now, not kept by the reuse cache
   EXPECT_FALSE(rt.handle_table.is_live_handle(m));
 }
 

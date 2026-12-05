@@ -1,25 +1,20 @@
-// Tests for the Perceus-flavored reuse cache (always on under ALASKA_ENABLE_REFCOUNT).
+// Tests for the Perceus-flavored reuse cache (ALASKA_ENABLE_REUSE_CACHE).
 //
-// These exercise the SYNCHRONOUS free path directly: ThreadCache::hfree calls
-// hfree_impl(handle, /*quarantine_slot=*/false), which is exactly where the cache
-// fires -- so the cache is active in this fixture regardless of the deferred-free
-// runtime env vars. The whole file is compiled only when refcount is on (see
-// runtime/CMakeLists.txt), so we can assert cache-specific behavior outright.
+// These exercise the SYNCHRONOUS free path directly: ThreadCache::hfree is where
+// the cache fires, so the cache is active in this fixture regardless of the
+// deferred-free runtime env vars. The whole file is compiled only with the cache
+// (see runtime/CMakeLists.txt), so we can assert cache-specific behavior outright.
 //
 // Key observable: the normal freelist + handle-slab path ALREADY returns the same
 // handle + backing on free-then-same-size-alloc (both are LIFO), so identity reuse
 // alone does not prove the cache ran. What is unique to the cache is that a stashed
 // slot keeps its backing pointer set (get_pointer() == p) during the stash window,
-// whereas ANY normal free first clears it (set_pointer(nullptr)) and then overwrites
-// the mapping word with a handle-slab freelist link -- so get_pointer() != p. That is
-// the precise invariant the optimization maintains (NOT is_free(): the slab freelist
-// stores its link in the word without setting the invl bit, so is_free() stays false
-// for a normally freed slot too).
+// whereas a normal free overwrites the mapping word with a handle-slab freelist
+// link -- so get_pointer() != p.
 
 #include <gtest/gtest.h>
-#include <string.h>
-#include <alaska/ThreadCache.hpp>
-#include <alaska/Runtime.hpp>
+#include <alaska/core/ThreadCache.hpp>
+#include <alaska/core/Runtime.hpp>
 #include <alaska/alaska.hpp>
 
 class ReuseCacheTest : public ::testing::Test {
@@ -55,42 +50,39 @@ TEST_F(ReuseCacheTest, StashKeepsSlotLiveAndReuses) {
 }
 
 
-// The reused backing carries stale data; halloc must zero it.
-TEST_F(ReuseCacheTest, ReusedBackingIsZeroed) {
-  // Request zeroing explicitly: tc->halloc defaults zero=false (only the public
-  // halloc() wrapper passes zero=1). The reuse path must honor it like the normal path.
-  void *h1 = t1->halloc(64, /*zero=*/true);
+// dev-rc: an object records its class's size, not the request, so a stashed slot
+// serves any request of its class, with that size.
+TEST_F(ReuseCacheTest, ReuseServesAnyRequestOfTheClass) {
+  // 152 and 160 both land in the 160-byte class.
+  void *h1 = t1->halloc(152);
+  auto *m1 = alaska::Mapping::from_handle_safe(h1);
   void *p1 = alaska::Mapping::translate(h1);
-  memset(p1, 0xAB, 64);
-
   t1->hfree(h1);
+  ASSERT_EQ(m1->get_pointer(), p1);
 
-  void *h2 = t1->halloc(64, /*zero=*/true);
-  void *p2 = alaska::Mapping::translate(h2);
-  ASSERT_EQ(p1, p2);  // confirm the cache path (same backing)
-  for (int i = 0; i < 64; i++)
-    ASSERT_EQ(((unsigned char *)p2)[i], 0u) << "byte " << i << " not zeroed";
+  void *h2 = t1->halloc(160);
+  ASSERT_EQ(h1, h2);
+  ASSERT_EQ(p1, alaska::Mapping::translate(h2));
+  ASSERT_EQ(t1->get_size(h2), 160u);
 }
 
 
-// Reusing a backing slot for a smaller request in the same class must update the
-// recorded size (size_slack), so get_size() reflects the NEW request.
-TEST_F(ReuseCacheTest, ReuseUpdatesSizeSlackWithinClass) {
-  // 160 and 144 are distinct 16-byte-aligned sizes that both land in size class 8
-  // (object_size 160), so they share a backing slot but have different size_of().
-  void *h1 = t1->halloc(160);
+// A reused handle starts as a new one does: refcount 0.
+TEST_F(ReuseCacheTest, ReusedHandleStartsAtZero) {
+  void *h1 = t1->halloc(48);
+  auto *m1 = alaska::Mapping::from_handle_safe(h1);
   void *p1 = alaska::Mapping::translate(h1);
-  ASSERT_EQ(t1->get_size(h1), 160u);
-  t1->hfree(h1);
+  m1->inc_refcount();
+  t1->hfree(h1);  // refcount 1: still uniquely owned, stashed
+  ASSERT_EQ(m1->get_pointer(), p1);
 
-  void *h2 = t1->halloc(144);
-  ASSERT_EQ(p1, alaska::Mapping::translate(h2));  // reused same backing
-  ASSERT_EQ(t1->get_size(h2), 144u);              // slack rewritten for the new request
+  void *h2 = t1->halloc(48);
+  ASSERT_EQ(h1, h2);
+  ASSERT_EQ(m1->get_refcount(), 0u);
 }
 
 
-// refcount > 1 is NOT uniquely owned: the cache must decline and free normally
-// (the slot ends up freelist-linked, i.e. is_free()).
+// refcount > 1 is NOT uniquely owned: the cache must decline and free normally.
 TEST_F(ReuseCacheTest, RefcountGreaterThanOneDeclines) {
   void *h1 = t1->halloc(48);
   auto *m1 = alaska::Mapping::from_handle_safe(h1);
@@ -99,8 +91,10 @@ TEST_F(ReuseCacheTest, RefcountGreaterThanOneDeclines) {
   m1->inc_refcount();
   ASSERT_EQ(m1->get_refcount(), 2u);
 
+  testing::internal::CaptureStdout();  // hfree warns about the count
   t1->hfree(h1);
-  // Declined -> normal free path cleared/overwrote the backing pointer (not stashed).
+  testing::internal::GetCapturedStdout();
+  // Declined -> the normal free overwrote the backing pointer (not stashed).
   ASSERT_NE(m1->get_pointer(), p1);
 }
 
@@ -137,4 +131,29 @@ TEST_F(ReuseCacheTest, OccupiedSlotFallsThrough) {
   void *h3 = t1->halloc(48);  // reuses the stashed h1
   ASSERT_EQ(h3, h1);
   ASSERT_EQ(p1, alaska::Mapping::translate(h3));
+}
+
+
+// The drain's and the GC's frees never stash: allow_reuse = false.
+TEST_F(ReuseCacheTest, FreeWithoutReuseDoesNotStash) {
+  void *h1 = t1->halloc(48);
+  auto *m1 = alaska::Mapping::from_handle_safe(h1);
+  void *p1 = alaska::Mapping::translate(h1);
+
+  t1->hfree(h1, /*allow_reuse=*/false);
+  ASSERT_NE(m1->get_pointer(), p1);
+}
+
+
+// A flush frees the stashed handle through the given cache: the slot is free and
+// its object goes back to its page.
+TEST_F(ReuseCacheTest, FlushFreesTheStash) {
+  void *h1 = t1->halloc(48);
+  auto *m1 = alaska::Mapping::from_handle_safe(h1);
+  void *p1 = alaska::Mapping::translate(h1);
+  t1->hfree(h1);
+  ASSERT_EQ(m1->get_pointer(), p1);
+
+  t1->flush_reuse_cache(*t2);  // as the barrier does, through its own cache
+  ASSERT_FALSE(rt.handle_table.is_live_handle(m1));
 }

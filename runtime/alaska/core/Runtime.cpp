@@ -133,6 +133,9 @@ namespace alaska {
 #endif
     tc->drain_deferred();
 #endif
+#if ALASKA_ENABLE_REUSE_CACHE
+    tc->flush_reuse_cache(*tc);
+#endif
     tcs.remove(tc);
     delete tc;
     tcs_lock.unlock();

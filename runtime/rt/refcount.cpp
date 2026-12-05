@@ -94,7 +94,7 @@ namespace alaska {
   static void gc_let_go(alaska::ThreadCache &tc, alaska::Mapping *m, bool dec_children) {
     void *h = m->to_handle();
     if (dec_children) ::alaska_hfree_dec_children(h);
-    tc.hfree(h);
+    tc.hfree(h, /*allow_reuse=*/false);
   }
 
   // One pass of the stackscan reclaim: free every zero-refcount handle that the
@@ -185,6 +185,12 @@ namespace alaska {
     // rt.tcs is stable: with_barrier holds tcs_lock.
     for (auto *tcx : rt.tcs)
       tcx->drain_deferred_locked(tc);
+#if ALASKA_ENABLE_REUSE_CACHE
+    // Every thread's reuse cache, before any heap walk: a kept handle reads live
+    // to the walks and to the reclaim, though the program freed it.
+    for (auto *tcx : rt.tcs)
+      tcx->flush_reuse_cache(tc);
+#endif
 
     size_t freed = 0;
 #if ALASKA_ENABLE_CYCLE_COLLECTION
