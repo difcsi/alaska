@@ -340,7 +340,8 @@ int alaska_is_handle(void *ptr) { return alaska::Mapping::is_handle(ptr); }
  *
  * Stops the world (via Anchorage's barrier) and runs synchronous trial-deletion
  * cycle collection over the buffered candidate roots, reclaiming any handles
- * that are only kept alive by reference cycles. Returns the number of handles
+ * that are only kept alive by reference cycles: they go to the zero-refcount set,
+ * for the stackscan reclaim to free. Returns the number of handles
  * reclaimed. Note the barrier has a minimum interval, so back-to-back calls may
  * return 0 simply because no barrier was taken.
  */
@@ -349,6 +350,11 @@ unsigned long alaska_collect_cycles(void) {
   // Make sure this thread has a thread cache *before* entering the barrier:
   // creating one needs locks the barrier already holds.
   auto *tc = get_tc_r();
+  // dev-rc: drain this thread's deferred frees first, as the barrier thread drains
+  // every thread's before it collects. A queued handle still reads live: traced as
+  // a member, its recorded decs would land on counts trial deletion already took.
+  // (Other threads' queues: the barrier thread's drain, Task 7b.)
+  tc->drain_deferred();
   unsigned long reclaimed = 0;
   rt.with_barrier([&]() { reclaimed = rt.cycle_collector.collect(*tc); });
   return reclaimed;
@@ -363,6 +369,11 @@ unsigned long alaska_cycle_candidate_count(void) {
 unsigned long alaska_cycles_collected(void) {
   return alaska::Runtime::get().cycle_collector.total_collected();
 }
+#else
+// No cycle collector in this build.
+unsigned long alaska_collect_cycles(void) { return 0; }
+unsigned long alaska_cycle_candidate_count(void) { return 0; }
+unsigned long alaska_cycles_collected(void) { return 0; }
 #endif  // ALASKA_ENABLE_CYCLE_COLLECTION
 }  // extern "C"
 

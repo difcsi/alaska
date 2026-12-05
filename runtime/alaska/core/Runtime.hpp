@@ -29,6 +29,9 @@
 #include <alaska/work/BarrierWorker.hpp>
 
 #include <alaska/util/HtlbCache.hpp>
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+#include <alaska/core/CycleCollector.hpp>
+#endif
 
 
 namespace alaska {
@@ -58,6 +61,14 @@ namespace alaska {
 
     // Huge object allocator for objects >= max_large_size (bypasses handle table)
     alaska::HugeAllocator huge_allocator;
+
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    // Anchorage's cycle collector. Reference counting alone cannot reclaim
+    // cycles of handles, so this runs synchronous trial-deletion cycle
+    // collection under the same stop-the-world barrier Anchorage uses to
+    // compact the heap. See alaska/core/CycleCollector.hpp.
+    alaska::CycleCollector cycle_collector;
+#endif
 
 #ifdef ALASKA_SWAP_SUPPORT
     bool has_swap_space(void) const { return swap_space != nullptr; }

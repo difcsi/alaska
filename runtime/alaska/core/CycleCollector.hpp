@@ -42,7 +42,7 @@ namespace alaska {
   // and a "buffered" flag. The `Mapping` is a fully packed 8 bytes with no room
   // to spare, so we keep that state in side tables here instead of stealing
   // more bits from the handle.
-  class CycleCollector {
+  class CycleCollector : public alaska::InternalHeapAllocated {
    public:
     enum class Color : uint8_t {
       Black = 0,  // in use or free (the default for any handle we've not touched)

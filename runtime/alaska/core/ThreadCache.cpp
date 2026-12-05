@@ -19,6 +19,9 @@
 #include <alaska/util/utils.h>
 #include <alaska/util/lphash_set.h>
 #include <alaska/heaps/HugeAllocator.hpp>
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+#include <alaska/handles/gc_bitmaps.hpp>
+#endif
 
 #include <execinfo.h>
 #include <dlfcn.h>
@@ -31,8 +34,6 @@ extern "C" void *__libc_realloc(void *ptr, size_t size);
 
 // The refcount runtime is in rt/refcount.cpp, only in libalaska -- the reverse of
 // the core->rt dependency -- so these are weak and every call is address-guarded.
-// Drop a freed handle from the zero-refcount nullcount set.
-extern "C" void alaska_nullcount_forget(void *handle) __attribute__((weak));
 #if ALASKA_ENABLE_REFCOUNT
 // Drop the references an object held, on free. A no-op if ALASKA_NO_FREE_DEC is set.
 extern "C" void alaska_hfree_dec_children(void *handle) __attribute__((weak));
@@ -42,6 +43,16 @@ extern "C" void alaska_dec_refcount(void *handle) __attribute__((weak));
 
 
 namespace alaska {
+
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+  // Drop a freed handle from the zero-refcount nullcount set (rt/refcount.cpp's
+  // alaska_nullcount_forget, done here: the set is in the core). Gated on the hint.
+  static inline void nullcount_forget(alaska::Mapping *m) {
+    if (!m->is_on_nullcount()) return;
+    alaska::gc::nullcount_bm_clear(m);
+    m->set_on_nullcount(false);
+  }
+#endif
 
   // A foreign pointer comes from glibc's malloc, not from Alaska: for example
   // the result of vasprintf, or of memalign in the LD_PRELOAD mode.
@@ -441,7 +452,7 @@ namespace alaska {
     // Likewise drop it from the zero-refcount nullcount set: a reused slot must not
     // inherit a stale "on nullcount" entry and be wrongly reclaimed. Gated on the
     // per-Mapping hint.
-    if (m->is_on_nullcount() && &alaska_nullcount_forget) alaska_nullcount_forget(handle);
+    nullcount_forget(m);
 #endif
 #ifdef ALASKA_SWAP_SUPPORT
     if (unlikely(m->is_swapped_out())) {
@@ -496,7 +507,7 @@ namespace alaska {
 
 #if ALASKA_ENABLE_CYCLE_COLLECTION
     this->runtime.cycle_collector.forget(m);
-    if (m->is_on_nullcount() && &alaska_nullcount_forget) alaska_nullcount_forget(handle);
+    nullcount_forget(m);
 #endif
 
     size_t size = this->get_size(handle);

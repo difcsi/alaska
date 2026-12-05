@@ -1,11 +1,12 @@
 #include <gtest/gtest.h>
 #include <alaska.h>
-#include "alaska/Logger.hpp"
+#include "alaska/util/Logger.hpp"
 #include "gtest/gtest.h"
 
-#include <alaska/Runtime.hpp>
-#include <alaska/ThreadCache.hpp>
-#include <alaska/CycleCollector.hpp>
+#include <alaska/core/Runtime.hpp>
+#include <alaska/core/ThreadCache.hpp>
+#include <alaska/core/CycleCollector.hpp>
+#include <alaska/handles/gc_bitmaps.hpp>
 
 #include <map>
 #include <set>
@@ -80,6 +81,40 @@ class CycleTest : public ::testing::Test {
   }
 
   bool is_freed(alaska::Mapping *m) { return coll->freed.find(m) != coll->freed.end(); }
+
+  // On the zero-refcount set: the bitmap bit and the mapping's hint agree.
+  bool on_nullcount(alaska::Mapping *m) {
+    ck::vec<alaska::Mapping *> all;
+    alaska::gc::nullcount_bm_collect(all);
+    bool found = false;
+    for (auto *x : all)
+      if (x == m) found = true;
+    EXPECT_EQ(found, m->is_on_nullcount());
+    return found;
+  }
+
+  // A real heap object of `size` bytes, zeroed to its slot end.
+  void *object(size_t size) {
+    void *h = tc->halloc(size);
+    void *p = alaska::Mapping::is_handle(h) ? alaska::Mapping::from_handle(h)->get_pointer() : h;
+    memset(p, 0, tc->get_size(h));
+    return h;
+  }
+  void **words(void *h) {
+    return (void **)(alaska::Mapping::is_handle(h) ? alaska::Mapping::from_handle(h)->get_pointer()
+                                                   : h);
+  }
+  alaska::Mapping *map(void *h) { return alaska::Mapping::from_handle(h); }
+  // A heap store of `to` into word `i` of `from`, counted as the store barrier would.
+  void store(void *from, int i, void *to) {
+    words(from)[i] = to;
+    map(to)->inc_refcount();
+  }
+  // Free a heap object after dropping what it holds.
+  void release(void *h) {
+    memset(words(h), 0, tc->get_size(h));
+    tc->hfree(h);
+  }
 
   alaska::Mapping storage[64];
   int used = 0;
@@ -270,12 +305,23 @@ TEST_F(CycleTest, HeapGarbageCycleIsCollected) {
   // directly without a barrier manager.
   size_t reclaimed = runtime.cycle_collector.collect(*tc);
 
-  // Both members of the garbage cycle are hfree'd. (We assert on the collector's
-  // result rather than is_free(): once a handle is freed its slot is reused as a
-  // free-list link, so is_free() no longer reflects it.)
+  // Both members of the garbage cycle are handed to the zero-refcount set at
+  // refcount 0, still allocated: the stackscan reclaim frees them once no stack
+  // holds them.
   ASSERT_EQ(reclaimed, 2u);
   ASSERT_EQ(runtime.cycle_collector.total_collected(), 2u);
   ASSERT_EQ(runtime.cycle_collector.candidate_count(), 0u);
+  EXPECT_EQ(a->get_refcount(), 0u);
+  EXPECT_EQ(b->get_refcount(), 0u);
+  EXPECT_TRUE(runtime.handle_table.is_live_handle(a));
+  EXPECT_TRUE(runtime.handle_table.is_live_handle(b));
+  EXPECT_TRUE(on_nullcount(a));
+  EXPECT_TRUE(on_nullcount(b));
+
+  tc->hfree(ha);
+  tc->hfree(hb);
+  EXPECT_FALSE(on_nullcount(a));
+  EXPECT_FALSE(on_nullcount(b));
 }
 
 
@@ -300,4 +346,109 @@ TEST_F(CycleTest, ForgottenHandleIsDropped) {
   // With b gone, a is no longer part of a cycle, so nothing new is collected.
   ASSERT_EQ(reclaimed, 0u);
   ASSERT_FALSE(is_freed(a));
+}
+
+
+// A cycle a <-> b held by a raw (>= 4 KB) object is live: the raw object is not
+// a graph node, so its reference stays an external count through trial deletion.
+TEST_F(CycleTest, HeapCycleHeldByRawObjectIsPreserved) {
+  void *ha = object(64), *hb = object(64);
+  void *raw = object(8192);
+  ASSERT_FALSE(alaska::Mapping::is_handle(raw));
+  store(ha, 0, hb);
+  store(hb, 0, ha);
+  store(raw, 7, ha);
+  runtime.cycle_collector.register_candidate(map(ha));
+  runtime.cycle_collector.register_candidate(map(hb));
+
+  EXPECT_EQ(runtime.cycle_collector.collect(*tc), 0u);
+  EXPECT_EQ(map(ha)->get_refcount(), 2u);
+  EXPECT_EQ(map(hb)->get_refcount(), 1u);
+  EXPECT_FALSE(on_nullcount(map(ha)));
+  EXPECT_FALSE(on_nullcount(map(hb)));
+
+  release(raw);
+  map(ha)->dec_refcount();
+  release(ha);
+  release(hb);
+}
+
+
+// The same cycle kept alive by a pinned member, or by a count from outside the
+// heap, survives with its refcounts restored.
+TEST_F(CycleTest, HeapCycleHeldByPinOrExternalCountIsPreserved) {
+  for (int pinned = 0; pinned < 2; pinned++) {
+    void *ha = object(64), *hb = object(64);
+    store(ha, 0, hb);
+    store(hb, 0, ha);
+    if (pinned)
+      map(ha)->set_pinned(true);
+    else
+      map(ha)->inc_refcount();
+    runtime.cycle_collector.register_candidate(map(ha));
+    runtime.cycle_collector.register_candidate(map(hb));
+
+    EXPECT_EQ(runtime.cycle_collector.collect(*tc), 0u);
+    EXPECT_EQ(map(ha)->get_refcount(), pinned ? 1u : 2u);
+    EXPECT_EQ(map(hb)->get_refcount(), 1u);
+    EXPECT_FALSE(on_nullcount(map(ha)));
+    EXPECT_FALSE(on_nullcount(map(hb)));
+
+    if (pinned)
+      map(ha)->set_pinned(false);
+    else
+      map(ha)->dec_refcount();
+    release(ha);
+    release(hb);
+  }
+}
+
+
+// A self-loop on the heap is collected; it and a collected 2-cycle give their
+// slots back, at refcount 0, once freed.
+TEST_F(CycleTest, CollectedSlotsAreReusable) {
+  void *ha = object(64), *hb = object(64), *hs = object(64);
+  store(ha, 0, hb);
+  store(hb, 0, ha);
+  store(hs, 1, hs);
+  for (void *h : {ha, hb, hs})
+    runtime.cycle_collector.register_candidate(map(h));
+
+  EXPECT_EQ(runtime.cycle_collector.collect(*tc), 3u);
+  for (void *h : {ha, hb, hs}) {
+    EXPECT_EQ(map(h)->get_refcount(), 0u);
+    EXPECT_TRUE(on_nullcount(map(h)));
+  }
+  // What the stackscan reclaim does with them: free, without a second dec of
+  // what they hold (trial deletion already took those edges out).
+  for (void *h : {ha, hb, hs})
+    tc->hfree(h);
+
+  int reused = 0;
+  ck::vec<void *> fresh;
+  for (int k = 0; k < 4096 && reused < 3; k++) {
+    void *h = tc->halloc(64);
+    fresh.push(h);
+    if (h == ha || h == hb || h == hs) {
+      reused++;
+      EXPECT_EQ(map(h)->get_refcount(), 0u);
+      EXPECT_FALSE(on_nullcount(map(h)));
+    }
+  }
+  EXPECT_EQ(reused, 3);
+  for (void *h : fresh)
+    tc->hfree(h);
+}
+
+
+// hfree takes a buffered candidate out of the collector before its slot recycles.
+TEST_F(CycleTest, HfreeForgetsTheCandidate) {
+  void *h = object(64);
+  map(h)->inc_refcount();
+  runtime.cycle_collector.register_candidate(map(h));
+  ASSERT_EQ(runtime.cycle_collector.candidate_count(), 1u);
+  map(h)->dec_refcount();
+  tc->hfree(h);
+  EXPECT_EQ(runtime.cycle_collector.candidate_count(), 0u);
+  EXPECT_EQ(runtime.cycle_collector.collect(*tc), 0u);
 }

@@ -115,6 +115,16 @@ int  alaska_gc_present_test(void *handle);
 // How many present_mark calls have hit a handle so far (diagnostic).
 unsigned long alaska_gc_present_mark_count(void);
 
+// Cycle collection (Bacon & Rajan trial deletion) over the handles whose count
+// dropped to a non-zero value. Proven garbage goes to the zero-refcount set. All
+// three return 0 unless the runtime was built with ALASKA_ENABLE_CYCLE_COLLECTION.
+// Collect now; returns the number of handles found garbage.
+unsigned long alaska_collect_cycles(void);
+// Number of candidate cycle roots currently buffered.
+unsigned long alaska_cycle_candidate_count(void);
+// Total number of handles the cycle collector has found garbage so far.
+unsigned long alaska_cycles_collected(void);
+
 #endif  // ALASKA_ENABLE_REFCOUNT
 
 

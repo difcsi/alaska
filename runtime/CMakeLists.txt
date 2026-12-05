@@ -79,8 +79,14 @@ file(GLOB_RECURSE CORE_SOURCES CONFIGURE_DEPENDS
 # runtime yet; each port task removes its entries. rt/liballocs_export.cpp is
 # kept out by not being listed in ALASKA_RT_SOURCES.
 set(ALASKA_UNPORTED_REGEX
-  "/alaska/core/(CycleCollector|InternalOperators)\\.cpp$|/test/(cycle|reusecache)_test\\.cpp$")
+  "/alaska/core/InternalOperators\\.cpp$|/test/reusecache_test\\.cpp$")
 list(FILTER CORE_SOURCES EXCLUDE REGEX "${ALASKA_UNPORTED_REGEX}")
+
+# The cycle collector and its gtests exist only with ALASKA_ENABLE_CYCLE_COLLECTION.
+set(ALASKA_NO_CYCLE_REGEX "/alaska/core/CycleCollector\\.cpp$|/test/cycle_test\\.cpp$")
+if(NOT ALASKA_ENABLE_CYCLE_COLLECTION)
+  list(FILTER CORE_SOURCES EXCLUDE REGEX "${ALASKA_NO_CYCLE_REGEX}")
+endif()
 
 # dev-rc: swap is not supported. The mapping word has no bits for dev's swap
 # encoding or fault/trace flags (ALASKA_SWAP_SUPPORT is never defined).
@@ -336,6 +342,9 @@ if (ALASKA_ENABLE_TESTING)
   list(FILTER TEST_SOURCES EXCLUDE REGEX "/test/rt/")
   list(FILTER TEST_SOURCES EXCLUDE REGEX "${ALASKA_UNPORTED_REGEX}") # dev-rc: unported
   list(FILTER TEST_SOURCES EXCLUDE REGEX "${ALASKA_NO_SWAP_REGEX}") # dev-rc: swap is not supported
+  if(NOT ALASKA_ENABLE_CYCLE_COLLECTION)
+    list(FILTER TEST_SOURCES EXCLUDE REGEX "${ALASKA_NO_CYCLE_REGEX}")
+  endif()
 
 
 	add_executable(
