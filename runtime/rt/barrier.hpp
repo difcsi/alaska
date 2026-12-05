@@ -37,6 +37,10 @@ struct AlaskaThreadState {
   int left_epoch;
   // dev-rc: the thread runs only the runtime; the present scan skips it.
   bool holds_no_roots;
+  // dev-rc: the thread's id (set at join), and whether a barrier has said it
+  // did not stop.
+  long tid;
+  bool said_no_stop;
 #define ALASKA_JOIN_REASON_NOT_JOINED -1        // This thread has not joined the barrier.
 #define ALASKA_JOIN_REASON_SIGNAL 0        // This thread was signalled.
 #define ALASKA_JOIN_REASON_SAFEPOINT 1     // This thread was at a safepoint
