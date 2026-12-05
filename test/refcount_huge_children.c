@@ -37,7 +37,8 @@ int main(void) {
 #else
 
 // 16384 handles * 8 bytes = 128 KiB, comfortably above the huge-object threshold
-// (0xFFFF = 64 KiB-ish), so the array is allocated as a huge object (no Mapping).
+// (huge_object_thresh, 4 KiB), so the array is allocated as a huge object (no Mapping).
+// The children (sizeof(long)) stay well below it, so each one is a real handle.
 #define N 16384
 
 // A huge object is returned as its raw backing pointer (top bit clear -> non-negative),
@@ -46,8 +47,8 @@ int main(void) {
 static int is_huge_ptr(void *p) { return (intptr_t)p >= 0; }
 
 int main(void) {
-  void **huge = (void **)halloc(N * sizeof(void *));  // huge: array of handles
-  void **keep = (void **)halloc(N * sizeof(void *));   // keepalive: holds the children live
+  void **huge = (void **)alaska_halloc(N * sizeof(void *));  // huge: array of handles
+  void **keep = (void **)alaska_halloc(N * sizeof(void *));   // keepalive: holds the children live
   if (!huge || !keep) {
     fprintf(stderr, "[refcount_huge_children] halloc failed\n");
     return 1;
@@ -64,7 +65,7 @@ int main(void) {
 
   unsigned long rc_before[N];
   for (long i = 0; i < N; i++) {
-    void *child = halloc(sizeof(long));
+    void *child = alaska_halloc(sizeof(long));
     if (!child) {
       fprintf(stderr, "[refcount_huge_children] child halloc failed at %ld\n", i);
       return 1;
@@ -82,7 +83,7 @@ int main(void) {
   // Free the huge array. With the fix this walks its words and decrements each child;
   // huge objects bypass the deferred queue and free inline, so the decrements have
   // landed by the time hfree returns.
-  hfree(huge);
+  alaska_hfree(huge);
 
   long bad = 0;
   for (long i = 0; i < N; i++) {

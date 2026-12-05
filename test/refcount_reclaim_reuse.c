@@ -49,7 +49,7 @@ struct node {
 __attribute__((noinline)) static struct node *build(long n) {
   struct node *head = NULL;
   for (long i = 0; i < n; i++) {
-    struct node *p = (struct node *)halloc(sizeof *p);
+    struct node *p = (struct node *)alaska_halloc(sizeof *p);
     if (!p) {
       fprintf(stderr, "[refcount_reclaim_reuse] halloc failed at %ld\n", i);
       exit(1);
@@ -78,7 +78,7 @@ __attribute__((noinline)) static void destroy(struct node *head) {
   while (head) {
     struct node *nx = head->next;
     head->next = NULL;  // dec barrier: child -> refcount 0 (enters nullcount_map)
-    hfree(head);        // free the node, recycling its mapping slot
+    alaska_hfree(head);        // free the node, recycling its mapping slot
     head = nx;
   }
 }
