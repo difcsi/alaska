@@ -328,8 +328,9 @@ TEST_F(Liballocs, ReallocAcrossTheHandleLine) {
 class LiballocsReuse : public Liballocs {
  public:
   void SetUp() override {
-    if (getenv("ALASKA_NO_FREE_DEC_DEFER") == nullptr)
+    if (getenv("ALASKA_NO_FREE_DEC_DEFER") == nullptr) {
       GTEST_SKIP() << "only a synchronous free stashes: run with ALASKA_NO_FREE_DEC_DEFER=1";
+    }
     Liballocs::SetUp();
   }
 };
@@ -344,26 +345,43 @@ static std::string kinds_of(void *base) {
   return out;
 }
 
+// 48 bytes is class 48, but class 64 with an 8-byte reserve: a reuse lookup that
+// forgot the reserve would look in the wrong class and miss the stash.
+static constexpr size_t kReuseSize = 48;
+
+// The last event of `kind` for `base`.
+static const Event *find_last(Kind kind, void *base) {
+  size_t n = g_nevents.load();
+  if (n > kMaxEvents) n = kMaxEvents;
+  for (size_t i = n; i-- > 0;)
+    if (g_events[i].kind == kind && g_events[i].base == base) return &g_events[i];
+  return nullptr;
+}
+
 TEST_F(LiballocsReuse, FreeStashReuse) {
   bool reused = false;
   for (int attempt = 0; attempt < 10 && !reused; attempt++) {
     g_nevents = 0;
-    void *h = alaska_halloc(40);
+    void *h = alaska_halloc(kReuseSize);
     char *base = base_of(h);
     alaska_hfree(h);
     if (!alaska_is_live_handle(h)) continue;  // not stashed, or flushed already
-    void *r = alaska_halloc(40);
+    void *r = alaska_halloc(kReuseSize);
     if (r != h || base_of(r) != base) {
       alaska_hfree(r);
       continue;
     }
     reused = true;
     EXPECT_EQ(kinds_of(base), "AFA");
-    auto *e = find(ALLOC, base);
+    // the reuse's own notification: the request, not the class or reserve
+    auto *e = find_last(ALLOC, base);
     ASSERT_NE(e, nullptr);
-    EXPECT_EQ(e->size, 40ul);
+    EXPECT_NE(e, find(ALLOC, base));
+    EXPECT_EQ(e->size, kReuseSize);
     // reused objects are zeroed and seeded again
-    if (kReserve) EXPECT_EQ(*insert_of(base), kInsert);
+    if (kReserve) {
+      EXPECT_EQ(*insert_of(base), kInsert);
+    }
     alaska_hfree(r);
   }
   EXPECT_TRUE(reused);
@@ -373,7 +391,7 @@ TEST_F(LiballocsReuse, FlushDoesNotNotifyAgain) {
   bool stashed = false;
   for (int attempt = 0; attempt < 10 && !stashed; attempt++) {
     g_nevents = 0;
-    void *h = alaska_halloc(40);
+    void *h = alaska_halloc(kReuseSize);
     char *base = base_of(h);
     alaska_hfree(h);
     stashed = alaska_is_live_handle(h);

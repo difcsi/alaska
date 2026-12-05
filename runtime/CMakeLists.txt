@@ -385,8 +385,13 @@ if (ALASKA_ENABLE_TESTING)
     if(ALASKA_ENABLE_REUSE_CACHE)
       add_test(NAME LiballocsReuse.SynchronousFree
         COMMAND alaska_rt_test --gtest_filter=LiballocsReuse.*)
-      set_tests_properties(LiballocsReuse.SynchronousFree
-        PROPERTIES ENVIRONMENT ALASKA_NO_FREE_DEC_DEFER=1)
+      # Both must run and pass: a skip (the variable lost) or a filter that
+      # matches nothing must not pass. PASS_REGULAR_EXPRESSION overrides the exit
+      # code, so a failure is caught by the count and by FAIL_REGULAR_EXPRESSION.
+      set_tests_properties(LiballocsReuse.SynchronousFree PROPERTIES
+        ENVIRONMENT ALASKA_NO_FREE_DEC_DEFER=1
+        PASS_REGULAR_EXPRESSION "\\[  PASSED  \\] 2 tests\\."
+        FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]")
     endif()
   endif()
 
