@@ -136,6 +136,13 @@ do
 				phase="compile"
 				shift
 				;;
+			# Relocatable link (cilly/allocscc do): the bitcode sections go
+			# through ld -r to the final link, which is the one transformed.
+			-r|-Wl,-r)
+				phase="reloc"
+				COLLECT_CLANG_ARGS+=("$1")
+				shift
+				;;
 			# Preprocess only (cilly/allocscc do): no bitcode, no link.
 			-E)
 				phase="preprocess"
@@ -176,6 +183,10 @@ PIE_FLAGS=(-no-pie)
 
 if [ "$phase" = "preprocess" ]; then
 	$CLANG -Wno-unused-command-line-argument -I${PFX}/include ${COLLECT_CLANG_ARGS[@]} `alaska-config --cflags`
+	exit
+elif [ "$phase" = "reloc" ]; then
+	# No ldscript (it implies -pie, which ld -r refuses), no runtime libs.
+	$CLANG -no-pie -Wno-unused-command-line-argument ${COLLECT_CLANG_ARGS[@]}
 	exit
 elif [ "$phase" = "compile" ]; then
   # -Xclang -disable-llvm-passes
