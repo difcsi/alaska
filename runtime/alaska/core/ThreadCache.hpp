@@ -121,7 +121,9 @@ namespace alaska {
 
     // Not alaska_attr_malloc: a handle that stays a handle is returned as is.
     void *hrealloc(void *handle, size_t new_size);
-    void hfree(void *handle);
+    // `allow_reuse`: the reuse cache may keep the handle (ALASKA_ENABLE_REUSE_CACHE).
+    // A drain or the GC frees with false: what it frees was not this thread's.
+    void hfree(void *handle, bool allow_reuse = true);
 
 
     // Non-handle allocation and deallocation routines.
@@ -156,6 +158,13 @@ namespace alaska {
     // thread cache's) and the frees go through `freer`, the caller's own cache,
     // as this cache's thread may be stopped inside its allocator.
     void drain_deferred_locked(ThreadCache &freer);
+#endif
+
+#if ALASKA_ENABLE_REUSE_CACHE
+    // Free every handle the reuse cache holds, through `freer`. The barrier does
+    // it before any heap walk, through its own cache with the world stopped (so
+    // no barrier leaves a stash behind), and del_threadcache through this one.
+    void flush_reuse_cache(ThreadCache &freer);
 #endif
 
 #if ALASKA_ENABLE_DEFER_RC
@@ -208,6 +217,27 @@ namespace alaska {
     alaska::Mapping **inc_log = nullptr;
     size_t inc_log_cap = 0;
     size_t inc_log_head = 0;
+#endif
+
+#if ALASKA_ENABLE_REUSE_CACHE
+    // Perceus-flavored reuse cache, one entry per size class. A handle this
+    // thread frees while it is uniquely owned (refcount <= 1, not pinned, not on
+    // the zero-refcount set), whose object is on this class's active page, is kept
+    // here whole -- the mapping still points at the object, whose header still
+    // names the mapping -- and the next halloc of the class hands it out again,
+    // skipping the handle slab and the page's free list.
+    //
+    // The barrier frees every entry, so a stash and its reuse each run as a
+    // no-stop region: a stopped thread holds no entry it has half written or
+    // half taken.
+    struct ReuseEntry {
+      alaska::Mapping *m = nullptr;
+      void *ptr = nullptr;
+      alaska::SizedPage *page = nullptr;
+    };
+    ReuseEntry reuse_cache[alaska::num_size_classes];
+    bool stash(alaska::Mapping *m, void *ptr);
+    void *reuse(int cls);
 #endif
 
     alaska::Mapping *reverse_lookup(void *heap_ptr);

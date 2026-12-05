@@ -75,18 +75,14 @@ file(GLOB_RECURSE CORE_SOURCES CONFIGURE_DEPENDS
   "alaska/*.c"
 )
 
-# dev-rc: unported. main-rc sources (and gtests) that do not build on dev's
-# runtime yet; each port task removes its entries. rt/liballocs_export.cpp is
-# kept out by not being listed in ALASKA_RT_SOURCES.
-set(ALASKA_UNPORTED_REGEX
-  "/test/reusecache_test\\.cpp$")
-list(FILTER CORE_SOURCES EXCLUDE REGEX "${ALASKA_UNPORTED_REGEX}")
-
 # The cycle collector and its gtests exist only with ALASKA_ENABLE_CYCLE_COLLECTION.
 set(ALASKA_NO_CYCLE_REGEX "/alaska/core/CycleCollector\\.cpp$|/test/cycle_test\\.cpp$")
 if(NOT ALASKA_ENABLE_CYCLE_COLLECTION)
   list(FILTER CORE_SOURCES EXCLUDE REGEX "${ALASKA_NO_CYCLE_REGEX}")
 endif()
+
+# The reuse cache's gtests, only with ALASKA_ENABLE_REUSE_CACHE.
+set(ALASKA_NO_REUSE_REGEX "/test/reusecache_test\\.cpp$")
 
 # dev-rc: swap is not supported. The mapping word has no bits for dev's swap
 # encoding or fault/trace flags (ALASKA_SWAP_SUPPORT is never defined).
@@ -145,6 +141,7 @@ if(NOT ALASKA_CORE_ONLY) # -----------------------------------------------------
   find_library(LIBUNWIND_LIBRARIES NAMES unwind)
   message(STATUS "UNWIND: ${LIBUNWIND_LIBRARIES}")
 
+  # dev-rc: rt/liballocs_export.cpp is kept out by not being listed here.
   set(ALASKA_RT_SOURCES
     rt/init.cpp
     rt/halloc.cpp
@@ -340,10 +337,12 @@ if (ALASKA_ENABLE_TESTING)
   file(GLOB_RECURSE TEST_SOURCES CONFIGURE_DEPENDS "test/*.cpp")
   # test/rt/ goes into alaska_rt_test below.
   list(FILTER TEST_SOURCES EXCLUDE REGEX "/test/rt/")
-  list(FILTER TEST_SOURCES EXCLUDE REGEX "${ALASKA_UNPORTED_REGEX}") # dev-rc: unported
   list(FILTER TEST_SOURCES EXCLUDE REGEX "${ALASKA_NO_SWAP_REGEX}") # dev-rc: swap is not supported
   if(NOT ALASKA_ENABLE_CYCLE_COLLECTION)
     list(FILTER TEST_SOURCES EXCLUDE REGEX "${ALASKA_NO_CYCLE_REGEX}")
+  endif()
+  if(NOT ALASKA_ENABLE_REUSE_CACHE)
+    list(FILTER TEST_SOURCES EXCLUDE REGEX "${ALASKA_NO_REUSE_REGEX}")
   endif()
 
 

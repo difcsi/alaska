@@ -86,6 +86,19 @@ namespace alaska {
   }
 #endif
 
+#if ALASKA_ENABLE_REUSE_CACHE
+  // ALASKA_NO_REUSE_CACHE, read once at load: free every handle at once, keep none
+  // for reuse (a diagnostic).
+  static bool reuse_cache_on = true;
+  __attribute__((constructor)) static void read_reuse_cache_switch(void) {
+    if (getenv("ALASKA_NO_REUSE_CACHE") == nullptr) return;
+    reuse_cache_on = false;
+    fprintf(stderr,
+        "alaska: ALASKA_NO_REUSE_CACHE is set: freed handles are never kept for reuse (a "
+        "diagnostic); unset it to reuse them\n");
+  }
+#endif
+
   ThreadCache::ThreadCache(int id, alaska::Runtime &rt)
       : id(id)
       , runtime(rt) {
@@ -313,6 +326,12 @@ namespace alaska {
       return runtime.huge_allocator.alloc(size);
     }
 
+#if ALASKA_ENABLE_REUSE_CACHE
+    if (reuse_cache[alaska::size_to_class(size)].m != nullptr) {
+      void *h = reuse(alaska::size_to_class(size));
+      if (h != nullptr) return h;
+    }
+#endif
 
 
     // Allocate a mapping. This *must* succeed (it is an error to return null).
@@ -460,7 +479,7 @@ namespace alaska {
 
 
 
-  LTO_INLINE void ThreadCache::hfree(void *handle) {
+  LTO_INLINE void ThreadCache::hfree(void *handle, bool allow_reuse) {
     FTR_SCOPE("hfree");
     alaska::Mapping *m = FTR_EXPR("GetMapping", alaska::Mapping::from_handle_safe(handle));
 
@@ -504,6 +523,12 @@ namespace alaska {
     }
 #endif
 
+#if ALASKA_ENABLE_REUSE_CACHE
+    if (allow_reuse && stash(m, m->get_pointer())) return;
+#else
+    (void)allow_reuse;
+#endif
+
     // --- Free the data allocation --- //
     this->free_object(*m, m->get_pointer());
 
@@ -518,6 +543,55 @@ namespace alaska {
     }
     return;
   }
+
+#if ALASKA_ENABLE_REUSE_CACHE
+  // Keep a handle hfree is freeing, if it is uniquely owned and its object is on
+  // its class's active page, and the class's entry is free. hfree has taken it out
+  // of the GC's sets already.
+  LTO_INLINE bool ThreadCache::stash(alaska::Mapping *m, void *ptr) {
+    if (!reuse_cache_on) return false;
+    if (m->get_refcount() > 1 || m->is_pinned() || m->is_on_nullcount()) return false;
+    int cls = alaska::size_to_class(alaska::ObjectHeader::from(ptr)->object_size());
+    alaska::SizedPage *page = bins[cls].active;
+    if (page == nullptr || (alaska::HeapPage *)page != alaska::Heap::get_page(ptr)) return false;
+    alaska::NoStopRegion ns;
+    if (reuse_cache[cls].m != nullptr) return false;
+    reuse_cache[cls] = ReuseEntry{m, ptr, page};
+    return true;
+  }
+
+  // Hand out the class's kept handle as a new one: refcount 0, no flags, on no GC
+  // set (a decrement may have put it on the zero-refcount set meanwhile). One that
+  // the active page has moved on from is freed instead. Null: nothing reused.
+  __attribute__((noinline)) void *ThreadCache::reuse(int cls) {
+    ReuseEntry e;
+    {
+      alaska::NoStopRegion ns;
+      e = reuse_cache[cls];
+      if (e.m == nullptr) return nullptr;  // a barrier freed it
+      reuse_cache[cls] = ReuseEntry{};
+      if (e.page == bins[cls].active) {
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+        nullcount_forget(e.m);
+#endif
+        e.m->reset();
+        e.m->set_pointer(e.ptr);
+        return e.m->to_handle(0);
+      }
+    }
+    this->hfree(e.m->to_handle(0), /*allow_reuse=*/false);
+    return nullptr;
+  }
+
+  void ThreadCache::flush_reuse_cache(ThreadCache &freer) {
+    for (size_class_t cls = 0; cls < alaska::num_size_classes; cls++) {
+      alaska::Mapping *m = reuse_cache[cls].m;
+      if (m == nullptr) continue;
+      reuse_cache[cls] = ReuseEntry{};
+      freer.hfree(m->to_handle(0), /*allow_reuse=*/false);
+    }
+  }
+#endif
 
 #if ALASKA_ENABLE_REFCOUNT
   // Backpressure caps for deferred dec-on-free (see defer_free): how long freed
@@ -625,7 +699,7 @@ namespace alaska {
     for (auto *h : deferred_frees) {
       alaska::Mapping *m = alaska::Mapping::from_handle_safe(h);
       if (m != nullptr && m->is_free()) continue;
-      freer.hfree(h);
+      freer.hfree(h, /*allow_reuse=*/false);
     }
     deferred_frees.clear_with_capacity();
     deferred_bytes = 0;

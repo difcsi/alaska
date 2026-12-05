@@ -23,12 +23,12 @@ TEST_F(CensusTest, CountsLiveHandlesOnly) {
   void *a = tc->halloc(32);
   void *b = tc->halloc(64);
   void *c = tc->halloc(128);
-  tc->hfree(b);
+  tc->hfree(b, /*allow_reuse=*/false);  // freed now, not kept by the reuse cache
   auto c1 = rt.handle_table.census_handles();
   EXPECT_EQ(c1.total, c0.total + 2);
   EXPECT_EQ(c1.nonzero_refcount, 0u);
-  tc->hfree(a);
-  tc->hfree(c);
+  tc->hfree(a, false);
+  tc->hfree(c, false);
   EXPECT_EQ(rt.handle_table.census_handles().total, c0.total);
 }
 

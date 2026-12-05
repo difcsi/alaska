@@ -61,14 +61,15 @@ alaska_option(ALASKA_YUKON_INVAL 0)
 #                                   (ALASKA_PROBE=1); characterization builds only.
 #   ALASKA_ENABLE_DEFER_RC          deferred (Levanoni-Petrank) increments, applied
 #                                   in a batch at the barrier. Needs REFCOUNT.
-#   ALASKA_ENABLE_REUSE_CACHE       Perceus-style reuse of freed handles. Needs REFCOUNT.
+#   ALASKA_ENABLE_REUSE_CACHE       Perceus-style reuse of freed handles. Needs REFCOUNT;
+#                                   on with it by default, as on main-rc.
 alaska_switch(ALASKA_ENABLE_REFCOUNT         ON)
 alaska_switch(ALASKA_ENABLE_CYCLE_COLLECTION ON)
 alaska_switch(ALASKA_ENABLE_ANCHORAGE        ON)
 alaska_switch(ALASKA_ENABLE_EVENT_COUNTERS   OFF)
 alaska_switch(ALASKA_ENABLE_CACHE_PROBE      OFF)
 alaska_switch(ALASKA_ENABLE_DEFER_RC         OFF)
-alaska_switch(ALASKA_ENABLE_REUSE_CACHE      OFF)
+alaska_switch(ALASKA_ENABLE_REUSE_CACHE      ${ALASKA_ENABLE_REFCOUNT})
 
 if(ALASKA_ENABLE_CYCLE_COLLECTION AND NOT ALASKA_ENABLE_REFCOUNT)
   message(FATAL_ERROR "ALASKA_ENABLE_CYCLE_COLLECTION requires ALASKA_ENABLE_REFCOUNT")
@@ -92,7 +93,6 @@ function(alaska_unported OPT TASK)
   set_directory_properties(PROPERTIES COMPILE_DEFINITIONS "${_defs}")
   set(${OPT} OFF PARENT_SCOPE)
 endfunction()
-alaska_unported(ALASKA_ENABLE_REUSE_CACHE 9)      # dev-rc: unported — ALASKA_ENABLE_REUSE_CACHE is forced off until Task 9
 alaska_unported(ALASKA_ENABLE_ANCHORAGE 10)       # dev-rc: unported — ALASKA_ENABLE_ANCHORAGE is forced off until Task 10
 
 # A service config (configs/config.<service>.cmake, picked by the preset via
@@ -547,6 +547,8 @@ add_custom_target(refcount-collect-cycle
 add_custom_target(refcount-reclaim-reuse
   COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_reclaim_reuse.c -o ${CMAKE_BINARY_DIR}/refcount_reclaim_reuse
   COMMAND ${CMAKE_BINARY_DIR}/refcount_reclaim_reuse
+  # Freed at once, not queued: the frees go through the reuse cache too.
+  COMMAND ${CMAKE_COMMAND} -E env ALASKA_NO_FREE_DEC_DEFER=1 ${CMAKE_BINARY_DIR}/refcount_reclaim_reuse
   COMMENT "Building and running the refcount reclamation handle-reuse regression test"
 )
 
