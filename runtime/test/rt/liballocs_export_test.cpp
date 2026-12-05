@@ -184,10 +184,10 @@ TEST_F(Liballocs, AllocAndFreeNotifyOnce) {
     auto *e = find(ALLOC, base);
     ASSERT_NE(e, nullptr) << sz;
     EXPECT_EQ(e->size, sz);
-    if (kReserve) EXPECT_EQ(*insert_of(base), kInsert) << sz;  // not zeroed after the hook
+    if (kReserve) { EXPECT_EQ(*insert_of(base), kInsert) << sz; }  // not zeroed after the hook
     alaska_hfree(p);
     EXPECT_EQ(count(FREE), 1u) << sz;
-    if (alaska_is_handle_ptr(p)) EXPECT_EQ(freed_handle(find(FREE, base)), p) << sz;
+    if (alaska_is_handle_ptr(p)) { EXPECT_EQ(freed_handle(find(FREE, base)), p) << sz; }
     EXPECT_EQ(count(FREE, base), 1u) << sz;
     EXPECT_EQ(count(ALLOC), 1u) << sz;
     drain();
@@ -235,7 +235,7 @@ TEST_F(Liballocs, ReallocNullAndZero) {
     EXPECT_EQ(find(ALLOC, base)->size, sz);
     EXPECT_EQ(alaska_hrealloc(p, 0), nullptr);
     ASSERT_EQ(count(FREE, base), 1u) << sz;
-    if (alaska_is_handle_ptr(p)) EXPECT_EQ(freed_handle(find(FREE, base)), p) << sz;
+    if (alaska_is_handle_ptr(p)) { EXPECT_EQ(freed_handle(find(FREE, base)), p) << sz; }
     drain();
     EXPECT_EQ(count(FREE, base), 1u) << sz;
   }
@@ -259,7 +259,7 @@ TEST_F(Liballocs, ReallocHandleToHandle) {
   EXPECT_EQ(e->new_base, new_base);
   EXPECT_EQ(e->size, 200ul);
   EXPECT_GE(alaska_object_size(new_base), 200 + kReserve);
-  if (kReserve) EXPECT_EQ(*insert_of(new_base), kInsert);
+  if (kReserve) { EXPECT_EQ(*insert_of(new_base), kInsert); }
   alaska_hfree(h);
 }
 
@@ -274,7 +274,7 @@ TEST_F(Liballocs, ReallocInPlace) {
   EXPECT_EQ(e->new_base, base);
   EXPECT_EQ(e->size, 34ul);
   EXPECT_EQ(count(ALLOC) + count(FREE), 0u);
-  if (kReserve) EXPECT_EQ(*insert_of(base), kInsert);
+  if (kReserve) { EXPECT_EQ(*insert_of(base), kInsert); }
   alaska_hfree(h);
 }
 
@@ -306,7 +306,7 @@ TEST_F(Liballocs, ReallocAcrossTheHandleLine) {
     auto *e = find(ALLOC, new_base);
     ASSERT_NE(e, nullptr) << c.from << " -> " << c.to;
     EXPECT_EQ(e->size, c.to);
-    if (kReserve) EXPECT_EQ(*insert_of(new_base), kInsert) << c.from << " -> " << c.to;
+    if (kReserve) { EXPECT_EQ(*insert_of(new_base), kInsert) << c.from << " -> " << c.to; }
     size_t kept = c.from < c.to ? c.from : c.to;
     for (size_t i = 0; i < kept; i++)
       if ((unsigned char)new_base[i] != 0x5a) {
