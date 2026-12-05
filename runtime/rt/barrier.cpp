@@ -43,6 +43,11 @@
 #include <sys/mman.h>
 #include <string.h>
 #include <assert.h>
+#include <limits.h>
+#include <sched.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
 
 
 enum class StackState {
@@ -124,10 +129,50 @@ enum class JoinReason { Signal, Safepoint };
 
 
 
-// This is *the* barrier used in alaska_barrier to make sure threads are stopped correctly.
-static pthread_barrier_t the_barrier;
-static long barrier_last_num_threads = 0;
 static pthread_mutex_t barrier_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// --- The rendezvous -----------------------------------------------------------
+// dev-rc: was a pthread_barrier sized to the thread count, which waited forever for
+// a participant that never arrived (a thread that exited without leaving, one
+// spinning in a no-stop region) while holding every lock the barrier takes.
+//
+// Each barrier has an odd epoch, and rv_epoch is even between barriers. A
+// participant arriving in the signal handler takes the epoch; an even one means no
+// barrier is open (a stale signal) and it returns. Otherwise it does its join work,
+// publishes `joined_epoch`, and sleeps on the futex until the epoch moves on, then
+// publishes `left_epoch`. The orchestrator counts a thread as gathered only by
+// `joined_epoch == epoch`, so a late arrival from an earlier barrier never counts,
+// and it gives up -- the barrier fails, nothing runs -- when one does not arrive.
+static int rv_epoch = 0;
+static int barrier_open_epoch = 0;  // the orchestrator's open barrier, 0 if none
+
+static void rv_wake_all(void) {
+  syscall(SYS_futex, &rv_epoch, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+}
+
+// Participant: sleep until barrier `e` is over (async-signal-safe).
+static void rv_park(int e) {
+  while (__atomic_load_n(&rv_epoch, __ATOMIC_ACQUIRE) == e)
+    syscall(SYS_futex, &rv_epoch, FUTEX_WAIT_PRIVATE, e, nullptr, nullptr, 0);
+}
+
+// Orchestrator: end barrier `e`, and wait for every thread that joined it to have
+// left, so none still runs its leave work when the world resumes.
+static void rv_release(int e) {
+  __atomic_store_n(&rv_epoch, e + 1, __ATOMIC_RELEASE);
+  rv_wake_all();
+  while (true) {
+    bool all_left = true;
+    alaska::thread_tracking::threads().for_each_locked([&](auto thread, AlaskaThreadState* state) {
+      if (state == &alaska::thread_tracking::my_state) return;
+      if (__atomic_load_n(&state->joined_epoch, __ATOMIC_ACQUIRE) == e &&
+          __atomic_load_n(&state->left_epoch, __ATOMIC_ACQUIRE) != e)
+        all_left = false;
+    });
+    if (all_left) break;
+    sched_yield();
+  }
+}
 
 
 
@@ -394,25 +439,14 @@ void alaska::barrier::get_pinned_handles(bool pin) {
 
 
 
-static void participant_join(bool leader) {
+// A participant in barrier `e`: commit its state, sleep until the orchestrator
+// releases the world, clean up.
+static void participant_join_and_leave(int e) {
   alaska::barrier::get_pinned_handles(true);
-  // Wait on the barrier so everyone's state has been commited.
-  if (alaska::thread_tracking::threads().num_threads() > 1) {
-    pthread_barrier_wait(&the_barrier);
-  }
-}
-
-
-
-
-static void participant_leave(bool leader) {
-  // wait for the the leader (and everyone else to catch up)
-  if (alaska::thread_tracking::threads().num_threads() > 1) {
-    pthread_barrier_wait(&the_barrier);
-  }
-
-  // go and clean up our commits to the global structure.
+  __atomic_store_n(&alaska::thread_tracking::my_state.joined_epoch, e, __ATOMIC_RELEASE);
+  rv_park(e);
   alaska::barrier::get_pinned_handles(false);
+  __atomic_store_n(&alaska::thread_tracking::my_state.left_epoch, e, __ATOMIC_RELEASE);
 }
 
 
@@ -481,17 +515,13 @@ bool alaska::barrier::begin(void) {
   // Mark the orch thread (us) as joined
   alaska::thread_tracking::my_state.join_status = ALASKA_JOIN_REASON_ORCHESTRATOR;
 
-  // If the barrier needs resizing, do so.
-  if (barrier_last_num_threads != num_threads) {
-    if (barrier_last_num_threads != 0) pthread_barrier_destroy(&the_barrier);
-    // Initialize the barrier so we know when everyone is ready!
-    pthread_barrier_init(&the_barrier, NULL, num_threads);
-    barrier_last_num_threads = num_threads;
-  }
-
-
   // Before anyone is signalled: participants mark present as they join.
   present_scan_begin();
+
+  // Open the barrier: from here an arriving participant parks.
+  int epoch = __atomic_load_n(&rv_epoch, __ATOMIC_RELAXED) + 1;
+  __atomic_store_n(&rv_epoch, epoch, __ATOMIC_RELEASE);
+  barrier_open_epoch = epoch;
 
   // now, patch the threads!
   patchSignal();
@@ -500,41 +530,46 @@ bool alaska::barrier::begin(void) {
 
   bool success = true;
 
-  // Make sure the threads that are in unmanaged (library) code get signalled.
+  // Signal every thread that has not joined this barrier, every millisecond (a
+  // thread in a no-stop region ignores the signal and gets the next one), until all
+  // have joined or a second has passed.
   while (true) {
-    if (retries >= 1000) {
-      success = false;
-      break;
-    }
-    retries++;
     bool sent_signal = false;
-    bool aborted = false;
 
     alaska::thread_tracking::threads().for_each_locked([&](auto thread, auto* state) {
-      if (state->join_status == ALASKA_JOIN_REASON_NOT_JOINED) {
-        pthread_kill(thread, SIGUSR2);
+      if (state == &alaska::thread_tracking::my_state) return;
+      if (__atomic_load_n(&state->joined_epoch, __ATOMIC_ACQUIRE) != epoch) {
+        if (retries < 1000) pthread_kill(thread, SIGUSR2);
         sent_signal = true;
         signals_sent++;
-      }
-
-      if (state->join_status == ALASKA_JOIN_REASON_ABORT) {
+      } else if (state->join_status == ALASKA_JOIN_REASON_ABORT) {
         success = false;
         printf("Abort barrier. Could not join all threads for some reason!\n");
       }
     });
     if (!sent_signal) break;
+    if (retries++ >= 1000) {
+      // Not everyone arrived: nothing may run with a thread still going. Release
+      // the ones that did; with_barrier skips the callback.
+      success = false;
+      break;
+    }
     usleep(1000);  // lazy optimization
   }
 
+  // The orchestrator's own commits, as a participant's.
+  if (success) alaska::barrier::get_pinned_handles(true);
 
-  // ck::set<void*> locked;
-  // alaska::barrier::get_pinned_handles(locked);  // TODO: slow!
-  participant_join(true);
-
-  (void)retries;
   (void)signals_sent;
+  (void)num_threads;
 
-
+  if (!success) {
+    rv_release(epoch);
+    barrier_open_epoch = 0;
+    // write(2), not stdio: a thread that joined may have stopped inside stdio.
+    static const char msg[] = "alaska: a barrier failed: a thread did not stop within 1s\n";
+    (void)!write(STDERR_FILENO, msg, sizeof(msg) - 1);
+  }
   return success;
 }
 
@@ -543,10 +578,11 @@ bool alaska::barrier::begin(void) {
 
 void alaska::barrier::end(void) {
   patchNop();
-  // ck::set<void*> locked;
-  // alaska::barrier::get_pinned_handles(locked);  // TODO: slow!
-  // Join the barrier to signal everyone we are done.
-  participant_leave(true);
+  if (barrier_open_epoch != 0) {
+    alaska::barrier::get_pinned_handles(false);
+    rv_release(barrier_open_epoch);
+    barrier_open_epoch = 0;
+  }
   present_scan_end();
 
   // Unlock all the locks we took.
@@ -568,6 +604,10 @@ static void alaska_barrier_signal_handler(int sig, siginfo_t* info, void* ptr) {
   // In a no-stop region (see NoStop.hpp): not now. The orchestrator signals
   // again until the thread joins.
   if (sig == SIGUSR2 && alaska::no_stop_depth > 0) return;
+
+  // No barrier open: a signal that outlived the barrier it was for.
+  int epoch = __atomic_load_n(&rv_epoch, __ATOMIC_ACQUIRE);
+  if ((epoch & 1) == 0) return;
 
   ucontext_t* ucontext = (ucontext_t*)ptr;
   uintptr_t return_address = 0;
@@ -637,9 +677,7 @@ static void alaska_barrier_signal_handler(int sig, siginfo_t* info, void* ptr) {
 
   // Simply join the barrier, then leave immediately. This
   // will deal with all the synchronization that needs done.
-  participant_join(false);
-
-  participant_leave(false);
+  participant_join_and_leave(epoch);
 
   clear_pending_signals();
 
