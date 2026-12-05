@@ -13,6 +13,7 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <thread>
+#include <sys/syscall.h>
 
 // The stop-the-world itself, as the refcount runtime's barriers drive it.
 
@@ -38,10 +39,12 @@ TEST(Barrier, AThreadThatCalledPthreadExitIsNotWaitedFor) {
 
 // A registered thread that never answers (here it blocks the barrier's signal)
 // fails the barrier after a second, with every lock released; nothing ran, and it
-// says so. Once the thread answers again, barriers work.
+// says so, naming the thread once. Once the thread answers again, barriers work.
 TEST(Barrier, AThreadThatNeverStopsFailsTheBarrierCleanly) {
   std::atomic<int> step{0};
+  std::atomic<long> tid{0};
   std::thread t([&] {
+    tid = syscall(SYS_gettid);
     sigset_t usr2;
     sigemptyset(&usr2);
     sigaddset(&usr2, SIGUSR2);
@@ -57,6 +60,13 @@ TEST(Barrier, AThreadThatNeverStopsFailsTheBarrierCleanly) {
   alaska_refcount_reclaim();
   std::string err = testing::internal::GetCapturedStderr();
   EXPECT_NE(err.find("alaska_refcount_reclaim did nothing"), std::string::npos) << err;
+  std::string named = "thread " + std::to_string(tid.load()) + " did not stop";
+  EXPECT_NE(err.find(named), std::string::npos) << err;
+  testing::internal::CaptureStderr();
+  alaska_refcount_reclaim();
+  err = testing::internal::GetCapturedStderr();
+  EXPECT_NE(err.find("alaska_refcount_reclaim did nothing"), std::string::npos) << err;
+  EXPECT_EQ(err.find(named), std::string::npos) << err;  // said once
   step = 2;
   while (step != 3) sched_yield();
   testing::internal::CaptureStderr();

@@ -569,6 +569,24 @@ void dump_thread_states(void) {
 
 
 
+// A failed barrier: name each thread that did not stop, once per thread.
+// write(2), not stdio: a thread that joined may have stopped inside stdio.
+static void say_not_stopped(int epoch) {
+  alaska::thread_tracking::threads().for_each_locked([&](auto thread, AlaskaThreadState* state) {
+    if (state == &alaska::thread_tracking::my_state) return;
+    if (__atomic_load_n(&state->joined_epoch, __ATOMIC_ACQUIRE) == epoch) return;
+    if (state->said_no_stop) return;
+    state->said_no_stop = true;
+    char msg[300];
+    int n = snprintf(msg, sizeof(msg),
+        "alaska: thread %ld did not stop for a barrier within 1s: it blocks SIGUSR2 or sits "
+        "in a long no-stop region; the GC and compaction are paused while it does not "
+        "answer (unblock SIGUSR2 in it, or shorten the region)\n",
+        state->tid);
+    if (n > 0) (void)!write(STDERR_FILENO, msg, n);
+  });
+}
+
 bool alaska::barrier::begin(void) {
   // Pseudocode:
   //
@@ -647,6 +665,7 @@ bool alaska::barrier::begin(void) {
       // Not everyone arrived: nothing may run with a thread still going. Release
       // the ones that did; with_barrier skips the callback.
       success = false;
+      say_not_stopped(epoch);
       break;
     }
     usleep(1000);  // lazy optimization
@@ -660,9 +679,6 @@ bool alaska::barrier::begin(void) {
   if (!success) {
     rv_release(epoch);
     barrier_open_epoch = 0;
-    // write(2), not stdio: a thread that joined may have stopped inside stdio.
-    static const char msg[] = "alaska: a barrier failed: a thread did not stop within 1s\n";
-    (void)!write(STDERR_FILENO, msg, sizeof(msg) - 1);
   }
   return success;
 }
@@ -803,6 +819,8 @@ static void record_stack_top(void) {
 
 static void setup_signal_handlers(void) {
   record_stack_top();
+  if (!alaska::thread_tracking::my_state.tid)
+    alaska::thread_tracking::my_state.tid = syscall(SYS_gettid);
 
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));

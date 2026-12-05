@@ -97,13 +97,14 @@ extern "C" unsigned long alaska_compact(void) {
 #if ALASKA_BARRIER_THREAD_ENABLED
 
 // One period of the barrier thread: every service's work in a single stop-the-world.
-static void barrier_tick(alaska::Runtime &rt, alaska::ThreadCache &tc, unsigned long tick) {
+// False if the barrier failed (a thread did not stop) and nothing ran.
+static bool barrier_tick(alaska::Runtime &rt, alaska::ThreadCache &tc, unsigned long tick) {
 #if ALASKA_ENABLE_CYCLE_COLLECTION
   // Have this barrier mark what stacks, registers and globals hold: the reclaim
   // frees only zero-refcount handles not marked, and the collector roots them.
   alaska::barrier::present_scan_arm(true);
 #endif
-  rt.with_barrier([&]() {
+  bool ran = rt.with_barrier([&]() {
 #if ALASKA_ENABLE_REFCOUNT
     // Drain every thread's deferred frees, and -- less often, as tracing is more
     // expensive and only pays once candidates have accumulated -- collect cycles
@@ -118,6 +119,7 @@ static void barrier_tick(alaska::Runtime &rt, alaska::ThreadCache &tc, unsigned 
 #if ALASKA_ENABLE_CYCLE_COLLECTION
   alaska::barrier::present_scan_arm(false);
 #endif
+  return ran;
 }
 
 static pthread_t barrier_thread;
@@ -143,7 +145,10 @@ static void *barrier_thread_func(void *) {
 
   auto boot_time = alaska::now_ms();
 
-  float toWait = 0.050;  // Seconds between barriers.
+  // Seconds between barriers. A failed barrier stopped every other thread for up
+  // to a second: after one, wait twice as long, up to kMaxWait, until one runs.
+  static constexpr float kWait = 0.050, kMaxWait = 6.4;
+  float toWait = kWait;
   int iteration = 0;
 
 #if defined(ALASKA_SWAP_SUPPORT) && defined(ALASKA_FAULT_LOG)
@@ -156,10 +161,16 @@ static void *barrier_thread_func(void *) {
   while (!barrier_thread_should_stop) {
     auto &rt = alaska::Runtime::get();
     useconds_t sleep_time = (useconds_t)(toWait * 1000000);
-    usleep(sleep_time);
+    // In steps of a period, so a backed-off thread still stops at exit promptly.
+    for (useconds_t slept = 0; slept < sleep_time && !barrier_thread_should_stop;
+         slept += 50000)
+      usleep(sleep_time - slept < 50000 ? sleep_time - slept : 50000);
     if (barrier_thread_should_stop) break;
 
-    barrier_tick(rt, *tc, tick++);
+    if (barrier_tick(rt, *tc, tick++))
+      toWait = kWait;
+    else if (toWait < kMaxWait)
+      toWait *= 2;
     continue;
 
 #ifdef ALASKA_SWAP_SUPPORT
