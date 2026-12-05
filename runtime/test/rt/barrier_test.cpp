@@ -94,14 +94,26 @@ TEST(Barrier, TheBarrierThreadTakesNoProgramSignal) {
     fclose(f);
     if (!named) continue;
     found = true;
-    unsigned long long blocked = 0;
-    char line[256];
-    f = fopen((task + "/status").c_str(), "r");
-    ASSERT_NE(f, nullptr);
-    while (fgets(line, sizeof(line), f))
-      if (sscanf(line, "SigBlk: %llx", &blocked) == 1) break;
-    fclose(f);
+    auto sigblk = [&] {
+      unsigned long long blocked = ~0ull;
+      char line[256];
+      FILE *st = fopen((task + "/status").c_str(), "r");
+      if (st == nullptr) return blocked;
+      while (fgets(line, sizeof(line), st))
+        if (sscanf(line, "SigBlk: %llx", &blocked) == 1) break;
+      fclose(st);
+      return blocked;
+    };
     auto bit = [](int sig) { return 1ull << (sig - 1); };
+    // SIGUSR2 reads blocked while the thread has not started yet (glibc starts a
+    // thread with every signal blocked) and while it is in the barrier's handler:
+    // read again until it is not, for up to 5 s.
+    auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    unsigned long long blocked = sigblk();
+    while ((blocked & bit(SIGUSR2)) && std::chrono::steady_clock::now() < give_up) {
+      usleep(1000);
+      blocked = sigblk();
+    }
     for (int sig : {SIGUSR1, SIGINT, SIGTERM, SIGALRM, SIGCHLD, SIGPIPE})
       EXPECT_NE(blocked & bit(sig), 0ull) << sig;
     EXPECT_EQ(blocked & bit(SIGUSR2), 0ull);
