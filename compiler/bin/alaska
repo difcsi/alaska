@@ -14,6 +14,7 @@ export LD_LIBRARY_PATH=$PFX/lib:$LD_LIBRARY_PATH:/lib64:/lib
 OUTFILE="a.out"
 KEEP="false"
 BASELINE="false"
+SHARED="false"
 COLLECT_CLANG_ARGS=() INPUTS=() OPT_ARGS=()
 LINK_FLAGS=()
 OBJECT_TARGET=
@@ -35,6 +36,18 @@ LLC_FLAGS=(${ALASKA_LLC_FLAGS:-})
 
 phase="link"
 
+# Some tools (CIL's cilly, autoconf, libtool) run the compiler only to query it
+# -- `-dumpversion`, `--version`, `-print-*` -- never to build anything. These
+# must answer like a plain compiler and must NOT enter the bitcode/link pipeline
+# below. Delegate straight to clang.
+for arg in "$@"; do
+	case "$arg" in
+		-dumpversion|-dumpfullversion|-dumpmachine|--version|-V|-print-*)
+			exec ${ALASKA_CLANG:-clang} "$@"
+			;;
+	esac
+done
+
 
 
 while [[ $# -gt 0 ]]
@@ -50,6 +63,16 @@ do
 
       # ignore LTO
       -flto*)
+        shift
+        ;;
+
+      # Shared-library link: -shared must reach the FINAL clang link below (it uses
+      # LINK_FLAGS), else the wrapper links an executable and fails on undefined
+      # `main`.
+      -shared)
+        COLLECT_CLANG_ARGS+=("$1")
+        LINK_FLAGS+=("$1")
+        SHARED="true"
         shift
         ;;
 			-b|--baseline)
@@ -143,6 +166,7 @@ CLANG="${ALASKA_CLANG:=clang}"
 # .llvm_stackmaps section holds absolute addresses, which in a PIE become text
 # relocations (DT_TEXTREL) the loader has to patch.
 PIE_FLAGS=(-no-pie)
+[ "$SHARED" == "true" ] && PIE_FLAGS=()
 
 if [ "$phase" = "compile" ]; then
   # -Xclang -disable-llvm-passes
