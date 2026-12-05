@@ -186,8 +186,10 @@ if not args.baseline:
         # Lower again, for any alaska.* marker a late pass introduced.
         passes.append("alaska-lower")
 
-    # Inlining messes up reference counting (for now), so skip it there
-    if not args.disable_inlining and not ALASKA_ENABLE_REFCOUNT:
+    # Inline the translate fast path (and the refcount barriers). Only now: the
+    # refcount passes recognise alaska_translate calls to see the stack slot or
+    # fresh allocation under a translated pointer, which an inlined body hides.
+    if not args.disable_inlining:
         passes.append("alaska-inline")
 
 
