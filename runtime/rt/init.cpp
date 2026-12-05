@@ -138,6 +138,7 @@ static void *barrier_thread_func(void *) {
   auto *tc = alaska::ThreadCache::current();
   unsigned long tick = 0;
   alaska::barrier::holds_no_roots();
+  pthread_setname_np(pthread_self(), "alaska-barrier");
 
 
   // FILE *log = fopen("heaps.csv", "w");
@@ -472,7 +473,17 @@ void __attribute__((constructor(102))) alaska_init(void) {
     // constructor hasn't run yet, so the barrier waits for nobody and reclaims the running main
     // thread's objects.
     alaska_barrier_register_self();
+    // The barrier thread runs no program code: a program's signal handler must not
+    // run on it (the present scan skips its stack). It takes only the barrier's
+    // signal and the ones a fault raises; it is created with the rest blocked.
+    sigset_t only, old;
+    sigfillset(&only);
+    static const int kTaken[] = {SIGUSR2, SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP, SIGABRT};
+    for (int sig : kTaken)
+      sigdelset(&only, sig);
+    pthread_sigmask(SIG_BLOCK, &only, &old);
     pthread_create(&barrier_thread, NULL, barrier_thread_func, NULL);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
     atexit(alaska_stop_barrier_thread);
   } else {
     // Nothing then reclaims on its own: say so (the program may call it by hand).

@@ -14,6 +14,7 @@
 #include <execinfo.h>
 #include <thread>
 #include <sys/syscall.h>
+#include <dirent.h>
 
 // The stop-the-world itself, as the refcount runtime's barriers drive it.
 
@@ -75,6 +76,38 @@ TEST(Barrier, AThreadThatNeverStopsFailsTheBarrierCleanly) {
   EXPECT_EQ(err.find("alaska_refcount_reclaim did nothing"), std::string::npos) << err;
   step = 4;
   t.join();
+}
+
+// The barrier thread runs no program code: a program's signal handler never runs
+// on it. It takes the barrier's signal, and none a program sends.
+TEST(Barrier, TheBarrierThreadTakesNoProgramSignal) {
+  bool found = false;
+  DIR *d = opendir("/proc/self/task");
+  ASSERT_NE(d, nullptr);
+  while (struct dirent *e = readdir(d)) {
+    if (e->d_name[0] == '.') continue;
+    std::string task = std::string("/proc/self/task/") + e->d_name;
+    char comm[32] = {0};
+    FILE *f = fopen((task + "/comm").c_str(), "r");
+    if (f == nullptr) continue;
+    bool named = fgets(comm, sizeof(comm), f) && std::string(comm) == "alaska-barrier\n";
+    fclose(f);
+    if (!named) continue;
+    found = true;
+    unsigned long long blocked = 0;
+    char line[256];
+    f = fopen((task + "/status").c_str(), "r");
+    ASSERT_NE(f, nullptr);
+    while (fgets(line, sizeof(line), f))
+      if (sscanf(line, "SigBlk: %llx", &blocked) == 1) break;
+    fclose(f);
+    auto bit = [](int sig) { return 1ull << (sig - 1); };
+    for (int sig : {SIGUSR1, SIGINT, SIGTERM, SIGALRM, SIGCHLD, SIGPIPE})
+      EXPECT_NE(blocked & bit(sig), 0ull) << sig;
+    EXPECT_EQ(blocked & bit(SIGUSR2), 0ull);
+  }
+  closedir(d);
+  EXPECT_TRUE(found);
 }
 
 // The barrier signals every thread: a blocking call is restarted, not failed.
