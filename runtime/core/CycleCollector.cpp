@@ -32,11 +32,10 @@
 #include <alaska/Runtime.hpp>
 #include <alaska/ThreadCache.hpp>
 
-// Hand-off to the stackscan reclaim path (rt/refcount.cpp). Weak because this
+// The stackscan's present bitmap (rt/gc_bitmaps.cpp). Weak because this
 // translation unit links into alaska_core_static, which the unit tests build
-// without refcount.cpp; there the cycle test overrides reclaim() so the default
-// below is never reached and a null bridge is fine.
-extern "C" void alaska_nullcount_add(void *handle) __attribute__((weak));
+// without the rt sources; there a null bridge just means no present roots.
+extern "C" int alaska_gc_present_test(void *handle) __attribute__((weak));
 
 namespace alaska {
 
@@ -97,17 +96,30 @@ namespace alaska {
 
   // A handle proven to be part of a garbage cycle. We deliberately do NOT free it
   // here: the cycle collector only *breaks* cycles. Trial deletion has driven this
-  // handle's refcount to 0, but a word on some thread's stack might still point at
-  // it (conservatively), and the collector's pin view is not the authoritative
-  // check. So we hand it to the zero-refcount set and let the in-barrier stackscan
-  // reclaim (reclaim_dead_handles) do the actual free -- but only after the
-  // conservative stack scan confirms the handle is off every thread's stack, which
-  // is where its liballocs "heap tag" is finally dropped. Both phases run in the
-  // same barrier, so a genuinely dead member is reclaimed this same cycle.
+  // handle's refcount to 0 and removed its out-edges for good, so it is NOT put on
+  // the zero-refcount set (whose reclaim would drop those edges a second time with
+  // dec-on-free). It goes on `proven`, which the in-barrier stackscan reclaim
+  // (reclaim_dead_handles) frees as a whole -- or, if any member turns out to be
+  // still held, hands back to restore_proven. Both phases run in the same barrier,
+  // so a genuinely dead member is reclaimed this same cycle.
   void CycleCollector::reclaim(alaska::ThreadCache &tc, alaska::Mapping *m) {
     (void)tc;
     if (m == nullptr || m->is_free()) return;
-    if (&alaska_nullcount_add) alaska_nullcount_add(m->to_handle());
+    proven.push(m);
+  }
+
+  // Undo mark_gray for every proven member: put back each of its out-edges. A white
+  // node was expanded exactly once and never blackened, so this restores the counts
+  // to what they were before the collection.
+  void CycleCollector::restore_proven(alaska::ThreadCache &tc) {
+    for (auto *m : proven) {
+      if (not is_collectable(m)) continue;
+      trace_children.clear_with_capacity();
+      visit_children(tc, m, trace_children);
+      for (auto *t : trace_children)
+        t->inc_refcount();
+    }
+    proven.clear_with_capacity();
   }
 
   // Map a handle to its candidate shard. The low bits of a Mapping pointer are
@@ -175,8 +187,10 @@ namespace alaska {
       // trial deletion) or if it is currently pinned -- i.e. reachable directly
       // from a thread stack, which the barrier marked for us. Stack references
       // are not counted in the refcount (deferred reference counting, cf.
-      // Deutsch & Bobrow), so pinning is how we see them here.
-      if (s->get_refcount() > 0 || s->is_pinned()) {
+      // Deutsch & Bobrow), so pinning is how we see them here. The present
+      // bitmap adds the roots pinning does not see, such as globals.
+      if (s->get_refcount() > 0 || s->is_pinned() ||
+          (&alaska_gc_present_test && alaska_gc_present_test(s->to_handle()))) {
         scan_black(tc, s);
       } else {
         set_color(s, Color::White);

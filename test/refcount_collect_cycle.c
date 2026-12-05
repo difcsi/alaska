@@ -56,10 +56,31 @@ static unsigned long now_ms(void) { return alaska_timestamp() / 1000000UL; }
 // frame, then return nothing: the handle values live only here, so once this
 // returns they are on no live stack slot or callee-saved register and the
 // conservative present-scan cannot keep them alive.
+// A live object the garbage cycle also points at (b -> live), and a second cycle
+// that is still held from a global (held_a <-> held_b). Kept as integers so the
+// store barriers do not count these words: the counts below are all explicit.
+static volatile uintptr_t live_obj;
+static volatile uintptr_t held_a;
+
+__attribute__((noinline)) static void build_held_cycle(void) {
+  void *a = halloc(OBJ_SIZE);
+  void *b = halloc(OBJ_SIZE);
+  volatile uintptr_t *ba = (volatile uintptr_t *)alaska_translate(a);
+  volatile uintptr_t *bb = (volatile uintptr_t *)alaska_translate(b);
+  ba[0] = (uintptr_t)b;
+  bb[0] = (uintptr_t)a;
+  alaska_inc_refcount(b);
+  alaska_inc_refcount(a);
+  alaska_inc_refcount(a); alaska_dec_refcount(a);
+  alaska_inc_refcount(b); alaska_dec_refcount(b);
+  held_a = (uintptr_t)a;  // the only root: a global the collector must see
+}
+
 __attribute__((noinline)) static void build_garbage_cycle(void) {
   void *a = halloc(OBJ_SIZE);
   void *b = halloc(OBJ_SIZE);
-  if (a == NULL || b == NULL) {
+  void *live = halloc(OBJ_SIZE);
+  if (a == NULL || b == NULL || live == NULL) {
     fprintf(stderr, "[refcount_collect_cycle] halloc failed\n");
     exit(1);
   }
@@ -81,6 +102,12 @@ __attribute__((noinline)) static void build_garbage_cycle(void) {
   // alive solely by the other: a textbook garbage cycle.
   alaska_inc_refcount(b);  // b is referenced by a
   alaska_inc_refcount(a);  // a is referenced by b
+
+  // b also references `live`, which an outside holder keeps alive: refcount 2.
+  bb[1] = (uintptr_t)live;
+  alaska_inc_refcount(live);
+  alaska_inc_refcount(live);
+  live_obj = (uintptr_t)live;
 
   // Model an external root that briefly pointed at each node and was then dropped.
   // A decrement to a *non-zero* count is the only event that buffers a handle as a
@@ -108,6 +135,7 @@ int main(void) {
   printf("[refcount_collect_cycle] cycles_collected baseline = %lu\n", collected_before);
 
   build_garbage_cycle();
+  build_held_cycle();
   scrub_stack();  // erase any stale handle words left on the stack (see above)
 
   // The cycle must have registered at least one candidate root; otherwise the
@@ -152,6 +180,30 @@ int main(void) {
         "[refcount_collect_cycle] WARN: %lu candidate root(s) still buffered after "
         "collection.\n",
         candidates_after);
+  }
+
+  // Let the reclaim run. Trial deletion already dropped b's edge to `live`, so
+  // freeing the cycle must not drop it again: only the outside holder is left.
+  usleep(500 * 1000);
+  unsigned long live_rc = alaska_get_refcount((void *)live_obj);
+  if (live_rc != 1) {
+    fprintf(stderr,
+        "[refcount_collect_cycle] FAIL: an object the garbage cycle pointed at has "
+        "refcount %lu after the cycle was freed, not 1.\n",
+        live_rc);
+    return 1;
+  }
+
+  // The cycle held from a global is not garbage: neither member may be collected.
+  void *ha = (void *)held_a;
+  void *hb = (void *)((volatile uintptr_t *)alaska_translate(ha))[0];
+  unsigned long ha_rc = alaska_get_refcount(ha), hb_rc = alaska_get_refcount(hb);
+  if (ha_rc != 1 || hb_rc != 1) {
+    fprintf(stderr,
+        "[refcount_collect_cycle] FAIL: a cycle held from a global was collected "
+        "(refcounts %lu, %lu, not 1, 1).\n",
+        ha_rc, hb_rc);
+    return 1;
   }
 
   printf("[refcount_collect_cycle] PASS: %d-member garbage cycle reclaimed within "
