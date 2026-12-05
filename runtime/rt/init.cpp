@@ -91,6 +91,7 @@ static void *barrier_thread_func(void *) {
   // and the cycle collector free through it.
   auto *tc = alaska::ThreadCache::current();
   unsigned long tick = 0;
+  alaska::barrier::holds_no_roots();
 
 
   // FILE *log = fopen("heaps.csv", "w");

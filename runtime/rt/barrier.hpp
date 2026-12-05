@@ -35,6 +35,8 @@ struct AlaskaThreadState {
   // rendezvous in barrier.cpp).
   int joined_epoch;
   int left_epoch;
+  // dev-rc: the thread runs only the runtime; the present scan skips it.
+  bool holds_no_roots;
 #define ALASKA_JOIN_REASON_NOT_JOINED -1        // This thread has not joined the barrier.
 #define ALASKA_JOIN_REASON_SIGNAL 0        // This thread was signalled.
 #define ALASKA_JOIN_REASON_SAFEPOINT 1     // This thread was at a safepoint
@@ -55,6 +57,9 @@ namespace alaska {
     void deinit();
 
 
+
+    // The calling thread holds no program roots (see barrier.cpp).
+    void holds_no_roots(void);
 
     // walk the stack and mark all pinned handles as `pin` if true. Clear them if not.
     void get_pinned_handles(bool pin);
