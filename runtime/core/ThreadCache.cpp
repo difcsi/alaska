@@ -45,6 +45,8 @@ extern "C" void alaska_dec_refcount(void *handle) __attribute__((weak));
 // ThreadCache::drain_inc calls it when a deferred (possibly coalesced) increment lifts a
 // handle back off refcount 0, mirroring the eager inc fast path in translate.cpp.
 extern "C" void alaska_inc_refcount_nullcount(void *handle) __attribute__((weak));
+// Record a handle as zero-refcount (rt/refcount.cpp; weak + address-guarded likewise).
+extern "C" void alaska_nullcount_add(void *handle) __attribute__((weak));
 #endif
 
 // Number of bytes to reserve at the END of every sized backing allocation for a
@@ -649,11 +651,18 @@ namespace alaska {
 #endif
       int new_count = m->add_refcount(1);
 #if ALASKA_ENABLE_CYCLE_COLLECTION
-      // Resurrection fixup (mirrors the eager inc fast path in translate.cpp): a deferred
-      // increment that lifts a handle off refcount 0 must drop it from the nullcount set so the
-      // barrier reclaim does not free a now-live handle.
-      if (new_count >= 1 && m->is_on_nullcount() && &alaska_inc_refcount_nullcount)
-        alaska_inc_refcount_nullcount(m->to_handle());
+      // Decrements are eager, so one may have run before an increment logged ahead of it. Put
+      // the GC's sets right as that decrement would have left them in program order: brought
+      // back to 0 (the decrement wrapped the count), the handle goes on the nullcount set;
+      // lifted off 0 (the decrement landed on 0, not above), it leaves the set -- so the reclaim
+      // does not free a live handle -- and becomes a cycle candidate. In a barrier this takes a
+      // candidate shard's lock, which no parked mutator holds (NoStop.h).
+      if (new_count == 0) {
+        if (&alaska_nullcount_add) alaska_nullcount_add(m->to_handle());
+      } else if (m->is_on_nullcount()) {
+        if (&alaska_inc_refcount_nullcount) alaska_inc_refcount_nullcount(m->to_handle());
+        runtime.cycle_collector.register_candidate(m);
+      }
 #else
       (void)new_count;
 #endif
