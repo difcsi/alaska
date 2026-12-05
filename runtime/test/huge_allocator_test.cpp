@@ -239,7 +239,8 @@ TEST_F(HugeAllocatorTest, ObjectBaseOfInteriorPointers) {
       EXPECT_EQ(allocator.object_base(p), p) << "align " << align << " size " << size;
       EXPECT_EQ(allocator.object_base(p + n / 2), p) << "align " << align << " size " << size;
       EXPECT_EQ(allocator.object_base(p + n - 1), p) << "align " << align << " size " << size;
-      EXPECT_NE(allocator.object_base(p + n), p) << "align " << align << " size " << size;
+      // the end of the run or mapping: the next one starts with its header, if any
+      EXPECT_EQ(allocator.object_base(p + n), nullptr) << "align " << align << " size " << size;
       EXPECT_EQ(allocator.object_base(p - 1), nullptr) << "align " << align << " size " << size;
 
       void *base = nullptr;
@@ -255,15 +256,14 @@ TEST_F(HugeAllocatorTest, ObjectBaseOfInteriorPointers) {
   }
 }
 
-// One past the end of a run is the next run's header, not either object.
+// One past the end of a run is the next run's header (or a free page): no object.
 TEST_F(HugeAllocatorTest, ObjectBaseOfNeighbours) {
   char *a = (char *)allocator.alloc(5000);
   char *b = (char *)allocator.alloc(5000);
   ASSERT_NE(a, nullptr);
   ASSERT_NE(b, nullptr);
   char *end = a + allocator.usable_size(a);
-  EXPECT_NE(allocator.object_base(end), a);
-  if (end + sizeof(alaska::HugeHeader) == b) EXPECT_EQ(allocator.object_base(end), nullptr);
+  EXPECT_EQ(allocator.object_base(end), nullptr);
   EXPECT_EQ(allocator.object_base(b), b);
   EXPECT_TRUE(allocator.free(a));
   EXPECT_EQ(allocator.object_base(b + 1), b);
