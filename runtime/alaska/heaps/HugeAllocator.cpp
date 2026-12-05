@@ -142,6 +142,65 @@ namespace alaska {
     return found;
   }
 
+  void *HugeAllocator::object_base(void *interior) {
+    return find_containing(interior, nullptr, nullptr);
+  }
+
+  bool HugeAllocator::extent_of(void *interior, void **out_base, size_t *out_size) {
+    return find_containing(interior, out_base, out_size) != nullptr;
+  }
+
+  // A page run is found from its start page, the only one with a run length; its
+  // header is where data_offset says, and data_offset is 16 or the alignment, a
+  // power of two up to a page. The bytes below the header are never written (the
+  // run is fresh or MADV_DONTNEED'd), so the smallest offset whose header names
+  // itself and the run's size is the one. A direct mapping is found by a walk of
+  // direct_maps.
+  void *HugeAllocator::find_containing(void *interior, void **out_base, size_t *out_size) {
+    auto addr = (uintptr_t)interior;
+    if (interior == nullptr) return nullptr;
+    char *run = nullptr;
+    size_t total = 0;
+    uintptr_t ptr = 0;
+
+    lock.lock();
+    if (in_region(interior)) {
+      size_t idx = (addr - (uintptr_t)region_base) / PAGE_SIZE;
+      if ((alloc_bitmap[idx / 64] >> (idx % 64)) & 1) {
+        size_t start = idx;
+        while (run_lengths[start] == 0 && start > 0)
+          start--;
+        if (start + run_lengths[start] > idx) {
+          run = (char *)region_base + start * PAGE_SIZE;
+          total = run_lengths[start] * PAGE_SIZE;
+          for (size_t off = sizeof(HugeHeader); off <= PAGE_SIZE; off <<= 1) {
+            auto *h = (HugeHeader *)(run + off - sizeof(HugeHeader));
+            if (h->data_offset == off && h->total_size == total) {
+              ptr = (uintptr_t)run + off;
+              break;
+            }
+          }
+        }
+      }
+    } else {
+      for (uintptr_t p : direct_maps) {
+        auto *h = (HugeHeader *)(p - sizeof(HugeHeader));
+        if (addr >= p && addr < p - h->data_offset + h->total_size) {
+          run = (char *)(p - h->data_offset);
+          total = h->total_size;
+          ptr = p;
+          break;
+        }
+      }
+    }
+    lock.unlock();
+
+    if (ptr == 0 || addr < ptr || addr >= (uintptr_t)run + total) return nullptr;
+    if (out_base) *out_base = run;
+    if (out_size) *out_size = total;
+    return (void *)ptr;
+  }
+
   // --- Page-run allocator ---
 
   static inline bool bitmap_test(uint64_t *bitmap, size_t idx) {
