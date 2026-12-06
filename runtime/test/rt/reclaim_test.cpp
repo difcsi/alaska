@@ -7,6 +7,10 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
+#include <ucontext.h>
+#include <string>
+#include <unistd.h>
+#include <sys/syscall.h>
 #include <vector>
 #include "libc_thread.hpp"
 
@@ -265,6 +269,78 @@ TEST(Reclaim, RawInteriorPointerOnAnotherThreadsStackKeepsItsObject) {
 // never registered: the orchestrator scans its stack.
 TEST(Reclaim, RawEndPointerOnAnUntrackedThreadsStackKeepsItsObject) {
   raw_pointer_on_another_stack_keeps<LibcThread>(32, 0x4747);
+}
+
+// A registered thread stopped while it runs on a stack of its own making
+// (makecontext, as a coroutine library does), outside the stack it registered
+// with, holding the only reference to an object at 0, and a raw pointer into
+// another: no crash in the scan, and neither is freed (the GC stops, saying why,
+// while the thread runs there).
+static std::atomic<int> g_co_step{0};
+static volatile uintptr_t g_co_handoff[2];
+static ucontext_t g_co_main, g_co_ctx;
+
+static void co_body(void) {
+  void *volatile held = unhide(g_co_handoff[0]);
+  volatile uintptr_t raw = (uintptr_t)alaska_translate(unhide(g_co_handoff[1])) + 8;
+  g_co_step = 1;
+  while (g_co_step != 2) usleep(100);
+  held = nullptr;
+  raw = 0;
+  (void)held;
+  (void)raw;
+  swapcontext(&g_co_ctx, &g_co_main);
+}
+
+TEST(Reclaim, AThreadOnAStackOfItsOwnMakingIsNotScannedPastIt) {
+  static int runs = 0;
+  if (runs++) {
+    GTEST_SKIP() << "each cause is said once a process: the first run says it";
+  }
+  constexpr size_t kSize = 256 * 1024;
+  char *stack = (char *)mmap(nullptr, kSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
+                             -1, 0);
+  ASSERT_NE(stack, MAP_FAILED);
+  volatile uintptr_t a = counted_object(0x4848), b = counted_object(0x4949);
+  g_co_handoff[0] = a;
+  g_co_handoff[1] = b;
+  g_co_step = 0;
+  std::atomic<long> tid{0};
+  testing::internal::CaptureStderr();
+  std::thread t([&] {
+    tid = syscall(SYS_gettid);
+    getcontext(&g_co_ctx);
+    g_co_ctx.uc_stack.ss_sp = stack;
+    g_co_ctx.uc_stack.ss_size = kSize;
+    g_co_ctx.uc_link = &g_co_main;
+    makecontext(&g_co_ctx, co_body, 0);
+    swapcontext(&g_co_main, &g_co_ctx);
+    CLEAR_SAVED_REGS();
+    scrub();
+    g_co_step = 3;
+    while (g_co_step != 4) usleep(100);
+  });
+  while (g_co_step != 1) usleep(100);
+  drop(a);
+  drop(b);
+  for (int i = 0; i < 3; i++) reclaim();
+  EXPECT_FALSE(freed(a));
+  EXPECT_FALSE(freed(b));
+  if (!freed(a)) { EXPECT_EQ(mark_of(a), 0x4848u); }
+  if (!freed(b)) { EXPECT_EQ(mark_of(b), 0x4949u); }
+  g_co_step = 2;
+  while (g_co_step != 3) usleep(100);
+  reclaim();  // back on its own stack: scanned again
+  EXPECT_TRUE(freed(a));
+  EXPECT_TRUE(freed(b));
+  g_co_step = 4;
+  t.join();
+  munmap(stack, kSize);
+  std::string err = testing::internal::GetCapturedStderr();
+  std::string named = "thread " + std::to_string(tid.load()) + " has no known stack top ";
+  EXPECT_NE(err.find(named + "(its stack pointer is outside the stack it registered with"),
+      std::string::npos)
+      << err;
 }
 
 // A registered thread on a stack of the program's own whose top is not 64-byte

@@ -31,6 +31,9 @@ struct AlaskaThreadState {
   // interrupted while parked inside a liballocs/systrap syscall emulation
   // (where unwinding across the nested handler frames is unsafe). 0 if unknown.
   void *stack_top;
+  // dev-rc: its lowest address, recorded with stack_top: a stack pointer outside
+  // [stack_lo, stack_top) is on a stack the thread made itself (makecontext).
+  void *stack_lo;
   // dev-rc: the epoch of the last barrier this thread joined, and left (see the
   // rendezvous in barrier.cpp).
   int joined_epoch;

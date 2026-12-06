@@ -327,12 +327,17 @@ static void holds_begin(void) {
   __atomic_store_n(&g_holds_incomplete, 0, __ATOMIC_RELAXED);
 }
 
+static constexpr long kRedZone = 128;  // see the handler
+
 // Why a stack cannot be scanned. Each is said once, by its address.
 static const char kNoAttr[] = "pthread_getattr_np failed";
 static const char kNoOwnStack[] = "it never registered, and its stack cannot be read";
 static const char kNoMapping[] = "its stack pointer is in no mapping of /proc/self/maps";
 static const char kTooBig[] = "its stack is over 256 MiB";
 static const char kUnreadable[] = "part of its stack could not be read";
+static const char kOffStack[] =
+    "its stack pointer is outside the stack it registered with: a stack of its own making, "
+    "as a coroutine's";
 
 // The first time `why` is said through `said` (async-signal-safe: no lock).
 static bool first_time(const char** said, int n, const char* why) {
@@ -470,12 +475,19 @@ static void scan_self(void* sp_lo, ucontext_t* uc) {
   if (!present && !hold) return;
   if (alaska::thread_tracking::my_state.holds_no_roots) return;
   void* sp_hi = alaska::thread_tracking::my_state.stack_top;
-  if (!sp_hi) {
+  void* stack_lo = alaska::thread_tracking::my_state.stack_lo;
+  void* sp = (char*)sp_lo + kRedZone;
+  const char* why = !sp_hi ? kNoAttr : sp < stack_lo || sp >= sp_hi ? kOffStack : nullptr;
+  if (why) {
+    // dev-rc: on a stack of its own making the scan from sp to the recorded top
+    // ran through unmapped memory (sp below) or scanned nothing (sp above), and
+    // neither stack's extent is known here.
     long tid = syscall(SYS_gettid);
-    if (present) present_scan_cannot(tid, kNoAttr);
-    if (hold) holds_cannot(tid, kNoAttr);
+    if (present) present_scan_cannot(tid, why);
+    if (hold) holds_cannot(tid, why);
     return;
   }
+  if (sp_lo < stack_lo) sp_lo = stack_lo;  // the red zone, at the stack's very end
   scan_range(sp_lo, sp_hi, present, hold);
   scan_registers(uc, present, hold);
 }
@@ -491,6 +503,12 @@ __attribute__((noinline)) static void scan_own(bool present, bool hold) {
   void* sp_hi = alaska::thread_tracking::my_state.stack_top;
   __builtin_unwind_init();
   void* sp_lo = __builtin_alloca(2 * sizeof(void*));
+  if (sp_hi && (sp_lo < alaska::thread_tracking::my_state.stack_lo || sp_lo >= sp_hi)) {
+    long tid = syscall(SYS_gettid);  // on a stack of its own making (scan_self)
+    if (present) present_scan_cannot(tid, kOffStack);
+    if (hold) holds_cannot(tid, kOffStack);
+    return;
+  }
   if (sp_hi) return scan_range(sp_lo, sp_hi, present, hold);
   // dev-rc: an orchestrator that never registered (alaska_compact from a thread
   // libc made): its stack as an untracked thread's (below).
@@ -624,7 +642,6 @@ static constexpr int kRegs = NGREG;
 #else
 static constexpr int kRegs = 1;
 #endif
-static constexpr long kRedZone = 128;  // see the handler
 // A stack larger than this is no thread's stack: a thread run on a block of a large
 // heap mapping (an arena, the heap's own reservation) would have it all scanned.
 // It is not scanned, and the GC and compaction stop, saying why.
@@ -1654,6 +1671,7 @@ static void record_stack_top(void) {
   void* addr = nullptr;
   size_t size = 0;
   if (pthread_attr_getstack(&attr, &addr, &size) == 0 && addr) {
+    alaska::thread_tracking::my_state.stack_lo = addr;
     alaska::thread_tracking::my_state.stack_top = (char*)addr + size;
   }
   pthread_attr_destroy(&attr);
