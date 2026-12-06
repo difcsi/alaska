@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <alaska.h>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <stdint.h>
 #include <string.h>
 #include <atomic>
@@ -214,6 +215,45 @@ TEST(Reclaim, HandleOnAnUntrackedThreadsStackIsKeptUntilDropped) {
   EXPECT_TRUE(freed(h));
   step = 4;
   t.join();
+}
+
+// A registered thread on a stack of the program's own whose top is not 64-byte
+// aligned, beside threads libc made: the latter's stack tops are still found
+// within their stacks, so the GC still runs. (The odd stack once raised the
+// distance kept for glibc's stack blocks; then every libc-made thread's top lay a
+// page past its stack, in the next one's guard page, and the GC stopped for good.)
+static void *wait_for_ten(void *arg) {
+  auto *step = (std::atomic<int> *)arg;
+  (*step)++;
+  while (*step != 10) usleep(100);
+  return nullptr;
+}
+
+TEST(Reclaim, AnOddlyPlacedStackDoesNotStopTheGC) {
+  constexpr size_t kSize = 1 << 20;
+  char *mem = (char *)mmap(nullptr, kSize + 4096, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(mem, MAP_FAILED);
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  ASSERT_EQ(pthread_attr_setstack(&attr, mem, kSize + 24), 0);
+  std::atomic<int> step{0};
+  pthread_t odd;
+  ASSERT_EQ(pthread_create(&odd, &attr, wait_for_ten, &step), 0);  // the wrapper's
+  LibcThread above([&] { wait_for_ten(&step); });
+  LibcThread t([&] { wait_for_ten(&step); });
+  ASSERT_TRUE(above.ok() && t.ok());
+  while (step != 3) usleep(100);
+  volatile uintptr_t h = counted_object(0x5a5a);
+  drop(h);
+  reclaim();
+  EXPECT_TRUE(freed(h));
+  step = 10;
+  pthread_join(odd, nullptr);
+  above.join();
+  t.join();
+  pthread_attr_destroy(&attr);
+  munmap(mem, kSize + 4096);
 }
 
 // An unreferenced a <-> b and a self-cycle s.

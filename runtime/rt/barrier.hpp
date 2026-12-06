@@ -45,6 +45,9 @@ struct AlaskaThreadState {
   // how many looks in a row that barrier saw it block SIGUSR2 (barrier.cpp).
   int arrived_epoch;
   int blocked_epoch, blocked_looks;
+  // dev-rc: its thread pointer (set at join), which a thread clone made without
+  // CLONE_SETTLS shares.
+  uintptr_t tp;
 #define ALASKA_JOIN_REASON_NOT_JOINED -1        // This thread has not joined the barrier.
 #define ALASKA_JOIN_REASON_SIGNAL 0        // This thread was signalled.
 #define ALASKA_JOIN_REASON_SAFEPOINT 1     // This thread was at a safepoint

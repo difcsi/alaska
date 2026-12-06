@@ -605,8 +605,9 @@ struct Untracked {
   // The handler's, before it joins: where the thread stopped.
   uintptr_t sp, self;
   uintptr_t regs[kRegs];
-  // The orchestrator's: the mapping that held sp, for thread pointer `at`.
-  uintptr_t lo, hi, at;
+  // The orchestrator's: the mapping that held sp, and the end of the one that held
+  // the thread pointer (0: none), for thread pointer `at`.
+  uintptr_t lo, hi, tp_hi, at;
 };
 static Untracked g_untracked[kMaxUntracked];
 static int g_untracked_hi = 0;  // slots [0, hi) have been used
@@ -617,22 +618,32 @@ static int g_nregistered = 0;
 // (join_init).
 static uintptr_t g_tcb_delta = 0;
 
-// The top of a stack, from its stack pointer, its thread pointer, and `hi`, the end
-// of the mapping that holds the stack pointer (from /proc/self/maps, kept while the
-// thread pointer is the same and the stack pointer stays inside). Where the thread
-// pointer lies a stack's length above the stack pointer, it is glibc's struct
-// pthread at the top of the stack block, which ends at the page boundary past it
-// -- or as far past it as a registered thread's did, if further. Not the mapping's
-// end: the kernel merges a stack's mapping with one above it of the same kind (the
-// oldest thread's ran into the runtime's tables, whose every handle then looked
-// held), and splits it where part of it is mprotect'ed or mlock'ed. Else (the main
-// thread, a thread clone made without CLONE_SETTLS, whose thread pointer is its
-// maker's) the mapping's end.
-static uintptr_t stack_top_of(uintptr_t sp, uintptr_t tp, uintptr_t hi) {
-  if (tp <= sp || tp - sp > kMaxStackScan) return hi;
+// The top of a stack, from its stack pointer, its thread pointer, `hi`, the end of
+// the readable mapping that holds the stack pointer, and `tp_hi`, that of the one
+// that holds the thread pointer (0 if none; both from /proc/self/maps, kept while
+// the thread pointer is the same and the stack pointer stays inside). Where the
+// thread pointer is the thread's own (`own`: no other thread has it) and lies a
+// stack's length above the stack pointer, it is glibc's struct pthread at the top
+// of the stack block, which ends at the page boundary past it -- or as far past it
+// as a glibc-made registered thread's did, if further -- and not past the end of
+// its mapping (above a stack block lies the next one's guard page). Not the stack
+// pointer's mapping's end: the kernel merges a stack's mapping with one above it
+// of the same kind (the oldest thread's ran into the runtime's tables, whose every
+// handle then looked held), and splits it where part of it is mprotect'ed or
+// mlock'ed. Else (the main thread, whose thread pointer is not on its stack; a
+// thread clone made without CLONE_SETTLS, whose thread pointer is its maker's)
+// the stack pointer's mapping's end.
+static uintptr_t stack_top_of(uintptr_t sp, uintptr_t tp, uintptr_t hi, uintptr_t tp_hi,
+                              bool own) {
+  if (!own || tp_hi == 0 || tp <= sp || tp - sp > kMaxStackScan) return hi;
   uintptr_t delta = __atomic_load_n(&g_tcb_delta, __ATOMIC_RELAXED);
-  return (tp + (delta ? delta : 1) + 4095) & ~(uintptr_t)4095;
+  uintptr_t top = (tp + (delta ? delta : 1) + 4095) & ~(uintptr_t)4095;
+  return top < tp_hi ? top : tp_hi;
 }
+
+// Does another thread than `self` (a registered one, a slot of barrier `e`, the
+// orchestrator) have thread pointer `tp`? Then it is not that of `self`'s own.
+static bool tp_shared(uintptr_t tp, const AlaskaThreadState* self, int e);
 
 // Is [lo, hi) readable memory, by /proc/self/maps? (For a scan without
 // process_vm_readv, which would fault where it is not.)
@@ -753,7 +764,7 @@ static void untracked_reset(Untracked* u, long tid) {
   u->st = AlaskaThreadState{};
   u->st.tid = tid;
   u->zombie = false;
-  u->lo = u->hi = u->at = 0;
+  u->lo = u->hi = u->tp_hi = u->at = 0;
 }
 
 static Untracked* untracked_claim(long tid, int e) {
@@ -981,7 +992,7 @@ static void untracked_scan(int e) {
     if (u->tid == 0 || u->epoch != e || u->gone) continue;
     if (__atomic_load_n(&u->st.joined_epoch, __ATOMIC_ACQUIRE) != e) continue;
     if (!vm || u->at != u->self || u->sp < u->lo || u->sp >= u->hi) {
-      u->lo = u->hi = 0;
+      u->lo = u->hi = u->tp_hi = u->at = 0;  // at 0: to be found
       resolve = true;
     }
   }
@@ -989,22 +1000,25 @@ static void untracked_scan(int e) {
     for_each_mapping([&](uintptr_t lo, uintptr_t hi) {
       for (int i = 0; i < g_untracked_hi; i++) {
         Untracked* u = &g_untracked[i];
-        if (u->tid == 0 || u->epoch != e || u->gone || u->hi != 0) continue;
+        if (u->tid == 0 || u->epoch != e || u->gone || u->at != 0) continue;
         if (__atomic_load_n(&u->st.joined_epoch, __ATOMIC_ACQUIRE) != e) continue;
         if (u->sp >= lo && u->sp < hi) {
           u->lo = lo;
           u->hi = hi;
-          u->at = u->self;
         }
+        if (u->self >= lo && u->self < hi) u->tp_hi = hi;
       }
     });
+    for (int i = 0; i < g_untracked_hi; i++)
+      if (g_untracked[i].at == 0) g_untracked[i].at = g_untracked[i].self;
   }
   for (int i = 0; i < g_untracked_hi; i++) {
     Untracked* u = &g_untracked[i];
     if (u->tid == 0 || u->epoch != e || u->gone) continue;
     if (__atomic_load_n(&u->st.joined_epoch, __ATOMIC_ACQUIRE) != e) continue;
     const char* why = nullptr;
-    uintptr_t top = u->hi ? stack_top_of(u->sp, u->self, u->hi) : 0;
+    uintptr_t top =
+        u->hi ? stack_top_of(u->sp, u->self, u->hi, u->tp_hi, !tp_shared(u->self, &u->st, e)) : 0;
     if (top == 0)
       why = kNoMapping;
     else if (top - u->sp > kMaxStackScan)
@@ -1027,21 +1041,38 @@ static void untracked_scan(int e) {
     if (!whole) {
       // Part of it cannot be read (unmapped or mprotect'ed since its mapping was
       // found): the rest was not scanned. Next time, find its mapping again.
-      u->lo = u->hi = 0;
+      u->lo = u->hi = u->tp_hi = 0;
       if (present) present_scan_cannot(u->tid, kUnreadable);
       if (hold) holds_cannot(u->tid, kUnreadable);
     }
   }
 }
 
-// The orchestrator's own stack, when it never registered: from `sp_lo` to its top. The world is not stopped: only through
-// process_vm_readv. False if that cannot be.
-static bool scan_own_untracked(void* sp_lo, bool present, bool hold) {
-  uintptr_t sp = (uintptr_t)sp_lo, top = 0;
-  if (!vm_readv_ok()) return false;
-  for_each_mapping([&](uintptr_t lo, uintptr_t hi) {
-    if (sp >= lo && sp < hi) top = stack_top_of(sp, (uintptr_t)pthread_self(), hi);
+static bool tp_shared(uintptr_t tp, const AlaskaThreadState* self, int e) {
+  bool shared = self != &alaska::thread_tracking::my_state && tp == (uintptr_t)pthread_self();
+  alaska::thread_tracking::threads().for_each_locked([&](auto, AlaskaThreadState* s) {
+    if (s != self && s->tp == tp) shared = true;
   });
+  for (int i = 0; i < g_untracked_hi && !shared; i++) {
+    Untracked* u = &g_untracked[i];
+    if (u->tid == 0 || u->epoch != e || u->gone || &u->st == self) continue;
+    if (__atomic_load_n(&u->st.joined_epoch, __ATOMIC_ACQUIRE) == e && u->self == tp) shared = true;
+  }
+  return shared;
+}
+
+// The orchestrator's own stack, when it never registered: from `sp_lo` to its
+// top. The world is not stopped: only through process_vm_readv. False if that
+// cannot be.
+static bool scan_own_untracked(void* sp_lo, bool present, bool hold) {
+  uintptr_t sp = (uintptr_t)sp_lo, tp = (uintptr_t)pthread_self(), hi = 0, tp_hi = 0;
+  if (!vm_readv_ok()) return false;
+  for_each_mapping([&](uintptr_t lo, uintptr_t end) {
+    if (sp >= lo && sp < end) hi = end;
+    if (tp >= lo && tp < end) tp_hi = end;
+  });
+  bool own = !tp_shared(tp, &alaska::thread_tracking::my_state, 0);
+  uintptr_t top = hi ? stack_top_of(sp, tp, hi, tp_hi, own) : 0;
   if (top == 0 || top - sp > kMaxStackScan) return false;
   return scan_foreign(sp, top, present, hold);
 }
@@ -1566,10 +1597,13 @@ static void join_init(void) {
   if (!alaska::thread_tracking::my_state.tid)
     alaska::thread_tracking::my_state.tid = syscall(SYS_gettid);
   // dev-rc: how far glibc ends a thread's stack above its thread pointer, the
-  // furthest seen (see stack_top_of). Not the main thread's: its thread pointer
-  // is not on its stack.
+  // furthest seen (see stack_top_of). Only from a stack glibc made (it ends on a
+  // page): one the program gave pthread_attr_setstack ends where it likes. Not
+  // the main thread's: its thread pointer is not on its stack.
   uintptr_t tp = (uintptr_t)pthread_self(), top = (uintptr_t)alaska::thread_tracking::my_state.stack_top;
-  if (alaska::thread_tracking::my_state.tid != getpid() && top > tp && top - tp < 65536) {
+  alaska::thread_tracking::my_state.tp = tp;
+  if (alaska::thread_tracking::my_state.tid != getpid() && top > tp && top - tp < 65536 &&
+      (top & 4095) == 0) {
     uintptr_t seen = __atomic_load_n(&g_tcb_delta, __ATOMIC_RELAXED);
     while (seen < top - tp && !__atomic_compare_exchange_n(&g_tcb_delta, &seen, top - tp, true,
                                   __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
