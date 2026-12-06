@@ -23,12 +23,13 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-#if !ALASKA_ENABLE_REFCOUNT
+#if !ALASKA_ENABLE_CYCLE_COLLECTION
 
-// Reclamation is a refcount-only feature. Without it there is nothing to test;
-// report and succeed so the target stays green in both build configurations.
+// Reclamation needs the GC (cycle collection on): with counts alone nothing
+// frees a zero-refcount handle. Without it there is nothing to test; report and
+// succeed so the target stays green in every build configuration.
 int main(void) {
-  printf("[refcount_collect] ALASKA_ENABLE_REFCOUNT is off; skipping.\n");
+  printf("[refcount_collect] ALASKA_ENABLE_CYCLE_COLLECTION is off; skipping.\n");
   return 0;
 }
 
@@ -125,4 +126,4 @@ int main(void) {
   return 0;
 }
 
-#endif  // ALASKA_ENABLE_REFCOUNT
+#endif  // ALASKA_ENABLE_CYCLE_COLLECTION

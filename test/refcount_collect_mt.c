@@ -32,10 +32,11 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-#if !ALASKA_ENABLE_REFCOUNT
+#if !ALASKA_ENABLE_CYCLE_COLLECTION
 
+// As refcount_collect.c: reclamation needs the GC.
 int main(void) {
-  printf("[refcount_collect_mt] ALASKA_ENABLE_REFCOUNT is off; skipping.\n");
+  printf("[refcount_collect_mt] ALASKA_ENABLE_CYCLE_COLLECTION is off; skipping.\n");
   return 0;
 }
 
@@ -215,4 +216,4 @@ int main(void) {
   return rc;
 }
 
-#endif  // ALASKA_ENABLE_REFCOUNT
+#endif  // ALASKA_ENABLE_CYCLE_COLLECTION
