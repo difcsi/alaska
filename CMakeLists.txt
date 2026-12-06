@@ -656,6 +656,14 @@ add_custom_target(refcount-memcpy-call
   COMMENT "Building and running the libc copy-call refcount test"
 )
 
+# disable-tracking: alaska-transform refuses --disable-tracking on a refcount build
+# (without pin tracking and safepoints the collector frees objects in use), naming
+# the cause and the alternative; without refcounting the flag still works.
+add_custom_target(disable-tracking
+  COMMAND bash ${CMAKE_SOURCE_DIR}/test/disable_tracking.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/sanity.c ${CMAKE_BINARY_DIR}
+  COMMENT "Checking that --disable-tracking is refused on refcount builds"
+)
+
 # unit: run the compiler unit-test suite via tools/unittest.py (it needs the
 # compiler, and LLVM's tools)
 if(ALASKA_ENABLE_COMPILER)
