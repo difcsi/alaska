@@ -79,7 +79,7 @@ jobs:
           cmake --build --preset $PRESET --target
           sanity heap-promote keep-raw refcount-collect refcount-collect-mt
           refcount-collect-cycle refcount-reclaim-reuse refcount-elision refcount-huge-children
-          own-names computed-goto own-libc driver-status refcount-copy refcount-keep-raw
+          own-names computed-goto own-libc driver-status refcount-copy refcount-keep-raw refcount-memcpy-call
 
       - name: Run GCC Tests
         run: cmake --build --preset $PRESET --target unit
