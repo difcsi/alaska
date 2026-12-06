@@ -2,9 +2,12 @@
 #include <alaska.h>
 #include <errno.h>
 #include <stdint.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <vector>
+#include <pthread.h>
+#include <alaska/core/Runtime.hpp>
 
 // libalaska's C API, through the runtime its constructor sets up.
 
@@ -63,4 +66,52 @@ TEST(RtHalloc, ReallocToLargeTouchesOnlyTheCopy) {
   // a huge page may be faulted by the header write; the bug made every page resident
   EXPECT_LT(resident_pages(p, size), size / 4096 / 8);
   alaska_hfree(p);
+}
+
+// A pthread key made after alaska's has its destructor run after alaska's has
+// deleted the thread's cache: what it allocates, frees or counts goes to a fresh
+// cache, not to the deleted one, and that cache goes too.
+static int g_dtor_caches = -1;
+static void *g_dtor_keep = nullptr;
+
+static int live_caches(void) {
+  auto &rt = alaska::Runtime::get();
+  rt.tcs_lock.lock();
+  int n = rt.tcs.size();
+  rt.tcs_lock.unlock();
+  return n;
+}
+
+static void late_key_dtor(void *) {
+  void *h = alaska_halloc(16);
+  g_dtor_caches = live_caches();  // with the thread's own cache deleted
+  memset(alaska_translate(h), 1, 16);
+  alaska_hfree(h);
+#if ALASKA_ENABLE_REFCOUNT
+  alaska_inc_refcount(g_dtor_keep);  // logged on -defer: into this thread's log
+#endif
+}
+
+static void *late_key_thread(void *key) {
+  alaska_hfree(alaska_halloc(16));  // this thread's cache, and alaska's key, now
+  pthread_setspecific(*(pthread_key_t *)key, (void *)1);
+  return nullptr;
+}
+
+TEST(RtHalloc, AKeyDestructorAfterAlaskasGetsAFreshCache) {
+  pthread_key_t key;
+  ASSERT_EQ(pthread_key_create(&key, late_key_dtor), 0);
+  g_dtor_keep = alaska_halloc(16);
+  int caches = live_caches();
+  pthread_t t;
+  ASSERT_EQ(pthread_create(&t, nullptr, late_key_thread, &key), 0);
+  pthread_join(t, nullptr);
+  EXPECT_EQ(g_dtor_caches, caches + 1);  // a fresh one: not the deleted one
+  EXPECT_EQ(live_caches(), caches);      // and it went in a later round
+#if ALASKA_ENABLE_REFCOUNT
+  EXPECT_EQ(alaska_get_refcount(g_dtor_keep), 1ul);
+  alaska_dec_refcount(g_dtor_keep);
+#endif
+  alaska_hfree(g_dtor_keep);
+  pthread_key_delete(key);
 }

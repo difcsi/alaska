@@ -1044,6 +1044,11 @@ namespace alaska {
     if (tc && Runtime::get_ptr() != nullptr) {
       Runtime::get().del_threadcache(tc);
     }
+    // A key destructor that runs after this one on the thread (a key made later)
+    // and allocates, frees or counts gets a fresh cache, which re-arms the key,
+    // not the deleted one. Not before the delete: its drain may want the cache.
+    g_tc = nullptr;
+    g_current = current_bootstrap;
   }
 
   static void tc_key_init() { pthread_key_create(&tc_cleanup_key, tc_thread_exit); }
