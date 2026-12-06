@@ -18,7 +18,6 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 if ! command -v gclang >/dev/null 2>&1 && [ -f "$HERE/../opt/enable-toolchain" ]; then
   . "$HERE/../opt/enable-toolchain"
 fi
-export LDFLAGS="-fuse-ld=bfd ${LDFLAGS:-}"
 
 ALASKA="$1"
 SRC="$2"
