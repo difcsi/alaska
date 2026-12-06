@@ -626,13 +626,15 @@ add_custom_target(own-libc
 # refcount-copy: handle copies the optimizer turns into integer stores (InstCombine's
 # i64 struct copies, uintptr_t) and vector stores (the loop and SLP vectorisers) are
 # counted: exact refcounts, and the copied-to slots alone keep the children alive. A
-# byte copy is counted before it is made, both ends' handles held past it (IR check).
+# byte copy is counted before it is made, both ends' handles held past it, and masked
+# vector stores (a conditional copy loop on AVX2 hosts) are counted (IR checks).
 add_custom_target(refcount-copy
   COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_int_copy.c -o ${CMAKE_BINARY_DIR}/refcount_int_copy
   COMMAND ${CMAKE_BINARY_DIR}/refcount_int_copy
   COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_vector_copy.c -o ${CMAKE_BINARY_DIR}/refcount_vector_copy
   COMMAND ${CMAKE_BINARY_DIR}/refcount_vector_copy
   COMMAND bash ${CMAKE_SOURCE_DIR}/test/refcount_copy_ir.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/refcount_copy_ir.c ${CMAKE_BINARY_DIR}
+  COMMAND bash ${CMAKE_SOURCE_DIR}/test/refcount_masked_ir.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/refcount_masked_ir.ll ${CMAKE_BINARY_DIR}
   COMMENT "Building and running the handle-copy tests"
 )
 

@@ -39,7 +39,20 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
   };
   std::vector<Copy> copiesToInstrument;
 
+  // Masked vector stores: each written lane's words are inc'd, as a store's.
+  std::vector<std::pair<Instruction *, alaska::MaskedStore>> maskedToInstrument;
+
   RefcountIncVisitor(llvm::Module *M) : M(M) {}
+
+  // A stack slot, an sret temporary or a kept-raw region takes no barrier (see
+  // visitStoreInst).
+  static bool skipSlot(Value *ptr) {
+    auto *underlying = underlyingThroughTranslate(ptr);
+    if (isa<AllocaInst>(underlying)) return true;
+    if (auto *arg = dyn_cast<Argument>(underlying))
+      if (arg->hasStructRetAttr()) return true;
+    return alaska::mayBeKeptRaw(ptr);
+  }
 
   // Record a byte copy for instrumentation unless its destination is a stack
   // slot / sret temporary -- mirroring the heap-only rule for stores, since the
@@ -66,6 +79,10 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
   // module and takes handles: the operands are translated for the scans (a raw
   // pointer translates to itself).
   void visitCallInst(llvm::CallInst &I) {
+    if (auto m = alaska::maskedStore(&I)) {
+      if (!skipSlot(m->ptr)) maskedToInstrument.push_back({&I, *m});
+      return;
+    }
     Function *callee = I.getCalledFunction();
     SmallVector<Value *, 4> args(I.args());
     if (auto *sp = dyn_cast<GCStatepointInst>(&I)) {
@@ -143,7 +160,7 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
   }
 
   void instrument() {
-    if (toInstrument.empty() && copiesToInstrument.empty()) return;
+    if (toInstrument.empty() && copiesToInstrument.empty() && maskedToInstrument.empty()) return;
 
     auto &ctx = M->getContext();
     auto voidTy = Type::getVoidTy(ctx);
@@ -164,6 +181,16 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
         if (w.neverHandle || alaska::valueIsNeverHandle(w.word)) continue;
         builder.CreateCall(incRefcountFunc, {w.word});
       }
+    }
+
+    for (auto &[inst, m] : maskedToInstrument) {
+      IRBuilder<> builder(inst);
+      Value *lanes = alaska::maskedStoreLanes(builder, m);
+      Value *written = builder.CreateSelect(lanes, m.val, Constant::getNullValue(m.val->getType()));
+      SmallVector<alaska::HandleWord, 8> words;
+      alaska::handleWords(builder, written, M->getDataLayout(), words);
+      for (auto &w : words)
+        if (!w.neverHandle) builder.CreateCall(incRefcountFunc, {w.word});
     }
 
     if (!copiesToInstrument.empty()) {

@@ -119,14 +119,16 @@ static bool traces_to_producer(Value *v, const SmallPtrSetImpl<Value *> &produce
 
 
 #if ALASKA_ENABLE_REFCOUNT
-// Can `F` store a handle anywhere? A store of a type that can hold one, a byte copy,
-// or a call to anything but an intrinsic.
+// Can `F` store a handle anywhere? A store (masked too) of a type that can hold one,
+// a byte copy, or a call to anything but an intrinsic.
 static bool functionMayStoreHandle(Function &F) {
   if (F.isDeclaration()) return true;
   for (auto &I : llvm::instructions(F)) {
     if (auto *st = dyn_cast<StoreInst>(&I)) {
       if (alaska::typeMayHoldHandle(st->getValueOperand()->getType())) return true;
     } else if (isa<MemTransferInst>(&I)) {
+      return true;
+    } else if (alaska::maskedStore(&I)) {
       return true;
     } else if (auto *cb = dyn_cast<CallBase>(&I)) {
       if (!isa<IntrinsicInst>(cb)) return true;
