@@ -123,7 +123,7 @@ namespace alaska {
         in_barrier = false;
         barrier_manager->end();
       } else {
-        // The barrier manager says why, on stderr, once.
+        // The barrier manager says why, on stderr, once (a thread that does not stop, ...).
         barrier_manager->failed_count++;
         barrier_manager->end();
       }

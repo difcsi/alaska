@@ -31,6 +31,17 @@ struct AlaskaThreadState {
   // interrupted while parked inside a liballocs/systrap syscall emulation
   // (where unwinding across the nested handler frames is unsafe). 0 if unknown.
   void *stack_top;
+  // The thread's kernel id (set at join), by which the barrier lists it, names a
+  // thread that did not stop, and tells a thread it never registered apart.
+  long tid;
+  bool said_no_stop;
+  // The barrier whose signal handler it is in (stored first thing), and how many
+  // looks in a row that barrier saw it block SIGUSR2 (barrier.cpp).
+  unsigned long arrived_epoch, blocked_epoch;
+  int blocked_looks;
+  // Its thread pointer (set at join), which a thread clone made without
+  // CLONE_SETTLS shares.
+  uintptr_t tp;
 #define ALASKA_JOIN_REASON_NOT_JOINED -1        // This thread has not joined the barrier.
 #define ALASKA_JOIN_REASON_SIGNAL 0        // This thread was signalled.
 #define ALASKA_JOIN_REASON_SAFEPOINT 1     // This thread was at a safepoint
