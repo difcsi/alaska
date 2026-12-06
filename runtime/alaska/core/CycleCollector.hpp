@@ -92,6 +92,14 @@ namespace alaska {
     void recheck_roots(bool present_roots);
     size_t watched_count(void) const { return watched_roots.size(); }
 
+    // fork(): every shard held across it, so the child finds the buffers whole.
+    void fork_lock(void) {
+      for (auto &s : candidate_shards) s.lock.lock();
+    }
+    void fork_unlock(void) {
+      for (auto &s : candidate_shards) s.lock.unlock();
+    }
+
     size_t candidate_count(void) const {
       return __atomic_load_n(&total_buffered, __ATOMIC_RELAXED);
     }

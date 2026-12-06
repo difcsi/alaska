@@ -276,6 +276,10 @@ namespace alaska {
         slab->for_each(fn);
     }
 
+    // fork(): held across it, so the child finds the table whole.
+    void fork_lock(void) { lock.lock(); }
+    void fork_unlock(void) { lock.unlock(); }
+
    protected:
     friend HandleSlab;
 

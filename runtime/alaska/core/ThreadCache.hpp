@@ -300,6 +300,9 @@ namespace alaska {
   // `align` must be a power of two. Alignments above min_object_align give a raw
   // pointer from the huge allocator, not a handle.
   void *halloc_aligned(size_t align, size_t size) noexcept;
+  // fork(): the lock a thread making its cache holds (taken before tcs_lock).
+  void thread_cache_fork_lock(void);
+  void thread_cache_fork_unlock(void);
 
   // Pointer-returning allocation interface (no handles).
   void *stub_malloc(size_t size) noexcept;

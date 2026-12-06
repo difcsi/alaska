@@ -106,6 +106,15 @@ namespace alaska {
     ThreadCache *new_threadcache(void);
     void del_threadcache(ThreadCache *);
 
+    // fork(): the allocators' locks, taken after every thread cache's (and the
+    // barrier's) and held across the fork, so the child finds them whole; then
+    // released in the parent and the child alike.
+    void fork_lock_allocators(void);
+    void fork_unlock_allocators(void);
+    // fork(): every thread cache's lock, as a barrier takes them (before its own).
+    void fork_lock_thread_caches(void) { lock_all_thread_caches(); }
+    void fork_unlock_thread_caches(void) { unlock_all_thread_caches(); }
+
     // Check if a pointer is a valid handle
     bool is_valid_handle(void *p);
     RateCounter handle_faults;

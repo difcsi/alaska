@@ -1126,6 +1126,10 @@ namespace alaska {
     return current_fast();
   }
 
+  // fork(): a thread making its cache holds init_mutex, before tcs_lock.
+  void thread_cache_fork_lock(void) { pthread_mutex_lock(&init_mutex); }
+  void thread_cache_fork_unlock(void) { pthread_mutex_unlock(&init_mutex); }
+
   ThreadCache *ThreadCache::current() noexcept {
     if (unlikely(g_tc == nullptr)) {
       return current_bootstrap();

@@ -68,6 +68,10 @@ namespace alaska {
     // The whole run or mapping of the live object holding `interior`.
     bool extent_of(void *interior, void **out_base, size_t *out_size);
 
+    // fork(): held across it, so the child finds the allocator whole.
+    void fork_lock(void) { lock.lock(); }
+    void fork_unlock(void) { lock.unlock(); }
+
    private:
     bool in_region(void *ptr);
     void *find_containing(void *interior, void **out_base, size_t *out_size);

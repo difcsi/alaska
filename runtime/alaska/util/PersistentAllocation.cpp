@@ -20,6 +20,14 @@ namespace alaska {
     return p;
   }
 
+  void persistent_allocation_fork_lock(void) {
+    while (__atomic_test_and_set(&persistent_allocation_lock, __ATOMIC_ACQUIRE)) {
+    }
+  }
+  void persistent_allocation_fork_unlock(void) {
+    __atomic_clear(&persistent_allocation_lock, __ATOMIC_RELEASE);
+  }
+
   void PersistentAllocation::operator delete(void *ptr) {
     // alaska::printf("Invalid call to delete made for persistent allocation object at %p\n", ptr);
   }

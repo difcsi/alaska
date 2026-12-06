@@ -151,6 +151,10 @@ namespace alaska {
     void collect(ThreadCache *tc, int sc);
 
 
+    // fork(): held across it, so the child finds the heap whole.
+    void fork_lock(void) { lock.lock(); }
+    void fork_unlock(void) { lock.unlock(); }
+
    private:
     size_t heap_size;
 

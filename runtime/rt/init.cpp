@@ -131,6 +131,8 @@ static unsigned long barrier_period_ms = 0;
 // threads that are already inside exit handlers, and the nested barrier handler
 // runs against half-torn-down state. Single writer, single reader.
 static volatile sig_atomic_t barrier_thread_should_stop = 0;
+static bool barrier_thread_started = false;  // fork_child makes it again
+static void start_barrier_thread(void);
 static void *barrier_thread_func(void *) {
   bool in_marking_state = true;
 
@@ -344,7 +346,65 @@ static void alaska_stop_barrier_thread(void) {
         "thread did not stop): the counts at exit are short by them\n");
 #endif
 }
+
+// The barrier thread runs no program code: a program's signal handler must not
+// run on it (the present scan skips its stack). It takes only the barrier's
+// signal and the ones a fault raises; it is created with the rest blocked.
+static void start_barrier_thread(void) {
+  sigset_t only, old;
+  sigfillset(&only);
+  static const int kTaken[] = {SIGUSR2, SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP, SIGABRT};
+  for (int sig : kTaken)
+    sigdelset(&only, sig);
+  pthread_sigmask(SIG_BLOCK, &only, &old);
+  barrier_period_ms = 50;  // before the thread runs: a reader at startup sees it
+  pthread_create(&barrier_thread, NULL, barrier_thread_func, NULL);
+  pthread_setname_np(barrier_thread, "alaska-barrier");  // named before main runs
+  pthread_sigmask(SIG_SETMASK, &old, NULL);
+  barrier_thread_started = true;
+}
 #endif  // ALASKA_BARRIER_THREAD_ENABLED
+
+// fork(): every lock of the runtime is taken before the fork, in the order code
+// nests them (a barrier's order first: so a fork waits for a barrier to end, and
+// none starts across it), and released after it, in the parent and the child
+// alike, so the child finds every structure whole and no lock held by a thread it
+// does not have. The child's other threads are gone: the registry keeps the
+// calling thread alone, and the barrier thread, if the parent had one, is made
+// again (glibc has reset its own state, malloc's and the thread stacks', before
+// it runs a child handler). Their caches stay, as a stopped thread's do: the
+// child's barriers drain their queues and logs. glibc runs no handler for vfork
+// or posix_spawn, whose child shares the parent's memory till it execs.
+// Not for a fork from a signal handler that interrupted the runtime on this
+// thread inside one of these locks: it waits for itself, as glibc's malloc does.
+// A child of a multithreaded fork sees what the other threads were doing as they
+// were: a pointer another thread had stored and not yet counted is uncounted.
+static void fork_prepare(void) {
+  auto &rt = alaska::Runtime::get();
+  alaska::thread_cache_fork_lock();
+  rt.fork_lock_thread_caches();
+  alaska::barrier::fork_prepare();
+  rt.fork_lock_allocators();
+}
+
+static void fork_parent(void) {
+  auto &rt = alaska::Runtime::get();
+  rt.fork_unlock_allocators();
+  alaska::barrier::fork_parent();
+  rt.fork_unlock_thread_caches();
+  alaska::thread_cache_fork_unlock();
+}
+
+static void fork_child(void) {
+  auto &rt = alaska::Runtime::get();
+  rt.fork_unlock_allocators();
+  alaska::barrier::fork_child();
+  rt.fork_unlock_thread_caches();
+  alaska::thread_cache_fork_unlock();
+#if ALASKA_BARRIER_THREAD_ENABLED
+  if (barrier_thread_started && !barrier_thread_should_stop) start_barrier_thread();
+#endif
+}
 
 extern "C" unsigned long alaska_barrier_period_ms(void) {
 #if ALASKA_BARRIER_THREAD_ENABLED
@@ -491,6 +551,7 @@ void __attribute__((constructor(102))) alaska_init(void) {
 #endif
   // Trigger the current() bootstrap swap now so the hot path skips init checks.
   alaska::ThreadCache::current();
+  pthread_atfork(fork_prepare, fork_parent, fork_child);
 #if ALASKA_BARRIER_THREAD_ENABLED
   if (getenv("ALASKA_NO_BARRIER_THREAD") == nullptr) {
     // Register THIS (main) thread as a barrier participant BEFORE the periodic barrier thread
@@ -498,19 +559,7 @@ void __attribute__((constructor(102))) alaska_init(void) {
     // constructor hasn't run yet, so the barrier waits for nobody and reclaims the running main
     // thread's objects.
     alaska_barrier_register_self();
-    // The barrier thread runs no program code: a program's signal handler must not
-    // run on it (the present scan skips its stack). It takes only the barrier's
-    // signal and the ones a fault raises; it is created with the rest blocked.
-    sigset_t only, old;
-    sigfillset(&only);
-    static const int kTaken[] = {SIGUSR2, SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP, SIGABRT};
-    for (int sig : kTaken)
-      sigdelset(&only, sig);
-    pthread_sigmask(SIG_BLOCK, &only, &old);
-    barrier_period_ms = 50;  // before the thread runs: a reader at startup sees it
-    pthread_create(&barrier_thread, NULL, barrier_thread_func, NULL);
-    pthread_setname_np(barrier_thread, "alaska-barrier");  // named before main runs
-    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    start_barrier_thread();
     atexit(alaska_stop_barrier_thread);
   } else {
     // Nothing then reclaims on its own: say so (the program may call it by hand).

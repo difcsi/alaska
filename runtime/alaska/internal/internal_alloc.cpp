@@ -48,6 +48,10 @@ static inline void spin_lock() {
 
 static inline void spin_unlock() { __atomic_clear(&state.lock, __ATOMIC_RELEASE); }
 
+// fork(): held across it, so the child finds the allocator whole.
+extern "C" void alaska_internal_fork_lock(void) { spin_lock(); }
+extern "C" void alaska_internal_fork_unlock(void) { spin_unlock(); }
+
 static void *alloc_large(size_t alloc_size) {
   void *p = mmap(nullptr, alloc_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (p == MAP_FAILED) return nullptr;

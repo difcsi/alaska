@@ -678,4 +678,80 @@ TEST(Barrier, SigtermEndsAProcessWhoseMainCalledPthreadExit) {
   ASSERT_TRUE(WIFSIGNALED(status)) << status;
   EXPECT_EQ(WTERMSIG(status), SIGTERM);
 }
+
+// fork() from a process whose threads allocate, free and stop for barriers all the
+// while: each child, whose only thread is the one that forked, allocates, frees and
+// runs a barrier at once (no thread of the parent's to wait for, no lock one of
+// them held), has a barrier thread of its own, and exits; nothing is said.
+static int fork_child_work(void) {
+  for (int i = 0; i < 1000; i++) alaska_hfree(alaska_halloc(16 + i % 64));
+  auto t0 = std::chrono::steady_clock::now();
+  alaska_refcount_reclaim();
+  if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(500)) return 2;
+  if (alaska_barrier_period_ms() == 0) return 3;
+  DIR *d = opendir("/proc/self/task");  // this thread and a barrier thread
+  int tasks = 0;
+  if (d) {
+    while (struct dirent *e = readdir(d))
+      if (e->d_name[0] != '.') tasks++;
+    closedir(d);
+  }
+  return tasks == 2 ? 0 : 4;
+}
+
+TEST(Barrier, AForkedChildHasNoneOfItsParentsThreadsOrLocks) {
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> workers;
+  for (int w = 0; w < 4; w++)
+    workers.emplace_back([&] {
+      std::vector<void *> keep;
+      while (!stop) {
+        for (int i = 0; i < 64; i++) keep.push_back(alaska_halloc(16 + i));
+        for (void *h : keep) alaska_hfree(h);
+        keep.clear();
+      }
+    });
+  std::atomic<bool> stop_barriers{false};
+  std::thread barriers([&] {
+    while (!stop_barriers) alaska_refcount_reclaim();
+  });
+  int bad = 0;
+  std::string said;
+  for (int f = 0; f < 50 && bad == 0; f++) {
+    int fds[2];
+    ASSERT_EQ(pipe(fds), 0);
+    pid_t pid = fork();
+    if (pid == 0) {
+      dup2(fds[1], 2);
+      close(fds[0]);
+      _exit(fork_child_work());
+    }
+    close(fds[1]);
+    int status = 0;
+    bool done = false;
+    for (int ms = 0; ms < 5000 && !done; ms += 5) {
+      done = waitpid(pid, &status, WNOHANG) == pid;
+      if (!done) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    if (!done) {
+      kill(pid, SIGKILL);
+      waitpid(pid, &status, 0);
+      bad = 1;
+      said = "fork " + std::to_string(f) + ": the child hung";
+    } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+      bad = 1;
+      said = "fork " + std::to_string(f) + ": the child ended with status " + std::to_string(status);
+    }
+    char buf[512];
+    ssize_t n;
+    while ((n = read(fds[0], buf, sizeof buf)) > 0) said.append(buf, (size_t)n);
+    close(fds[0]);
+    if (said.size()) bad = 1;
+  }
+  stop = true;
+  stop_barriers = true;
+  for (auto &t : workers) t.join();
+  barriers.join();
+  EXPECT_EQ(bad, 0) << said;
+}
 #endif

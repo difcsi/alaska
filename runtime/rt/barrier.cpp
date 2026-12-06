@@ -805,6 +805,29 @@ static bool task_is_zombie(long tid) {
   return paren[2] == 'Z' || paren[2] == 'X' || paren[2] == 'x';
 }
 
+void alaska::barrier::fork_prepare(void) {
+  pthread_mutex_lock(&barrier_lock);
+  alaska::thread_tracking::threads().lock_thread_creation();
+}
+
+void alaska::barrier::fork_parent(void) {
+  alaska::thread_tracking::threads().unlock_thread_creation();
+  pthread_mutex_unlock(&barrier_lock);
+}
+
+// The other threads are gone: their registry entries and slots with them. This
+// thread has a new tid. No barrier is open (fork_prepare waited for any to end).
+void alaska::barrier::fork_child(void) {
+  alaska::thread_tracking::threads().forget_all_but_self_locked();
+  alaska::thread_tracking::threads().unlock_thread_creation();
+  if (alaska::thread_tracking::my_state.tid) alaska::thread_tracking::my_state.tid = syscall(SYS_gettid);
+  memset(g_untracked, 0, sizeof(g_untracked));
+  __atomic_store_n(&g_untracked_hi, 0, __ATOMIC_RELEASE);
+  g_nregistered = 0;
+  barrier_open_epoch = 0;
+  pthread_mutex_unlock(&barrier_lock);
+}
+
 bool alaska::barrier::only_a_dead_main_left(void) {
   long me = syscall(SYS_gettid), pid = getpid();
   if (me == pid) return false;

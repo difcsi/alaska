@@ -143,6 +143,34 @@ namespace alaska {
   }
 
 
+  extern "C" void alaska_internal_fork_lock(void);
+  extern "C" void alaska_internal_fork_unlock(void);
+
+  // In the order code nests them: a thread cache's drain reaches the table and
+  // the heap, the heap makes pages from the persistent arena, and the internal
+  // allocator, which every structure grows into, takes no other lock.
+  void Runtime::fork_lock_allocators(void) {
+    handle_table.fork_lock();
+    heap.fork_lock();
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    cycle_collector.fork_lock();
+#endif
+    huge_allocator.fork_lock();
+    persistent_allocation_fork_lock();
+    alaska_internal_fork_lock();
+  }
+
+  void Runtime::fork_unlock_allocators(void) {
+    alaska_internal_fork_unlock();
+    persistent_allocation_fork_unlock();
+    huge_allocator.fork_unlock();
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    cycle_collector.fork_unlock();
+#endif
+    heap.fork_unlock();
+    handle_table.fork_unlock();
+  }
+
   void Runtime::lock_all_thread_caches(void) {
     tcs_lock.lock();
 

@@ -78,6 +78,12 @@ namespace alaska {
     // Is the calling thread the process's last but for a main thread that called
     // pthread_exit? (Not from a barrier.)
     bool only_a_dead_main_left(void);
+    // fork(): the barrier's lock and the registry's, after every thread cache's
+    // (as a barrier takes them), held across it. The child's: the calling thread
+    // is its only one, registered if it was, and no barrier is open.
+    void fork_prepare(void);
+    void fork_parent(void);
+    void fork_child(void);
 
     // Arm (or disarm) the present scan of stacks, registers and globals for the
     // barriers the calling thread runs (REFCOUNT builds; see barrier.cpp).

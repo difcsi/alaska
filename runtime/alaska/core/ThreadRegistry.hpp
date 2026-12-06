@@ -68,6 +68,15 @@ namespace alaska {
     void lock_thread_creation(void) { m_lock.lock(); }
     void unlock_thread_creation(void) { m_lock.unlock(); }
 
+    // A fork's child, with the lock held: the calling thread is its only one.
+    void forget_all_but_self_locked(void) {
+      auto self = pthread_self();
+      bool had = m_registry.contains(self);
+      ThreadData data = had ? m_registry[self] : ThreadData{};
+      m_registry.clear();
+      if (had) m_registry[self] = data;
+    }
+
 
     template <typename Fn>
     void for_each_locked(Fn f) {
