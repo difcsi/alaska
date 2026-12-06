@@ -15,6 +15,7 @@
 #include <thread>
 #include <sys/syscall.h>
 #include <dirent.h>
+#include "libc_thread.hpp"
 
 // The stop-the-world itself, as the refcount runtime's barriers drive it.
 
@@ -76,6 +77,83 @@ TEST(Barrier, AThreadThatNeverStopsFailsTheBarrierCleanly) {
   EXPECT_EQ(err.find("alaska_refcount_reclaim did nothing"), std::string::npos) << err;
   step = 4;
   t.join();
+}
+
+// The same for a thread libc's pthread_create made, which never registered with
+// the barrier: it is stopped like any other, so one that does not answer fails
+// the barrier, and the barrier thread backs off from it.
+TEST(Barrier, AnUntrackedThreadThatNeverStopsFailsTheBarrierCleanly) {
+  std::atomic<int> step{0};
+  std::atomic<long> tid{0};
+  // From before the thread exists: the periodic barrier may stop this thread before
+  // it sees step 1, and fail on the new one meanwhile.
+  testing::internal::CaptureStderr();
+  LibcThread t([&] {
+    tid = syscall(SYS_gettid);
+    sigset_t usr2;
+    sigemptyset(&usr2);
+    sigaddset(&usr2, SIGUSR2);
+    pthread_sigmask(SIG_BLOCK, &usr2, nullptr);
+    step = 1;
+    while (step != 2) sched_yield();
+    pthread_sigmask(SIG_UNBLOCK, &usr2, nullptr);
+    step = 3;
+    while (step != 4) sched_yield();
+  });
+  EXPECT_TRUE(t.ok());
+  while (t.ok() && step != 1) sched_yield();
+  alaska_refcount_reclaim();
+  std::string err = testing::internal::GetCapturedStderr();
+  ASSERT_TRUE(t.ok());
+  EXPECT_NE(err.find("alaska_refcount_reclaim did nothing"), std::string::npos) << err;
+  std::string named = "thread " + std::to_string(tid.load()) + " did not stop";
+  EXPECT_NE(err.find(named), std::string::npos) << err;
+  testing::internal::CaptureStderr();
+  if (alaska_barrier_period_ms() != 0) {
+    auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (alaska_barrier_period_ms() < 200 && std::chrono::steady_clock::now() < give_up)
+      usleep(10 * 1000);
+    EXPECT_GE(alaska_barrier_period_ms(), 200ul);
+  }
+  alaska_refcount_reclaim();
+  err = testing::internal::GetCapturedStderr();
+  EXPECT_NE(err.find("alaska_refcount_reclaim did nothing"), std::string::npos) << err;
+  EXPECT_EQ(err.find(named), std::string::npos) << err;  // said once
+  step = 2;
+  while (step != 3) sched_yield();
+  testing::internal::CaptureStderr();
+  alaska_refcount_reclaim();
+  err = testing::internal::GetCapturedStderr();
+  EXPECT_EQ(err.find("alaska_refcount_reclaim did nothing"), std::string::npos) << err;
+  step = 4;
+  t.join();
+}
+
+// Untracked threads that a barrier saw come and go, by returning or by
+// pthread_exit: each is forgotten once gone, its slot taken by the next, and the
+// barriers after it run.
+TEST(Barrier, UntrackedThreadsThatExitAreForgotten) {
+  ASSERT_NE(&alaska::barrier::untracked_slots, nullptr) << "no registry of untracked threads";
+  testing::internal::CaptureStderr();
+  size_t before = alaska::barrier::untracked_slots();
+  for (int round = 0; round < 1000; round++) {
+    std::atomic<int> step{0};
+    LibcThread t([&, round] {
+      step = 1;
+      while (step != 2) sched_yield();
+      if (round % 2) pthread_exit(nullptr);
+    });
+    ASSERT_TRUE(t.ok());
+    while (step != 1) sched_yield();
+    alaska_refcount_reclaim();  // it takes part
+    step = 2;
+    t.join();
+  }
+  alaska_refcount_reclaim();
+  std::string err = testing::internal::GetCapturedStderr();
+  EXPECT_EQ(err.find("did nothing"), std::string::npos) << err;
+  EXPECT_EQ(err.find("did not stop"), std::string::npos) << err;
+  EXPECT_LE(alaska::barrier::untracked_slots(), before + 4);
 }
 
 // The barrier thread runs no program code: a program's signal handler never runs

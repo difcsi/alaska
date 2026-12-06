@@ -38,7 +38,9 @@
 // the following is the main interface to this system:
 namespace alaska::thread_tracking {
   using StateT = ALASKA_THREAD_TRACK_STATE_T;
-  static __thread StateT my_state;
+  // Initial-exec: the barrier's signal handler reads it on any thread, also one
+  // made before this library was loaded (where __tls_get_addr may allocate).
+  static __thread StateT my_state __attribute__((tls_model("initial-exec")));
 
   alaska::ThreadRegistry<StateT*>& threads();
 

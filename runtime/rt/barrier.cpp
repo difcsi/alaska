@@ -45,6 +45,9 @@
 #include <sys/syscall.h>
 #include <linux/futex.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <sys/uio.h>
 
 
 enum class StackState {
@@ -143,6 +146,7 @@ static pthread_mutex_t barrier_lock = PTHREAD_MUTEX_INITIALIZER;
 // and it gives up -- the barrier fails, nothing runs -- when one does not arrive.
 static int rv_epoch = 0;
 static int barrier_open_epoch = 0;  // the orchestrator's open barrier, 0 if none
+static bool untracked_all_left(int e);
 
 static void rv_wake_all(void) {
   syscall(SYS_futex, &rv_epoch, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
@@ -167,7 +171,7 @@ static void rv_release(int e) {
           __atomic_load_n(&state->left_epoch, __ATOMIC_ACQUIRE) != e)
         all_left = false;
     });
-    if (all_left) break;
+    if (all_left && untracked_all_left(e)) break;
     sched_yield();
   }
 }
@@ -298,16 +302,16 @@ static void holds_begin(void) {
 }
 
 // A thread with roots and no stack top on record: nothing may move. Says so
-// once, naming the thread (write(2): this may run in the signal handler).
-static void holds_cannot(void) {
+// once, naming the thread and why (write(2): this may run in the signal handler).
+static void holds_cannot(long tid, const char* why) {
   __atomic_store_n(&g_holds_incomplete, 1, __ATOMIC_RELEASE);
   static int said = 0;
   if (__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) return;
-  char msg[200];
+  char msg[300];
   int n = snprintf(msg, sizeof(msg),
-      "alaska: thread %ld has no known stack top (pthread_getattr_np failed), so its stack "
+      "alaska: thread %ld has no known stack top (%s), so its stack "
       "cannot be scanned: the heap is not compacted while it runs\n",
-      (long)syscall(SYS_gettid));
+      tid, why);
   if (n > 0) (void)!write(STDERR_FILENO, msg, n);
 }
 
@@ -354,22 +358,22 @@ static volatile int g_present_scan = 0;
 static int g_present_incomplete = 0;
 
 // A thread with roots and no stack top on record: the marks are incomplete. Says
-// so once, naming the thread (write(2): this may run in the signal handler).
-static void present_scan_cannot(void) {
+// so once, naming the thread and why (write(2): this may run in the signal handler).
+static void present_scan_cannot(long tid, const char* why) {
   __atomic_store_n(&g_present_incomplete, 1, __ATOMIC_RELEASE);
   static int said = 0;
   if (__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) return;
-  char msg[200];
+  char msg[300];
   int n = snprintf(msg, sizeof(msg),
-      "alaska: thread %ld has no known stack top (pthread_getattr_np failed), so its stack "
+      "alaska: thread %ld has no known stack top (%s), so its stack "
       "cannot be scanned: the GC frees nothing while it runs\n",
-      (long)syscall(SYS_gettid));
+      tid, why);
   if (n > 0) (void)!write(STDERR_FILENO, msg, n);
 }
 static thread_local bool present_scan_armed = false;
 static inline bool present_scanning(void) { return g_present_scan; }
 #else
-static inline void present_scan_cannot(void) {}
+static inline void present_scan_cannot(long, const char*) {}
 static inline bool present_scanning(void) { return false; }
 #endif
 
@@ -410,13 +414,16 @@ static void scan_self(void* sp_lo, ucontext_t* uc) {
   if (alaska::thread_tracking::my_state.holds_no_roots) return;
   void* sp_hi = alaska::thread_tracking::my_state.stack_top;
   if (!sp_hi) {
-    if (present) present_scan_cannot();
-    if (hold) holds_cannot();
+    long tid = syscall(SYS_gettid);
+    if (present) present_scan_cannot(tid, "pthread_getattr_np failed");
+    if (hold) holds_cannot(tid, "pthread_getattr_np failed");
     return;
   }
   scan_range(sp_lo, sp_hi, present, hold);
   scan_registers(uc, present, hold);
 }
+
+static bool scan_own_untracked(void* sp_lo, bool present, bool hold);
 
 // The orchestrator's own stack, as the participants do theirs in the handler.
 // Callee-saved registers may hold a caller's handles: have them all spilled into
@@ -425,14 +432,18 @@ __attribute__((noinline)) static void scan_own(bool present, bool hold) {
   if (!present && !hold) return;
   if (alaska::thread_tracking::my_state.holds_no_roots) return;
   void* sp_hi = alaska::thread_tracking::my_state.stack_top;
-  if (!sp_hi) {
-    if (present) present_scan_cannot();
-    if (hold) holds_cannot();
-    return;
-  }
   __builtin_unwind_init();
   void* sp_lo = __builtin_alloca(2 * sizeof(void*));
-  scan_range(sp_lo, sp_hi, present, hold);
+  if (sp_hi) return scan_range(sp_lo, sp_hi, present, hold);
+  // dev-rc: an orchestrator that never registered (alaska_compact from a thread
+  // libc made): its stack as an untracked thread's (below).
+  bool untracked = alaska::thread_tracking::my_state.tid == 0;
+  if (untracked && scan_own_untracked(sp_lo, present, hold)) return;
+  long tid = syscall(SYS_gettid);
+  const char* why = untracked ? "it never registered, and its stack cannot be read"
+                              : "pthread_getattr_np failed";
+  if (present) present_scan_cannot(tid, why);
+  if (hold) holds_cannot(tid, why);
 }
 
 #if ALASKA_ENABLE_REFCOUNT
@@ -523,6 +534,469 @@ bool alaska::barrier::present_scan_complete(void) { return false; }
 #endif  // ALASKA_ENABLE_REFCOUNT
 
 
+// --- Threads that never registered ---------------------------------------------
+// dev-rc: a thread joins the registry above only through the pthread_create
+// wrapper (or alaska_init). One made before libalaska was loaded (it can come by
+// dlopen), one whose pthread_create bound to libc's (Python's, under pycallocs),
+// one made by clone: no barrier stopped or scanned it, so compaction moved what it
+// was using and the GC freed what only it held. Each barrier now takes part with
+// every thread of the process:
+//  - the orchestrator lists /proc/self/task and gives each thread that is neither
+//    registered nor itself a slot here (only it writes the table, under
+//    barrier_lock), and signals it with tgkill;
+//  - the handler, on such a thread, finds its slot by its tid (loads only: no lock,
+//    no allocation, no TLS but initial-exec) and publishes its stopped stack
+//    pointer, registers and thread pointer there before it joins;
+//  - once every listed thread has stopped, the orchestrator lists again: a thread
+//    one of them made before it stopped is listed now, and is stopped in turn;
+//  - with the world stopped, the orchestrator scans each one's stack, from 128
+//    bytes below its stack pointer to its top (stack_top_of), through
+//    process_vm_readv, which stops short instead of faulting if the memory has
+//    changed since.
+// A slot is let go once its thread has left the process (tgkill finds no such
+// task); a tid that comes back under a new thread pointer is a new stack.
+static constexpr int kMaxUntracked = 4096;
+static constexpr int kMaxTasks = 16384;
+#if defined(__amd64__)
+static constexpr int kRegs = NGREG;
+#else
+static constexpr int kRegs = 1;
+#endif
+static constexpr long kRedZone = 128;  // see the handler
+// A stack's mapping larger than this is no thread's stack (a thread run on a heap
+// block): it is not scanned, and the GC and compaction stop.
+static constexpr uintptr_t kMaxStackScan = 256UL << 20;
+
+struct Untracked {
+  long tid;           // 0: free
+  int epoch;          // the barrier that listed it last
+  bool gone;          // has left the process during this barrier: not waited for
+  bool zombie;        // a zombie (a main thread that called pthread_exit): never answers
+  AlaskaThreadState st;  // tid, said_no_stop; the handler's joined_epoch, left_epoch, join_status
+  // The handler's, before it joins: where the thread stopped.
+  uintptr_t sp, self;
+  uintptr_t regs[kRegs];
+  // The orchestrator's: the mapping that held sp, for thread pointer `at`.
+  uintptr_t lo, hi, at;
+};
+static Untracked g_untracked[kMaxUntracked];
+static int g_untracked_hi = 0;  // slots [0, hi) have been used
+static long g_tasks[kMaxTasks], g_tasks2[kMaxTasks];
+static long g_registered[kMaxTasks];
+static int g_nregistered = 0;
+// How far a registered thread's stack ends above its thread pointer (join_init).
+static uintptr_t g_tcb_delta = 0;
+
+// The top of a stack, from its stack pointer, its thread pointer, and [lo, hi), the
+// mapping that holds the stack pointer (from /proc/self/maps, kept while the thread
+// pointer is the same and the stack pointer stays inside). The kernel merges a
+// stack's mapping with a mapping above it of the same kind (the oldest thread's
+// ran into the runtime's tables, whose every handle then looked held): where the
+// thread pointer lies above the stack pointer in that mapping, it is glibc's
+// struct pthread at the top of the stack block, which ends at the page boundary
+// past it -- or as far past it as a registered thread's did, if further. Else (the
+// main thread, a thread clone made) the mapping's end.
+static uintptr_t stack_top_of(uintptr_t sp, uintptr_t tp, uintptr_t lo, uintptr_t hi) {
+  if (tp <= sp || tp >= hi) return hi;
+  uintptr_t delta = __atomic_load_n(&g_tcb_delta, __ATOMIC_RELAXED);
+  uintptr_t top = (tp + (delta ? delta : 1) + 4095) & ~(uintptr_t)4095;
+  return top < hi ? top : hi;
+}
+
+size_t alaska::barrier::untracked_slots(void) {
+  return __atomic_load_n(&g_untracked_hi, __ATOMIC_ACQUIRE);
+}
+
+// The handler's: the slot barrier `e` gave thread `tid`, or null.
+static Untracked* untracked_find(long tid, int e) {
+  int hi = __atomic_load_n(&g_untracked_hi, __ATOMIC_ACQUIRE);
+  for (int i = 0; i < hi; i++) {
+    Untracked* u = &g_untracked[i];
+    if (__atomic_load_n(&u->tid, __ATOMIC_ACQUIRE) == tid &&
+        __atomic_load_n(&u->epoch, __ATOMIC_ACQUIRE) == e)
+      return u;
+  }
+  return nullptr;
+}
+
+// Tids, ascending (<algorithm> clashes with ck/new.h). A listing comes almost in
+// order: a shell sort.
+static void sort_tids(long* a, int n) {
+  for (int gap = n / 2; gap > 0; gap /= 2)
+    for (int i = gap; i < n; i++)
+      for (int j = i; j >= gap && a[j - gap] > a[j]; j -= gap) {
+        long t = a[j];
+        a[j] = a[j - gap];
+        a[j - gap] = t;
+      }
+}
+
+// The process's threads into `out`, by system calls (opendir allocates). -1 if
+// /proc/self/task cannot be read, -2 if they do not fit.
+static int list_tasks_once(long* out) {
+  int fd = open("/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  alignas(8) static char buf[16384];
+  int n = 0;
+  while (n >= 0) {
+    long got = syscall(SYS_getdents64, fd, buf, sizeof(buf));
+    if (got < 0 && errno == EINTR) continue;
+    if (got <= 0) {
+      if (got < 0) n = -1;
+      break;
+    }
+    for (long off = 0; off < got;) {
+      auto* d = (struct dirent64*)(buf + off);
+      off += d->d_reclen;
+      long tid = 0;
+      for (const char* c = d->d_name; *c >= '0' && *c <= '9'; c++) tid = tid * 10 + (*c - '0');
+      if (tid <= 0) continue;
+      if (n == kMaxTasks) {
+        n = -2;
+        break;
+      }
+      out[n++] = tid;
+    }
+  }
+  close(fd);
+  if (n > 0) sort_tids(out, n);
+  return n;
+}
+
+// The listing skips a thread when the one it stopped at exits between two reads
+// of the directory: list until two listings agree.
+static int list_tasks(void) {
+  int n = list_tasks_once(g_tasks);
+  for (int tries = 0; n >= 0 && tries < 10; tries++) {
+    int m = list_tasks_once(g_tasks2);
+    if (m == n && memcmp(g_tasks, g_tasks2, n * sizeof(long)) == 0) break;
+    n = m;
+    if (n > 0) memcpy(g_tasks, g_tasks2, n * sizeof(long));
+  }
+  return n;
+}
+
+static bool is_registered(long tid) {
+  int lo = 0, hi = g_nregistered;
+  while (lo < hi) {
+    int mid = (lo + hi) / 2;
+    if (g_registered[mid] < tid)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return lo < g_nregistered && g_registered[lo] == tid;
+}
+
+// Is the task a zombie (or dead)? A zombie is listed, and takes signals, until the
+// process ends, but runs no handler.
+static bool task_is_zombie(long tid) {
+  char path[64], buf[512];
+  snprintf(path, sizeof(path), "/proc/self/task/%ld/stat", tid);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0) return false;
+  buf[n] = '\0';
+  const char* paren = strrchr(buf, ')');  // the name may hold one
+  if (!paren || paren[1] != ' ') return false;
+  return paren[2] == 'Z' || paren[2] == 'X' || paren[2] == 'x';
+}
+
+// Barrier `e` lists thread `u` (it must stop).
+static void untracked_enlist(Untracked* u, int e) {
+  u->st.join_status = ALASKA_JOIN_REASON_NOT_JOINED;
+  u->gone = u->zombie;
+  __atomic_store_n(&u->epoch, e, __ATOMIC_RELEASE);
+}
+
+static Untracked* untracked_claim(long tid, int e) {
+  Untracked* u = nullptr;
+  for (int i = 0; i < g_untracked_hi && !u; i++)
+    if (g_untracked[i].tid == 0) u = &g_untracked[i];
+  bool fresh = u == nullptr;
+  if (fresh) {
+    if (g_untracked_hi == kMaxUntracked) return nullptr;
+    u = &g_untracked[g_untracked_hi];
+  }
+  u->st = AlaskaThreadState{};
+  u->st.tid = tid;
+  u->zombie = false;
+  u->lo = u->hi = u->at = 0;
+  untracked_enlist(u, e);
+  __atomic_store_n(&u->tid, tid, __ATOMIC_RELEASE);
+  if (fresh) __atomic_store_n(&g_untracked_hi, g_untracked_hi + 1, __ATOMIC_RELEASE);
+  return u;
+}
+
+// Barrier `e` takes part with every thread of the process that is neither
+// registered nor this one. Its first listing also lets go of the slots of threads
+// that have left the process. Returns how many threads it added, -1 if the threads
+// cannot be listed, -2 if they do not fit.
+static int untracked_discover(int e, bool first) {
+  if (first) {
+    g_nregistered = 0;
+    alaska::thread_tracking::threads().for_each_locked([](auto, AlaskaThreadState* s) {
+      if (g_nregistered < kMaxTasks) g_registered[g_nregistered++] = s->tid;
+    });
+    sort_tids(g_registered, g_nregistered);
+  }
+  int n = list_tasks();
+  if (n < 0) return n;
+  long me = syscall(SYS_gettid);
+  int added = 0;
+  for (int i = 0; i < n; i++) {
+    long tid = g_tasks[i];
+    if (tid == me || is_registered(tid)) continue;
+    Untracked* u = nullptr;
+    for (int j = 0; j < g_untracked_hi && !u; j++)
+      if (g_untracked[j].tid == tid) u = &g_untracked[j];
+    if (u && u->epoch == e) continue;
+    if (u)
+      untracked_enlist(u, e);
+    else if (!untracked_claim(tid, e))
+      return -2;
+    added++;
+  }
+  if (!first) return added;
+  // Not listed: gone, unless the listing missed it (a registered thread keeps its
+  // slot, unlisted, as a thread in this handler from an earlier barrier may use it).
+  for (int j = 0; j < g_untracked_hi; j++) {
+    Untracked* u = &g_untracked[j];
+    if (u->tid == 0 || u->epoch == e || is_registered(u->tid)) continue;
+    if (syscall(SYS_tgkill, getpid(), u->tid, 0) != 0 && errno == ESRCH) {
+      __atomic_store_n(&u->tid, 0, __ATOMIC_RELEASE);
+    } else if (u->tid != me) {
+      untracked_enlist(u, e);
+      added++;
+    }
+  }
+  return added;
+}
+
+// Signal each thread of barrier `e` that has not joined. One that has left the
+// process is not waited for, nor a zombie. Returns whether any is still to join;
+// `abort` if one asked the barrier to.
+static bool untracked_signal(int e, int retries, bool& abort) {
+  bool waiting = false;
+  pid_t pid = getpid();
+  for (int i = 0; i < g_untracked_hi; i++) {
+    Untracked* u = &g_untracked[i];
+    if (u->tid == 0 || u->epoch != e || u->gone) continue;
+    if (__atomic_load_n(&u->st.joined_epoch, __ATOMIC_ACQUIRE) == e) {
+      if (u->st.join_status == ALASKA_JOIN_REASON_ABORT) abort = true;
+      continue;
+    }
+    if (retries == 3 && task_is_zombie(u->tid)) {
+      u->zombie = u->gone = true;
+      continue;
+    }
+    if (retries < 1000 && syscall(SYS_tgkill, pid, u->tid, SIGUSR2) != 0 && errno == ESRCH) {
+      u->gone = true;
+      continue;
+    }
+    waiting = true;
+  }
+  return waiting;
+}
+
+// rv_release's: has every thread that joined barrier `e` left it?
+static bool untracked_all_left(int e) {
+  for (int i = 0; i < g_untracked_hi; i++) {
+    Untracked* u = &g_untracked[i];
+    if (u->tid == 0 || u->epoch != e) continue;
+    if (__atomic_load_n(&u->st.joined_epoch, __ATOMIC_ACQUIRE) == e &&
+        __atomic_load_n(&u->st.left_epoch, __ATOMIC_ACQUIRE) != e)
+      return false;
+  }
+  return true;
+}
+
+// The readable mappings of /proc/self/maps, by system calls (stdio allocates, and
+// a stopped thread may hold its locks): fn(lo, hi) for each. False if unreadable.
+template <typename Fn>
+static bool for_each_mapping(Fn fn) {
+  int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  static char buf[8192];
+  size_t have = 0;
+  bool skip = false;  // in the rest of a line longer than buf
+  while (true) {
+    ssize_t got = read(fd, buf + have, sizeof(buf) - have);
+    if (got < 0 && errno == EINTR) continue;
+    if (got <= 0) break;
+    have += got;
+    char *p = buf, *end = buf + have;
+    while (char* nl = (char*)memchr(p, '\n', end - p)) {
+      if (!skip) {
+        // "lo-hi rwxp ..."
+        auto hex = [](char*& c) {
+          uintptr_t v = 0;
+          for (;; c++) {
+            int d = *c >= '0' && *c <= '9' ? *c - '0' : *c >= 'a' && *c <= 'f' ? *c - 'a' + 10 : -1;
+            if (d < 0) return v;
+            v = v * 16 + d;
+          }
+        };
+        char* c = p;
+        uintptr_t lo = hex(c), hi = 0;
+        if (*c++ == '-') {
+          hi = hex(c);
+          if (*c == ' ' && c[1] == 'r' && lo < hi) fn(lo, hi);
+        }
+      }
+      skip = false;
+      p = nl + 1;
+    }
+    have = end - p;
+    memmove(buf, p, have);
+    if (have == sizeof(buf)) {  // a line longer than buf: its start was not parsed
+      skip = true;
+      have = 0;
+    }
+  }
+  close(fd);
+  return true;
+}
+
+// Does process_vm_readv work here? Not under a seccomp policy that forbids it:
+// then each barrier reads the maps again, and scans with the world stopped.
+static bool vm_readv_ok(void) {
+  static int ok = -1;
+  if (ok >= 0) return ok;
+  long probe = 1, got = 0;
+  struct iovec local = {&got, sizeof(got)}, remote = {&probe, sizeof(probe)};
+  ok = process_vm_readv(syscall(SYS_gettid), &local, 1, &remote, 1, 0) == sizeof(got) && got == 1;
+  if (!ok) {
+    static const char msg[] =
+        "alaska: process_vm_readv is not permitted (a seccomp policy?), so each barrier reads "
+        "/proc/self/maps again for the threads not made through alaska's pthread_create, and "
+        "takes longer (allow process_vm_readv)\n";
+    (void)!write(STDERR_FILENO, msg, sizeof(msg) - 1);
+  }
+  return ok;
+}
+
+// Scan [lo, hi) of a stack through process_vm_readv, a page per iovec: where the
+// memory is not mapped as it was when the bounds were found, the read stops short
+// (at the end of the readable memory above lo) instead of faulting.
+static void scan_foreign(uintptr_t lo, uintptr_t hi, bool present, bool hold) {
+  static constexpr size_t kPage = 4096, kVecs = 16;
+  static void* buf[kPage * kVecs / sizeof(void*)];
+  // This thread's tid, not the pid: a main thread that called pthread_exit is a
+  // zombie with no memory to read.
+  pid_t pid = syscall(SYS_gettid);
+  lo &= ~(uintptr_t)(sizeof(void*) - 1);
+  while (lo < hi) {
+    struct iovec local = {buf, 0}, remote[kVecs];
+    size_t nv = 0;
+    for (uintptr_t a = lo; a < hi && nv < kVecs; nv++) {
+      uintptr_t b = (a & ~(kPage - 1)) + kPage;
+      if (b > hi) b = hi;
+      remote[nv] = {(void*)a, b - a};
+      local.iov_len += b - a;
+      a = b;
+    }
+    ssize_t got = process_vm_readv(pid, &local, 1, remote, nv, 0);
+    if (got <= 0) return;
+    scan_range(buf, (char*)buf + (got & ~(ssize_t)(sizeof(void*) - 1)), present, hold);
+    if ((size_t)got < local.iov_len) return;
+    lo += got;
+  }
+}
+
+// With the world stopped: scan the stack and registers of each thread barrier `e`
+// stopped through a slot.
+static void untracked_scan(int e) {
+  bool present = present_scanning(), hold = kBarrierHolds;
+  if (!present && !hold) return;
+  bool vm = vm_readv_ok(), resolve = false;
+  for (int i = 0; i < g_untracked_hi; i++) {
+    Untracked* u = &g_untracked[i];
+    if (u->tid == 0 || u->epoch != e || u->gone) continue;
+    if (__atomic_load_n(&u->st.joined_epoch, __ATOMIC_ACQUIRE) != e) continue;
+    if (!vm || u->at != u->self || u->sp < u->lo || u->sp >= u->hi) {
+      u->lo = u->hi = 0;
+      resolve = true;
+    }
+  }
+  if (resolve) {
+    for_each_mapping([&](uintptr_t lo, uintptr_t hi) {
+      for (int i = 0; i < g_untracked_hi; i++) {
+        Untracked* u = &g_untracked[i];
+        if (u->tid == 0 || u->epoch != e || u->gone || u->hi != 0) continue;
+        if (__atomic_load_n(&u->st.joined_epoch, __ATOMIC_ACQUIRE) != e) continue;
+        if (u->sp >= lo && u->sp < hi) {
+          u->lo = lo;
+          u->hi = hi;
+          u->at = u->self;
+        }
+      }
+    });
+  }
+  for (int i = 0; i < g_untracked_hi; i++) {
+    Untracked* u = &g_untracked[i];
+    if (u->tid == 0 || u->epoch != e || u->gone) continue;
+    if (__atomic_load_n(&u->st.joined_epoch, __ATOMIC_ACQUIRE) != e) continue;
+    const char* why = nullptr;
+    uintptr_t top = u->hi ? stack_top_of(u->sp, u->self, u->lo, u->hi) : 0;
+    if (top == 0)
+      why = "its stack pointer is in no mapping of /proc/self/maps";
+    else if (top - u->sp > kMaxStackScan)
+      why = "its stack is over 256 MiB";
+    if (why) {
+      if (present) present_scan_cannot(u->tid, why);
+      if (hold) holds_cannot(u->tid, why);
+      continue;
+    }
+    uintptr_t lo = u->sp - kRedZone < u->lo ? u->lo : u->sp - kRedZone;
+    if (vm)
+      scan_foreign(lo, top, present, hold);
+    else
+      scan_range((void*)lo, (void*)top, present, hold);
+    for (int r = 0; r < kRegs; r++)
+      scan_word((void*)u->regs[r], present, hold);
+  }
+}
+
+// The orchestrator's own stack, when it never registered: from `sp_lo` to its top. The world is not stopped: only through
+// process_vm_readv. False if that cannot be.
+static bool scan_own_untracked(void* sp_lo, bool present, bool hold) {
+  uintptr_t sp = (uintptr_t)sp_lo, top = 0;
+  if (!vm_readv_ok()) return false;
+  for_each_mapping([&](uintptr_t lo, uintptr_t hi) {
+    if (sp >= lo && sp < hi) top = stack_top_of(sp, (uintptr_t)pthread_self(), lo, hi);
+  });
+  if (top == 0 || top - sp > kMaxStackScan) return false;
+  scan_foreign(sp, top, present, hold);
+  return true;
+}
+
+// The threads cannot be listed: those not made through alaska's pthread_create
+// are not stopped, so the GC and compaction must do nothing. Says so once.
+static void untracked_cannot(int why) {
+  __atomic_store_n(&g_holds_incomplete, 1, __ATOMIC_RELEASE);
+#if ALASKA_ENABLE_REFCOUNT
+  __atomic_store_n(&g_present_incomplete, 1, __ATOMIC_RELEASE);
+#endif
+  static int said = 0;
+  if (__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) return;
+  char msg[300];
+  int n = why == -1
+              ? snprintf(msg, sizeof(msg),
+                    "alaska: /proc/self/task cannot be read, so threads not made through "
+                    "alaska's pthread_create are not stopped by a barrier: the GC and "
+                    "compaction do nothing (mount /proc)\n")
+              : snprintf(msg, sizeof(msg),
+                    "alaska: too many threads for a barrier (over %d not made through "
+                    "alaska's pthread_create, or over %d in all): barriers fail (raise "
+                    "kMaxUntracked or kMaxTasks in rt/barrier.cpp)\n",
+                    kMaxUntracked, kMaxTasks);
+  if (n > 0) (void)!write(STDERR_FILENO, msg, n);
+}
+
+
 static bool might_be_handle(void* possible_handle) {
   alaska::Mapping* m = alaska::Mapping::from_handle_safe(possible_handle);
   return m != nullptr;
@@ -576,10 +1050,10 @@ static bool in_might_block_function(uintptr_t start_addr) {
 
 // A participant in barrier `e`: commit its state, sleep until the orchestrator
 // releases the world, clean up.
-static void participant_join_and_leave(int e) {
-  __atomic_store_n(&alaska::thread_tracking::my_state.joined_epoch, e, __ATOMIC_RELEASE);
+static void participant_join_and_leave(AlaskaThreadState* self, int e) {
+  __atomic_store_n(&self->joined_epoch, e, __ATOMIC_RELEASE);
   rv_park(e);
-  __atomic_store_n(&alaska::thread_tracking::my_state.left_epoch, e, __ATOMIC_RELEASE);
+  __atomic_store_n(&self->left_epoch, e, __ATOMIC_RELEASE);
 }
 
 
@@ -611,20 +1085,27 @@ void dump_thread_states(void) {
 
 // A failed barrier: name each thread that did not stop, once per thread.
 // write(2), not stdio: a thread that joined may have stopped inside stdio.
+static void say_not_stopped(AlaskaThreadState* state, int epoch) {
+  if (__atomic_load_n(&state->joined_epoch, __ATOMIC_ACQUIRE) == epoch) return;
+  if (state->said_no_stop) return;
+  state->said_no_stop = true;
+  char msg[300];
+  int n = snprintf(msg, sizeof(msg),
+      "alaska: thread %ld did not stop for a barrier within 1s: it blocks SIGUSR2 or sits "
+      "in a long no-stop region; the GC and compaction are paused while it does not "
+      "answer (unblock SIGUSR2 in it, or shorten the region)\n",
+      state->tid);
+  if (n > 0) (void)!write(STDERR_FILENO, msg, n);
+}
+
 static void say_not_stopped(int epoch) {
   alaska::thread_tracking::threads().for_each_locked([&](auto thread, AlaskaThreadState* state) {
-    if (state == &alaska::thread_tracking::my_state) return;
-    if (__atomic_load_n(&state->joined_epoch, __ATOMIC_ACQUIRE) == epoch) return;
-    if (state->said_no_stop) return;
-    state->said_no_stop = true;
-    char msg[300];
-    int n = snprintf(msg, sizeof(msg),
-        "alaska: thread %ld did not stop for a barrier within 1s: it blocks SIGUSR2 or sits "
-        "in a long no-stop region; the GC and compaction are paused while it does not "
-        "answer (unblock SIGUSR2 in it, or shorten the region)\n",
-        state->tid);
-    if (n > 0) (void)!write(STDERR_FILENO, msg, n);
+    if (state != &alaska::thread_tracking::my_state) say_not_stopped(state, epoch);
   });
+  for (int i = 0; i < g_untracked_hi; i++) {
+    Untracked* u = &g_untracked[i];
+    if (u->tid != 0 && u->epoch == epoch && !u->gone) say_not_stopped(&u->st, epoch);
+  }
 }
 
 bool alaska::barrier::begin(void) {
@@ -671,8 +1152,13 @@ bool alaska::barrier::begin(void) {
   holds_begin();
   scan_own(present_scanning(), kBarrierHolds);
 
-  // Open the barrier: from here an arriving participant parks.
+  // dev-rc: every thread of the process takes part, registered or not (see
+  // "Threads that never registered").
   int epoch = __atomic_load_n(&rv_epoch, __ATOMIC_RELAXED) + 1;
+  int listed = untracked_discover(epoch, true);
+  if (listed < 0) untracked_cannot(listed);
+
+  // Open the barrier: from here an arriving participant parks.
   __atomic_store_n(&rv_epoch, epoch, __ATOMIC_RELEASE);
   barrier_open_epoch = epoch;
 
@@ -681,12 +1167,12 @@ bool alaska::barrier::begin(void) {
   int retries = 0;
   int signals_sent = 0;
 
-  bool success = true;
+  bool success = listed != -2;
 
   // Signal every thread that has not joined this barrier, every millisecond (a
   // thread in a no-stop region ignores the signal and gets the next one), until all
   // have joined or a second has passed.
-  while (true) {
+  while (listed != -2) {
     bool sent_signal = false;
 
     alaska::thread_tracking::threads().for_each_locked([&](auto thread, auto* state) {
@@ -700,7 +1186,20 @@ bool alaska::barrier::begin(void) {
         printf("Abort barrier. Could not join all threads for some reason!\n");
       }
     });
-    if (!sent_signal) break;
+    bool abort = false;
+    if (untracked_signal(epoch, retries, abort)) sent_signal = true;
+    if (abort) {
+      success = false;
+      printf("Abort barrier. Could not join all threads for some reason!\n");
+    }
+    if (!sent_signal) {
+      // Every listed thread has stopped: one it made before it stopped is listed now.
+      int more = listed == -1 ? 0 : untracked_discover(epoch, false);
+      if (more < 0) untracked_cannot(more);
+      if (more == -2) success = false;
+      if (more > 0) continue;  // signal them at once
+      break;
+    }
     if (retries++ >= 1000) {
       // Not everyone arrived: nothing may run with a thread still going. Release
       // the ones that did; with_barrier skips the callback.
@@ -711,7 +1210,10 @@ bool alaska::barrier::begin(void) {
     usleep(1000);  // lazy optimization
   }
 
-  if (success) present_scan_stopped();
+  if (success) {
+    untracked_scan(epoch);
+    present_scan_stopped();
+  }
 
   (void)signals_sent;
   (void)num_threads;
@@ -747,7 +1249,9 @@ void alaska_barrier(void) {
 }
 
 
-thread_local bool invalid_state_abort = false;
+// Initial-exec, as all the handler's TLS: a thread made before libalaska was
+// loaded would reach a dynamic one through __tls_get_addr, which may allocate.
+static __attribute__((tls_model("initial-exec"))) thread_local bool invalid_state_abort = false;
 
 // The interrupted code's errno, put back on every return: the handler's system
 // calls (the futex wait, sigaction) may set it.
@@ -765,6 +1269,13 @@ static void alaska_barrier_signal_handler(int sig, siginfo_t* info, void* ptr) {
   // No barrier open: a signal that outlived the barrier it was for.
   int epoch = __atomic_load_n(&rv_epoch, __ATOMIC_ACQUIRE);
   if ((epoch & 1) == 0) return;
+
+  // dev-rc: a thread that never registered takes part through the slot this
+  // barrier listed it in; a registered one through its own state. Any other (made
+  // since the listing) is signalled again once listed.
+  Untracked* untracked = untracked_find(syscall(SYS_gettid), epoch);
+  if (!untracked && alaska::thread_tracking::my_state.tid == 0) return;
+  AlaskaThreadState* self = untracked ? &untracked->st : &alaska::thread_tracking::my_state;
 
   ucontext_t* ucontext = (ucontext_t*)ptr;
   uintptr_t return_address = 0;
@@ -796,26 +1307,26 @@ static void alaska_barrier_signal_handler(int sig, siginfo_t* info, void* ptr) {
       printf("ManagedUntracked: pc:0x%zx sig:%d invl:%d!\n", return_address, sig,
              invalid_state_abort);
       if (sig == SIGILL) {
-        alaska::thread_tracking::my_state.join_status = ALASKA_JOIN_REASON_ABORT;
+        self->join_status = ALASKA_JOIN_REASON_ABORT;
         break;
       }
       if (not invalid_state_abort) {
         invalid_state_abort = true;
         return;
       }
-      alaska::thread_tracking::my_state.join_status = ALASKA_JOIN_REASON_ABORT;
+      self->join_status = ALASKA_JOIN_REASON_ABORT;
       invalid_state_abort = false;
       break;
 
     case StackState::ManagedTracked:
       // it's possible to be at a managed poll point *and* get interrupted
       // through SIGUSR2
-      alaska::thread_tracking::my_state.join_status = ALASKA_JOIN_REASON_SAFEPOINT;
+      self->join_status = ALASKA_JOIN_REASON_SAFEPOINT;
       break;
 
     case StackState::Unmanaged:
       assert(sig == SIGUSR2 && "Unmanaged code got into the barrier handler w/ the wrong signal");
-      alaska::thread_tracking::my_state.join_status = ALASKA_JOIN_REASON_SIGNAL;
+      self->join_status = ALASKA_JOIN_REASON_SIGNAL;
       break;
   }
 
@@ -830,14 +1341,22 @@ static void alaska_barrier_signal_handler(int sig, siginfo_t* info, void* ptr) {
   // handles -- in the 128 bytes BELOW RSP without moving RSP, and the kernel
   // preserves the interrupted thread's red zone across signal delivery, so the
   // scan starts below it. Within the mapped stack, so this never faults.
-  static constexpr long kRedZone = 128;
-  sp_lo = (char*)ucontext->uc_mcontext.gregs[REG_RSP] - kRedZone;
-  scan_self(sp_lo, ucontext);
+  // dev-rc: a thread that never registered has no stack top on record: it leaves
+  // where it stopped for the orchestrator, which scans it (untracked_scan).
+  if (untracked) {
+    untracked->sp = ucontext->uc_mcontext.gregs[REG_RSP];
+    untracked->self = (uintptr_t)pthread_self();
+    for (int r = 0; r < kRegs; r++)
+      untracked->regs[r] = ucontext->uc_mcontext.gregs[r];
+  } else {
+    sp_lo = (char*)ucontext->uc_mcontext.gregs[REG_RSP] - kRedZone;
+    scan_self(sp_lo, ucontext);
+  }
 #endif
 
   // Simply join the barrier, then leave immediately. This
   // will deal with all the synchronization that needs done.
-  participant_join_and_leave(epoch);
+  participant_join_and_leave(self, epoch);
 
   clear_pending_signals();
 
@@ -869,6 +1388,11 @@ static void join_init(void) {
   record_stack_top();
   if (!alaska::thread_tracking::my_state.tid)
     alaska::thread_tracking::my_state.tid = syscall(SYS_gettid);
+  // dev-rc: where glibc ends a thread's stack above its thread pointer (see
+  // stack_top_of). Not the main thread's: its thread pointer is not on its stack.
+  uintptr_t tp = (uintptr_t)pthread_self(), top = (uintptr_t)alaska::thread_tracking::my_state.stack_top;
+  if (alaska::thread_tracking::my_state.tid != getpid() && top > tp && top - tp < 65536)
+    __atomic_store_n(&g_tcb_delta, top - tp, __ATOMIC_RELAXED);
   setup_signal_handlers();
 }
 

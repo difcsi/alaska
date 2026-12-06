@@ -7,6 +7,8 @@
 #include <chrono>
 #include <thread>
 #include <vector>
+#include <memory>
+#include "libc_thread.hpp"
 
 // Anchorage's compaction against running mutators.
 
@@ -52,9 +54,52 @@ static Node *at(void *h) { return (Node *)alaska_translate(h); }
 // compacts every 5 ms. They are C++ the compiler did not transform: like runtime
 // code, they hold alaska_translate's raw pointers in registers and on the stack
 // across a barrier, and the barrier's holds keep those objects still.
-TEST(Compaction, MutatorsKeepTheirDataUnderCompaction) {
-  constexpr int kThreads = 6;
+static void mutate(int t, std::atomic<bool> &stop, std::atomic<long> &bad,
+    std::atomic<long> &checked) {
   constexpr int kNodes = 500;
+  uint64_t owner = t + 1, seq = 0;
+  void *head = nullptr;
+  int len = 0;
+  while (!stop) {
+    while (len < kNodes) {
+      uint64_t extra = seq % 5 * 2;
+      void *h = alaska_halloc(sizeof(Node) + extra * 8);
+      Node *n = at(h);
+      n->extra = extra;
+      fill(n, owner, seq++);
+      n->next = head;
+      head = h;
+      len++;
+    }
+    int seen = 0;
+    for (void *h = head; h != nullptr; h = at(h)->next, seen++) {
+      if (!intact(at(h), owner)) bad++;
+      fill(at(h), owner, seq++);
+    }
+    if (seen != len) bad++;
+    checked += seen;
+    // Free every other node.
+    for (void *h = head; h != nullptr; h = at(h)->next) {
+      void *gone = at(h)->next;
+      if (gone == nullptr) break;
+      at(h)->next = at(gone)->next;
+      // The stores were not counted (no store barrier here): free drops none.
+      at(gone)->next = nullptr;
+      alaska_hfree(gone);
+      len--;
+    }
+  }
+  while (head != nullptr) {
+    void *next = at(head)->next;
+    at(head)->next = nullptr;
+    alaska_hfree(head);
+    head = next;
+  }
+}
+
+// `wrapped` mutators made through libalaska's pthread_create, `untracked` by
+// libc's: the barrier must stop and scan both kinds.
+static void mutators_under_compaction(int wrapped, int untracked) {
   std::atomic<bool> stop{false};
   std::atomic<long> bad{0}, checked{0};
   std::atomic<unsigned long> bytes{0};
@@ -67,47 +112,12 @@ TEST(Compaction, MutatorsKeepTheirDataUnderCompaction) {
   });
 
   std::vector<std::thread> mutators;
-  for (int t = 0; t < kThreads; t++) {
-    mutators.emplace_back([&, t] {
-      uint64_t owner = t + 1, seq = 0;
-      void *head = nullptr;
-      int len = 0;
-      while (!stop) {
-        while (len < kNodes) {
-          uint64_t extra = seq % 5 * 2;
-          void *h = alaska_halloc(sizeof(Node) + extra * 8);
-          Node *n = at(h);
-          n->extra = extra;
-          fill(n, owner, seq++);
-          n->next = head;
-          head = h;
-          len++;
-        }
-        int seen = 0;
-        for (void *h = head; h != nullptr; h = at(h)->next, seen++) {
-          if (!intact(at(h), owner)) bad++;
-          fill(at(h), owner, seq++);
-        }
-        if (seen != len) bad++;
-        checked += seen;
-        // Free every other node.
-        for (void *h = head; h != nullptr; h = at(h)->next) {
-          void *gone = at(h)->next;
-          if (gone == nullptr) break;
-          at(h)->next = at(gone)->next;
-          // The stores were not counted (no store barrier here): free drops none.
-          at(gone)->next = nullptr;
-          alaska_hfree(gone);
-          len--;
-        }
-      }
-      while (head != nullptr) {
-        void *next = at(head)->next;
-        at(head)->next = nullptr;
-        alaska_hfree(head);
-        head = next;
-      }
-    });
+  for (int t = 0; t < wrapped; t++)
+    mutators.emplace_back([&, t] { mutate(t, stop, bad, checked); });
+  std::vector<std::unique_ptr<LibcThread>> others;
+  for (int t = 0; t < untracked; t++) {
+    others.emplace_back(new LibcThread([&, t] { mutate(wrapped + t, stop, bad, checked); }));
+    EXPECT_TRUE(others.back()->ok());
   }
 
   // Two seconds of wall time (a sleep stretches by the time stopped in barriers).
@@ -115,10 +125,18 @@ TEST(Compaction, MutatorsKeepTheirDataUnderCompaction) {
   while (std::chrono::steady_clock::now() < end) usleep(10000);
   stop = true;
   for (auto &m : mutators) m.join();
+  for (auto &m : others) m->join();
   compactor.join();
   EXPECT_EQ(bad.load(), 0);
   EXPECT_GT(checked.load(), 0);
   EXPECT_GT(bytes.load(), 0ul);
+}
+
+TEST(Compaction, MutatorsKeepTheirDataUnderCompaction) { mutators_under_compaction(6, 0); }
+
+// Half of them made by libc's pthread_create, which the barrier never heard of.
+TEST(Compaction, UntrackedMutatorsKeepTheirDataUnderCompaction) {
+  mutators_under_compaction(4, 4);
 }
 
 // A program's own pin: its object stays where it is, and a barrier leaves the pin
@@ -237,6 +255,90 @@ TEST(Compaction, ARawPointerNearAPagesEndHoldsItsObject) {
   step = 2;
   holder.join();
   scrub();
+  for (int round = 0; round < 50 && !moved(target, at); round++) {
+    alaska_compact();
+    scrub();
+  }
+  EXPECT_TRUE(moved(target, at));
+  alaska_hfree(unhide(target));
+}
+
+// The same for a thread libc's pthread_create made, which never registered with
+// the barrier: it reads and writes the object through its raw pointer all the
+// while barriers compact, and the object stays where it is, its words intact.
+static uint64_t word_of(uint64_t v, int k) { return mix(v, 0x5150 + k); }
+
+// In a frame of its own, so that scrub() wipes the raw pointer it takes.
+__attribute__((noinline)) static bool words_are(uintptr_t handle, uint64_t v, int n) {
+  uint64_t *p = (uint64_t *)alaska_translate(unhide(handle));
+  for (int k = 0; k < n; k++)
+    if (p[k] != word_of(v, k)) return false;
+  return true;
+}
+
+TEST(Compaction, AnUntrackedThreadsRawPointerHoldsItsObject) {
+  constexpr int kWords = 6;  // the object's 48 bytes
+  // step 0: hold `at`; 1: held; 3: read and write through it; 4: stop, 5: stopped;
+  // 2: end.
+  std::atomic<int> step{-1};
+  std::atomic<long> bad{0}, rounds{0};
+  std::atomic<uint64_t> last{0};
+  volatile uintptr_t target, at;  // complemented: this frame must not hold the page
+  LibcThread holder([&] {
+    uint64_t *volatile raw = nullptr;
+    uint64_t v = 0;
+    while (step != 2) {
+      int s = step;
+      if (s == 0) {
+        raw = (uint64_t *)unhide(at);
+        step = 1;
+      } else if (s == 3) {
+        uint64_t *p = raw;
+        if (v != 0)
+          for (int k = 0; k < kWords; k++)
+            if (p[k] != word_of(v, k)) bad++;
+        v++;
+        for (int k = 0; k < kWords; k++) p[k] = word_of(v, k);
+        last = v;
+        rounds++;
+      } else if (s == 4) {
+        step = 5;
+      } else {
+        sched_yield();
+      }
+    }
+    (void)raw;
+  });
+  ASSERT_TRUE(holder.ok());
+  for (int tries = 0;; tries++) {
+    if (tries == 20) {
+      step = 2;
+      holder.join();
+      FAIL() << "the barrier thread moved every object before it was held";
+    }
+    target = near_page_end();
+    at = hide(alaska_translate(unhide(target)));
+    step = 0;
+    while (step != 1) sched_yield();
+    if (!moved(target, at)) break;  // held at its place from here on
+    alaska_hfree(unhide(target));
+  }
+  step = 3;
+  scrub();
+  for (int round = 0; round < 5; round++) {
+    alaska_compact();
+    usleep(2000);
+  }
+  step = 4;
+  while (step != 5) sched_yield();
+  EXPECT_FALSE(moved(target, at));
+  EXPECT_EQ(bad.load(), 0);
+  EXPECT_GT(rounds.load(), 0);
+  EXPECT_TRUE(words_are(target, last, kWords));
+  step = 2;
+  holder.join();
+  scrub();
+  // Let go: now it moves.
   for (int round = 0; round < 50 && !moved(target, at); round++) {
     alaska_compact();
     scrub();

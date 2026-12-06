@@ -80,6 +80,8 @@ namespace alaska {
     // The page-hold bit for an address (SIZE_MAX outside the heap, or before the
     // first barrier of an ANCHORAGE build). For tests.
     size_t page_hold_index(void *addr);
+    // The slots taken so far for threads that never registered. For tests.
+    size_t untracked_slots(void);
 
   }  // namespace barrier
 }  // namespace alaska

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <thread>
 #include <vector>
+#include "libc_thread.hpp"
 
 // Zero-refcount reclaim and cycle collection through the barrier. These tests are
 // not compiled by alaska, so the barrier sees no stackmap roots: every root here is
@@ -173,6 +174,40 @@ TEST(Reclaim, HandleOnAnotherThreadsStackIsKeptUntilDropped) {
   EXPECT_TRUE(nullcount_has(unhide(h)));
   EXPECT_EQ(mark_of(h), 0x4444u);
   EXPECT_FALSE(freed(h));
+  step = 2;
+  while (step != 3) usleep(100);
+  reclaim();
+  EXPECT_TRUE(freed(h));
+  step = 4;
+  t.join();
+}
+
+// The same on the stack of a thread libc's pthread_create made, which never
+// registered with the barrier: it holds the only reference across barriers.
+TEST(Reclaim, HandleOnAnUntrackedThreadsStackIsKeptUntilDropped) {
+  std::atomic<uintptr_t> handoff{0};
+  std::atomic<int> step{0};
+  LibcThread t([&] {
+    while (handoff == 0) usleep(100);
+    void *volatile local = unhide(handoff.load());
+    step = 1;
+    while (step != 2) usleep(100);
+    local = nullptr;
+    CLEAR_SAVED_REGS();
+    scrub();
+    step = 3;
+    while (step != 4) usleep(100);
+    (void)local;
+  });
+  ASSERT_TRUE(t.ok());
+  volatile uintptr_t h = counted_object(0x4545);
+  handoff = h;
+  while (step != 1) usleep(100);
+  drop(h);
+  for (int i = 0; i < 3; i++) reclaim();
+  EXPECT_TRUE(nullcount_has(unhide(h)));
+  EXPECT_FALSE(freed(h));
+  if (!freed(h)) { EXPECT_EQ(mark_of(h), 0x4545u); }
   step = 2;
   while (step != 3) usleep(100);
   reclaim();
