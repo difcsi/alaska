@@ -150,7 +150,9 @@ TEST(Barrier, AnUntrackedThreadThatNeverStopsFailsTheBarrierCleanly) {
 // cannot scan its own stack either: a second cause, said too.
 TEST(Barrier, AnUntrackedStackThatCannotBeReadStopsTheGC) {
   static int runs = 0;
-  if (runs++) GTEST_SKIP() << "each cause is said once a process: the first run says it";
+  if (runs++) {
+    GTEST_SKIP() << "each cause is said once a process: the first run says it";
+  }
   std::atomic<int> step{0};
   std::atomic<long> tid{0};
   testing::internal::CaptureStderr();

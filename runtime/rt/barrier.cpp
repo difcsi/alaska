@@ -803,6 +803,25 @@ static int untracked_discover(int e, bool first) {
   bool mine = false;
   for (int i = 0; i < n && !mine; i++) mine = g_tasks[i] == me;
   if (!mine) return -3;
+  // The first listing lets go of the slots of threads that have left first, so
+  // that a table full of them does not fail the barrier.
+  auto listed = [&](long tid) {
+    int lo = 0, hi = n;
+    while (lo < hi) {
+      int mid = (lo + hi) / 2;
+      if (g_tasks[mid] < tid)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    return lo < n && g_tasks[lo] == tid;
+  };
+  for (int j = 0; first && j < g_untracked_hi; j++) {
+    Untracked* u = &g_untracked[j];
+    if (u->tid == 0 || listed(u->tid)) continue;
+    if (syscall(SYS_tgkill, getpid(), u->tid, 0) != 0 && errno == ESRCH)
+      __atomic_store_n(&u->tid, 0, __ATOMIC_RELEASE);
+  }
   int added = 0;
   for (int i = 0; i < n; i++) {
     long tid = g_tasks[i];
@@ -825,17 +844,14 @@ static int untracked_discover(int e, bool first) {
     added++;
   }
   if (!first) return added;
-  // Not listed: gone, unless the listing missed it (a registered thread keeps its
-  // slot, unlisted, as a thread in this handler from an earlier barrier may use it).
+  // Not listed and not let go above: the listing missed it, alive. (A registered
+  // thread keeps its slot, unlisted, as a thread in this handler from an earlier
+  // barrier may use it.)
   for (int j = 0; j < g_untracked_hi; j++) {
     Untracked* u = &g_untracked[j];
-    if (u->tid == 0 || u->epoch == e || is_registered(u->tid)) continue;
-    if (syscall(SYS_tgkill, getpid(), u->tid, 0) != 0 && errno == ESRCH) {
-      __atomic_store_n(&u->tid, 0, __ATOMIC_RELEASE);
-    } else if (u->tid != me) {
-      untracked_enlist(u, e);
-      added++;
-    }
+    if (u->tid == 0 || u->epoch == e || is_registered(u->tid) || u->tid == me) continue;
+    untracked_enlist(u, e);
+    added++;
   }
   return added;
 }
@@ -1512,8 +1528,13 @@ static void alaska_barrier_signal_handler(int sig, siginfo_t* info, void* ptr) {
         __builtin___clear_cache((char*)start, (char*)end);
       }
 
-      printf("ManagedUntracked: pc:0x%zx sig:%d invl:%d!\n", return_address, sig,
-             invalid_state_abort);
+      {
+        // write(2), not printf: the interrupted code may hold stdout's lock.
+        char msg[96];
+        int n = snprintf(msg, sizeof(msg), "ManagedUntracked: pc:0x%zx sig:%d invl:%d!\n",
+                         return_address, sig, invalid_state_abort);
+        if (n > 0) (void)!write(STDOUT_FILENO, msg, n);
+      }
       if (sig == SIGILL) {
         self->join_status = ALASKA_JOIN_REASON_ABORT;
         break;
