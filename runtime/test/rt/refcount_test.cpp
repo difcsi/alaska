@@ -2,6 +2,8 @@
 #include <alaska.h>
 #include <string.h>
 #include <vector>
+#include <atomic>
+#include <thread>
 
 #if ALASKA_ENABLE_REFCOUNT
 
@@ -229,6 +231,57 @@ TEST(Refcount, ReallocIntoHugeKeepsTheSlotUntilTheDrain) {
   alaska_hfree(big);
 }
 
+// A parent this thread queued recorded c; another thread frees c and fills its
+// own queue, whose drain (backpressure, outside a barrier) frees c while the
+// recorded dec is still queued here. A handle that gets c's slot must not take
+// that dec when this thread's queue drains.
+TEST(Refcount, AnotherThreadsDrainDoesNotHandOutASlotThisQueueStillDecs) {
+  std::atomic<void *> child{nullptr};
+  std::atomic<int> step{0};
+  std::atomic<void *> reused{nullptr};
+  std::atomic<bool> was_counted{false};
+  std::thread t2([&] {
+    void *c = alaska_halloc(8);  // its slot goes back to this thread's list
+    child = c;
+    step = 1;
+    while (step.load() != 2) std::this_thread::yield();
+    was_counted = alaska_get_refcount(c) == 1;  // the parent's dec still queued
+    std::vector<void *> filler;
+    for (int i = 0; i < 8191; i++) filler.push_back(alaska_halloc(8));
+    alaska_hfree(c);
+    for (void *f : filler) alaska_hfree(f);  // the 8192nd queued: drained here
+    std::vector<void *> fresh;
+    for (int k = 0; k < 3 * 8192 && reused.load() == nullptr; k++) {
+      void *n = alaska_halloc(8);
+      if (n == c) {
+        alaska_inc_refcount(n);
+        reused = n;
+      } else {
+        fresh.push_back(n);
+      }
+    }
+    for (void *n : fresh) alaska_hfree(n);
+  });
+  while (step.load() != 1) std::this_thread::yield();
+  void *c = child;
+  void *parent = alaska_halloc(8);
+  words_of(parent)[0] = c;
+  alaska_inc_refcount(c);
+  alaska_hfree(parent);  // queued here, its dec of c recorded
+  step = 2;
+  t2.join();
+  alaska_refcount_reclaim();  // drains this thread's queue
+  void *n = reused;
+  if (n != nullptr) {
+    EXPECT_EQ(alaska_get_refcount(n), 1ul) << "the parent's dec landed on c's new owner";
+    alaska_dec_refcount(n);
+    alaska_hfree(n);
+  }
+  if (!was_counted) {
+    GTEST_SKIP() << "the periodic barrier drained the parent first";
+  }
+}
+
 TEST(Refcount, MovedReallocZeroesTheNewTail) {
   // A word past the copy must not be a stale handle for dec-on-free to drop.
   void *h = alaska_halloc(16);
@@ -281,6 +334,7 @@ TEST(Refcount, RecycledSlotStartsAtZero) {
   }
   for (int i = 0; i < n; i++) alaska_hfree(old[i]);
   ASSERT_TRUE(drain_deferred_frees());
+  alaska_refcount_reclaim();  // a drain outside a barrier keeps the slots to it
   // The drain recycled every queued slot; allocate until the old ones come back.
   int reused = 0;
   std::vector<void *> fresh;

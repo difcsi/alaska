@@ -218,6 +218,9 @@ namespace alaska {
     // rt.tcs is stable: with_barrier holds tcs_lock.
     for (auto *tcx : rt.tcs)
       tcx->drain_deferred_locked(tc);
+    for (auto *m : rt.orphan_slots)
+      tc.free_slot(m);
+    rt.orphan_slots.clear_with_capacity();
 #if ALASKA_ENABLE_REUSE_CACHE
     // Every thread's reuse cache, before any heap walk: a kept handle reads live
     // to the walks and to the reclaim, though the program freed it.

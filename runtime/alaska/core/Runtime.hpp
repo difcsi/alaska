@@ -77,6 +77,11 @@ namespace alaska {
     // This is a set of all the active thread caches in the system
     ck::set<alaska::ThreadCache *> tcs;
     ck::mutex tcs_lock;
+#if ALASKA_ENABLE_REFCOUNT
+    // Slots the caches of exited threads kept (ThreadCache::take_held_slots), for
+    // the next barrier's drain. Under tcs_lock.
+    ck::vec<alaska::Mapping *> orphan_slots;
+#endif
 
     // A pointer to the runtime's current barrier manager.
     // This is defaulted to a "nop" manager which simply does nothing.

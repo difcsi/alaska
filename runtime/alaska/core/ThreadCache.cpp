@@ -680,15 +680,18 @@ namespace alaska {
 
     deferred_frees.push(handle);
     deferred_bytes += size;
+    backpressure_locked();
+  }
 
-    // Backpressure: past either cap, drain this thread's whole queue now, after
-    // its logged increments, as the barrier does.
-    if ((size_t)deferred_frees.size() >= kDeferredMaxCount || deferred_bytes >= kDeferredMaxBytes) {
+  // Backpressure: past either cap, drain this thread's whole queue now, after its
+  // logged increments, as the barrier does, but keep the slots for the barrier.
+  void ThreadCache::backpressure_locked(void) {
+    if ((size_t)deferred_frees.size() < kDeferredMaxCount && deferred_bytes < kDeferredMaxBytes)
+      return;
 #if ALASKA_ENABLE_DEFER_RC
-      drain_inc_locked();
+    drain_inc_locked();
 #endif
-      this->drain_deferred_locked(*this);
-    }
+    this->drain_deferred_early_locked();
   }
 
   // A handle whose value hrealloc moved into a new object: queued like a free, so
@@ -703,12 +706,7 @@ namespace alaska {
 #endif
     deferred_frees.push(handle);
     deferred_bytes += this->get_size(handle);
-    if ((size_t)deferred_frees.size() >= kDeferredMaxCount || deferred_bytes >= kDeferredMaxBytes) {
-#if ALASKA_ENABLE_DEFER_RC
-      drain_inc_locked();
-#endif
-      this->drain_deferred_locked(*this);
-    }
+    backpressure_locked();
   }
 
   // Replay the child decrements recorded at enqueue, then free every queued handle.
@@ -717,7 +715,7 @@ namespace alaska {
   // freed elsewhere.
   void ThreadCache::drain_deferred(void) {
     ck::scoped_lock l(this->lock);
-    drain_deferred_locked(*this);
+    drain_deferred_early_locked();
   }
 
   void ThreadCache::drain_deferred_locked(ThreadCache &freer) {
@@ -732,6 +730,62 @@ namespace alaska {
     }
     deferred_frees.clear_with_capacity();
     deferred_bytes = 0;
+    // Every queue drains in this barrier, and nothing allocates meanwhile: no
+    // recorded decrement outlives it.
+    for (auto *m : held_slots)
+      freer.free_slot(m);
+    held_slots.clear_with_capacity();
+  }
+
+  // Outside a barrier: another thread's queue may still hold a decrement recorded
+  // for a handle queued here (its parent freed there first). The object goes now;
+  // the slot is made not live at once, so that decrement, and any increment, lands
+  // nowhere, and goes on its free list only at the next barrier's drain.
+  void ThreadCache::drain_deferred_early_locked(void) {
+    for (auto *c : deferred_child_decs) {
+      if (&alaska_dec_refcount) alaska_dec_refcount(c);
+    }
+    deferred_child_decs.clear_with_capacity();
+    for (auto *h : deferred_frees) {
+      alaska::Mapping *m = alaska::Mapping::from_handle(h);
+      if (m->is_free()) continue;
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+      // As hfree: a decrement since the enqueue may have put it back on a set.
+      this->runtime.cycle_collector.forget(m);
+      nullcount_forget(m);
+#endif
+      void *ptr = m->get_pointer();
+      m->set_next(nullptr);
+      this->free_object(*m, ptr);
+      held_slots.push(m);
+    }
+    deferred_frees.clear_with_capacity();
+    deferred_bytes = 0;
+    // No barrier has come for a long while (none runs: ALASKA_NO_BARRIER_THREAD,
+    // or each fails): the slots pile up. Said once.
+    static constexpr size_t kHeldSlotsWarn = 1 << 20;
+    static int said = 0;
+    if ((size_t)held_slots.size() >= kHeldSlotsWarn && !__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+      fprintf(stderr,
+          "alaska: over %zu freed handle slots wait for a barrier to reuse them, and none has "
+          "run: they are memory the program cannot have back. Fix: let the barrier thread run "
+          "(unset ALASKA_NO_BARRIER_THREAD), or call alaska_refcount_reclaim()\n",
+          kHeldSlotsWarn);
+  }
+
+  void ThreadCache::take_held_slots(ck::vec<alaska::Mapping *> &into) {
+    ck::scoped_lock l(this->lock);
+    for (auto *m : held_slots)
+      into.push(m);
+    held_slots.clear_with_capacity();
+  }
+
+  void ThreadCache::free_slot(alaska::Mapping *m) {
+    auto *slab = this->runtime.handle_table.get_slab(m);
+    if (slab == this->current_slab)
+      slab->free(m);
+    else
+      slab->free_remote(m);
   }
 #endif
 

@@ -156,8 +156,16 @@ namespace alaska {
     void defer_free_moved(void *handle);
     // The barrier's drain: the caller holds `lock` (with_barrier holds every
     // thread cache's) and the frees go through `freer`, the caller's own cache,
-    // as this cache's thread may be stopped inside its allocator.
+    // as this cache's thread may be stopped inside its allocator. It also frees
+    // the slots held_slots keeps.
     void drain_deferred_locked(ThreadCache &freer);
+    // A drain outside a barrier (backpressure, thread exit) frees the objects but
+    // keeps their handle slots, not live, to the next barrier's drain: another
+    // thread's queue may hold a recorded decrement for one, and a slot handed out
+    // again would take it. Moves them to `into` (del_threadcache: the runtime's).
+    void take_held_slots(ck::vec<alaska::Mapping *> &into);
+    // Put a slot a drain kept on its slab's free list (the world stopped).
+    void free_slot(alaska::Mapping *m);
 #endif
 
 #if ALASKA_ENABLE_REUSE_CACHE
@@ -207,7 +215,10 @@ namespace alaska {
    private:
 #if ALASKA_ENABLE_REFCOUNT
     void defer_free_locked(void *handle);
+    void drain_deferred_early_locked(void);
+    void backpressure_locked(void);
     ck::vec<void *> deferred_frees;        // handles queued by defer_free
+    ck::vec<alaska::Mapping *> held_slots;  // freed outside a barrier, not live
     ck::vec<void *> deferred_child_decs;   // the live children they held at enqueue
     size_t deferred_bytes = 0;             // object bytes held by deferred_frees
 #endif
