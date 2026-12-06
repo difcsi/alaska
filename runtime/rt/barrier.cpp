@@ -799,10 +799,14 @@ static int untracked_discover(int e, bool first) {
     Untracked* u = nullptr;
     for (int j = 0; j < g_untracked_hi && !u; j++)
       if (g_untracked[j].tid == tid) u = &g_untracked[j];
-    // Gone (ESRCH) earlier in this barrier, and listed again: the tid is a new
-    // thread's, which a running thread made meanwhile. It must stop too.
-    if (u && u->epoch == e && u->gone) untracked_reset(u, tid);
-    else if (u && u->epoch == e) continue;
+    // Gone (ESRCH), or a zombie a tracer has reaped since, and listed again: the
+    // tid is a new thread's, which a running thread made meanwhile (in this barrier
+    // or since the last). It must stop too, and is said of as itself.
+    bool reaped = u && u->zombie && u->tid != getpid() && !task_is_zombie(tid);
+    if (u && (u->gone || reaped))
+      untracked_reset(u, tid);
+    else if (u && u->epoch == e)
+      continue;
     if (u)
       untracked_enlist(u, e);
     else if (!untracked_claim(tid, e))
