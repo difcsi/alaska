@@ -7,9 +7,11 @@
 # neither inc nor dec; other arithmetic on the slot's value (an LCG step, a[i]*3 + 7,
 # a bit-40 xor or add, a mask over bits 29-31, a shift, a select to 0, an update of
 # i32 lanes) keeps both; an and with a low mask, which drops a handle the slot held,
-# keeps its dec (its result is known non-negative, so it has no inc). Near misses
-# keep both: a load of another slot, an argument operand, a ptrtoint, a call or a
-# store to another object between the load and the store, an i * constant table.
+# keeps its dec (its result fails the prefilter, so it has no inc).
+# A value whose known bits fail the runtime's handle prefilter (bit 30 set) keeps its
+# dec but no inc. Near misses keep both: a load of another slot, an argument operand,
+# a ptrtoint, a call or a store to another object between the load and the store, a
+# constant shaped like a handle, a pseudo-random fill and an i * constant table.
 set -uo pipefail
 
 PFX="$1"
@@ -63,6 +65,9 @@ expect rmw_and_low 0 some
 expect rmw_sel some some
 expect rmw_vec32 some some
 expect table some some
+expect const_handle_shape some some
+expect const_bit30 0 some
+expect prng_fill some some
 expect other_slot some some
 expect mixed some some
 expect tagged some some
@@ -70,4 +75,4 @@ expect call_between some some
 expect store_between some some
 expect table_arg some some
 [ "$BAD" -eq 0 ] || exit 1
-echo "[refcount-elide-ir] PASS: same-slot updates elided, near misses counted"
+echo "[refcount-elide-ir] PASS: same-slot updates and provable non-handles elided, near misses counted"

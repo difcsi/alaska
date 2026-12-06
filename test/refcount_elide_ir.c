@@ -48,6 +48,22 @@ __attribute__((noinline)) void table(unsigned long *a, long n) {
   for (long i = 0; i < n; i++) a[i] = (unsigned long)i * 0x9E3779B97F4A7C15UL;
 }
 
+// Constants: bit 63 set and bits 29-31 clear can name a live handle (counted); bit 30
+// set cannot (could_be_aligned_handle rejects it).
+__attribute__((noinline)) void const_handle_shape(unsigned long *p) { *p = 0x8000000500000000UL; }
+__attribute__((noinline)) void const_bit30(unsigned long *p) { *p = 0x8000000540000000UL; }
+
+// A pseudo-random fill from a constant seed: some words may name live handles.
+__attribute__((noinline)) void prng_fill(unsigned long *a, long n) {
+  unsigned long s = 88172645463325252UL;
+  for (long i = 0; i < n; i++) {
+    s ^= s << 13;
+    s ^= s >> 7;
+    s ^= s << 17;
+    a[i] = s;
+  }
+}
+
 // Near misses.
 __attribute__((noinline)) void other_slot(struct c *x, struct c *y) { x->n = y->n + 1; }
 __attribute__((noinline)) void mixed(long *a, long n, long k) {

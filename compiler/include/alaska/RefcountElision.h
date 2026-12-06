@@ -67,7 +67,7 @@ inline bool knownNotHandleWord(const llvm::KnownBits &kb, unsigned base) {
 // The 64-bit words of `v` (a typeMayHoldHandle value) that can be handles, as pointers,
 // in a fixed order: the barriers decompose a store's new value and the slot's old value
 // alike, word for word. An integer word goes through inttoptr; `neverHandle` says its
-// sign (handle) bit is provably clear, so it cannot be a live handle.
+// known bits prove it cannot be a handle (knownNotHandleWord).
 struct HandleWord {
   llvm::Value *word;
   bool neverHandle;
@@ -81,7 +81,7 @@ inline void handleWords(llvm::IRBuilder<> &b, llvm::Value *v, const llvm::DataLa
   Type *ptr = PointerType::getUnqual(b.getContext());
   auto intWord = [&](Value *w) {
     KnownBits kb = computeKnownBits(w, DL);
-    out.push_back({b.CreateIntToPtr(w, ptr), kb.isNonNegative()});
+    out.push_back({b.CreateIntToPtr(w, ptr), knownNotHandleWord(kb, 0)});
   };
   if (t->isPointerTy()) {
     out.push_back({v, false});
@@ -277,7 +277,7 @@ inline bool valueIsNeverHandle(llvm::Value *v) {
 }
 
 // True if storing `v` provably puts no live handle into memory: each word
-// valueIsNeverHandle, or an integer whose words' sign bits are known clear.
+// valueIsNeverHandle, or an integer whose words are each knownNotHandleWord.
 inline bool storeValueIsNeverHandle(llvm::Value *v, const llvm::DataLayout &DL) {
   using namespace llvm;
   Type *t = v->getType();
@@ -286,8 +286,8 @@ inline bool storeValueIsNeverHandle(llvm::Value *v, const llvm::DataLayout &DL) 
   unsigned bits = t->getScalarSizeInBits();
   if (bits % 64) return false;
   KnownBits kb = computeKnownBits(v, DL);
-  for (unsigned k = 63; k < bits; k += 64)
-    if (!kb.Zero[k]) return false;
+  for (unsigned k = 0; k < bits; k += 64)
+    if (!knownNotHandleWord(kb, k)) return false;
   return true;
 }
 
