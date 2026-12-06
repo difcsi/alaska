@@ -1478,6 +1478,7 @@ bool alaska::barrier::begin(void) {
   int signals_sent = 0;
 
   bool success = listed != -2;
+  bool aborted = false;
 
   // Signal every thread that has not joined this barrier, every millisecond (a
   // thread in a no-stop region ignores the signal and gets the next one), until all
@@ -1492,15 +1493,18 @@ bool alaska::barrier::begin(void) {
         sent_signal = true;
         signals_sent++;
       } else if (state->join_status == ALASKA_JOIN_REASON_ABORT) {
-        success = false;
-        say_abort();
+        aborted = true;
       }
     });
     bool abort = false;
     if (untracked_signal(epoch, retries, abort)) sent_signal = true;
-    if (abort) {
+    if (abort) aborted = true;
+    // dev-rc: said once, and the barrier ends now: it cannot succeed, and waiting
+    // out the second kept the world half stopped and said it on every pass.
+    if (aborted) {
       success = false;
       say_abort();
+      break;
     }
     bool relisted = false;
     if (!sent_signal) {
