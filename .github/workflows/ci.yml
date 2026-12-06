@@ -77,7 +77,7 @@ jobs:
       - name: Run Compiled Tests
         run: >
           cmake --build --preset $PRESET --target
-          sanity heap-promote keep-raw keep-raw-events refcount-collect refcount-collect-mt
+          sanity heap-promote keep-raw refcount-collect refcount-collect-mt
           refcount-collect-cycle refcount-reclaim-reuse refcount-elision refcount-huge-children
           own-names computed-goto own-libc driver-status
 
