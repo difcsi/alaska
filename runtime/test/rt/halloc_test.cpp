@@ -38,6 +38,19 @@ TEST(RtHalloc, LargeIsRaw) {
   alaska_hfree(p);
 }
 
+// liballocs' insert ends the object and is not the program's: the usable size,
+// which a program may grow into, stops short of it, for a handle and a raw object.
+TEST(RtHalloc, UsableSizeLeavesOutTheInsert) {
+  size_t reserve = alaska_liballocs_insert_reserve();
+  for (size_t size : {24ul, 8192ul}) {
+    void *p = alaska_halloc(size);
+    ASSERT_NE(p, nullptr);
+    EXPECT_GE(alaska_usable_size(p), size);
+    EXPECT_EQ(alaska_usable_size(p) + reserve, alaska_object_size(alaska_translate(p))) << size;
+    alaska_hfree(p);
+  }
+}
+
 static size_t resident_pages(void *p, size_t size) {
   long page = sysconf(_SC_PAGESIZE);
   uintptr_t start = (uintptr_t)p & ~(uintptr_t)(page - 1);

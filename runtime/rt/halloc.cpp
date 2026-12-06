@@ -374,7 +374,15 @@ size_t alaska_usable_size(void *ptr) {
 #ifdef MALLOC_BYPASS
   return ::malloc_usable_size(ptr);
 #endif
-  return alaska::halloc_usable_size(ptr);
+  size_t size = alaska::halloc_usable_size(ptr);
+  // liballocs' insert ends alaska's objects (handles and raw ones, not glibc's):
+  // a program that grows into its usable size must not overwrite it. The whole
+  // slot is halloc_usable_size's, which zeroing and dec-on-free use.
+  if (alaska::insert_reserve && size >= alaska::insert_reserve &&
+      (alaska::Mapping::from_handle_safe(ptr) != nullptr ||
+          alaska::Runtime::get().huge_allocator.owns(ptr)))
+    size -= alaska::insert_reserve;
+  return size;
 }
 
 
