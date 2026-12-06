@@ -162,9 +162,12 @@ void *alaska_hrealloc(void *handle, size_t new_size) {
   // returns the raw object's own address. liballocs keys its record of an object
   // by handle, and finds the handle through the backing base, which stops leading
   // to it once the slot is free. So the record is dropped here, before the realloc,
-  // and not after it with the other cases. (main-rc 88f09484)
+  // and not after it with the other cases. (main-rc 88f09484) So is a raw object's:
+  // the realloc frees it, and another thread may have a new object at its address,
+  // recorded and claimed, before we could drop the old one's.
   bool leaves_handle =
       old_was_handle && alaska::should_be_huge_object(new_size + alaska::insert_reserve);
+  bool drop_first = leaves_handle || !old_was_handle;
   // The insert ends the object, with its lifetime policies: a new value takes it
   // over, as a handle's new backing does in ThreadCache::hrealloc. Read now: the
   // old object may be gone after the realloc.
@@ -172,21 +175,30 @@ void *alaska_hrealloc(void *handle, size_t new_size) {
   if (alaska::insert_reserve)
     memcpy(insert, (char *)old_base + alaska_object_size(old_base) - alaska::insert_reserve,
         alaska::insert_reserve);
-  if (leaves_handle) notify_free_base(old_base);
+  if (drop_first) notify_free_base(old_base);
 
   void *result = alaska::hrealloc(handle, new_size);
-  if (result == NULL) return NULL;
+  if (result == NULL) {
+    // The old object stays: recorded again, as by this site, with its usable size
+    // (its requested one went with the record) and its own insert.
+    if (drop_first) {
+      notify_alloc_base(old_base, alaska_object_size(old_base) - alaska::insert_reserve);
+      if (alaska::insert_reserve)
+        memcpy((char *)old_base + alaska_object_size(old_base) - alaska::insert_reserve, insert,
+            alaska::insert_reserve);
+    }
+    return NULL;
+  }
 
   // Any realloc with a raw object on either side returns a new value: liballocs
-  // has no record of it. Record it as alaska_halloc would, give it the old
-  // object's insert, and forget the old object's record. The handle->handle
+  // has no record of it. Record it as alaska_halloc would and give it the old
+  // object's insert (the old object's record went before the realloc). The handle->handle
   // case keeps its insert (ThreadCache::hrealloc moves it to the new end), so its
   // lifetime-policy mask (e.g. a manual pin) survives; liballocs' record, keyed
   // by the handle, is still the object's, but the object has a new base and size.
   bool new_is_handle = alaska::Mapping::from_handle_safe(result) != nullptr;
   if (!(old_was_handle && new_is_handle)) {
     void *new_base = alaska_liballocs_backing_base(result);
-    if (!leaves_handle && old_base != new_base) notify_free_base(old_base);
     notify_alloc_base(new_base, new_size);
     if (alaska::insert_reserve)
       memcpy((char *)new_base + alaska_object_size(new_base) - alaska::insert_reserve, insert,

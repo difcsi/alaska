@@ -52,7 +52,10 @@ extern "C" void __liballocs_notify_alaska_alloc(void *base, unsigned long size) 
 }
 // liballocs keys its record by handle, which it finds from the base: the base
 // must still lead to it.
+// Frees told of an object that was already gone (its address may be another's).
+static std::atomic<int> g_late_frees{0};
 extern "C" void __liballocs_notify_alaska_free(void *base) {
+  if (alaska_object_base(base) != base) g_late_frees++;
   record(FREE, base, (void *)~(uintptr_t)alaska_handle_for(base), 0);
 }
 extern "C" void __liballocs_notify_alaska_realloc(void *old_base, void *new_base,
@@ -443,6 +446,22 @@ TEST_F(LiballocsReuse, FlushDoesNotNotifyAgain) {
   EXPECT_TRUE(stashed);
 }
 #endif
+
+// liballocs hears of the old object while it is still there, whichever side is
+// raw: once freed, its address may already be a new object's.
+TEST_F(Liballocs, ReallocTellsOfTheOldObjectBeforeFreeingIt) {
+  struct {
+    size_t from, to;
+  } cases[] = {{40, 8192}, {8192, 40}, {8192, 1 << 20}, {1 << 20, 8192}, {8192, 16384}};
+  for (auto c : cases) {
+    g_late_frees = 0;
+    void *p = alaska_halloc(c.from);
+    void *q = alaska_hrealloc(p, c.to);
+    ASSERT_NE(q, nullptr);
+    EXPECT_EQ(g_late_frees.load(), 0) << c.from << " -> " << c.to;
+    alaska_hfree(q);
+  }
+}
 
 // Across the line too the object keeps its insert, and with it the lifetime
 // policies a client attached (here the manual one, bit 0): only liballocs' record
