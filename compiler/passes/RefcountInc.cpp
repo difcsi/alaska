@@ -149,10 +149,11 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
       return;
     }
 
-    // Tier 2: a redundant self-copy (*P = *P) -- inc(new) and dec(old==new) cancel.
-    // Elide the inc here and tag the store so RefcountDec elides the matching dec
-    // (see alaska/RefcountElision.h). RefcountInc is the sole decider/writer of the tag.
-    if (alaska::storeIsRedundantSelfCopy(&I, M->getDataLayout())) {
+    // Tier 2: a same-slot update (*P = *P, x->n++) -- the inc and the dec are both
+    // redundant. Elide the inc here and tag the store so RefcountDec elides the
+    // matching dec (see alaska/RefcountElision.h). RefcountInc is the sole
+    // decider/writer of the tag.
+    if (alaska::storeIsSameSlotUpdate(&I, M->getDataLayout())) {
       I.setMetadata(alaska::kRefcountElidedMD, MDNode::get(M->getContext(), {}));
       return;
     }

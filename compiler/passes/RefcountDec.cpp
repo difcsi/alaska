@@ -233,8 +233,8 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
       return;
     }
 
-    // RefcountInc elided this store's INCREMENT as a redundant self-copy (Tier 2):
-    // inc(new) and dec(old==new) cancel, so the matching DECREMENT must be elided too --
+    // RefcountInc elided this store's INCREMENT as a same-slot update (Tier 2): inc(new)
+    // and dec(old) are both redundant, so the matching DECREMENT must be elided too --
     // dropping only one side would leak (kept dec) or prematurely free (kept inc). Trust
     // RefcountInc's tag; it is the sole decider and we never recompute the predicate.
     if (I.getMetadata(alaska::kRefcountElidedMD)) {

@@ -13,6 +13,8 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/PatternMatch.h>
+#include <llvm/Support/KnownBits.h>
 #include <optional>
 
 namespace alaska {
@@ -37,6 +39,28 @@ inline bool typeMayHoldHandle(llvm::Type *t) {
     return false;
   }
   if (auto *at = dyn_cast<ArrayType>(t)) return typeMayHoldHandle(at->getElementType());
+  return false;
+}
+
+// The bits the runtime's prefilter tests (Mapping::could_be_aligned_handle,
+// runtime/alaska/alaska.hpp): a word can name a handle only with its sign bit set and
+// the three bits that become the decoded Mapping*'s alignment bits clear, bits
+// [ALASKA_SIZE_BITS - ALASKA_SQUEEZE_BITS, +3) (sizeof(alaska::Mapping) == 8, asserted
+// there). ALASKA_SIZE_BITS is the top-level CMake's -D; ALASKA_SQUEEZE_BITS comes from
+// runtime/alaska/config.h, which the top-level CMakeLists force-includes everywhere.
+#if !defined(ALASKA_SIZE_BITS) || !defined(ALASKA_SQUEEZE_BITS)
+#error "ALASKA_SIZE_BITS and ALASKA_SQUEEZE_BITS come from the top-level CMakeLists"
+#endif
+static constexpr unsigned kHandleDecodeShift = ALASKA_SIZE_BITS - ALASKA_SQUEEZE_BITS;
+static constexpr unsigned kMappingAlignBits = 3;  // log2(sizeof(alaska::Mapping))
+
+// True if the known bits of the 64-bit word at bit `base` of `kb` prove it cannot pass
+// could_be_aligned_handle: its sign bit known clear, or one of the alignment bits
+// known set. Such a word is never a live handle, so its inc is a no-op.
+inline bool knownNotHandleWord(const llvm::KnownBits &kb, unsigned base) {
+  if (kb.Zero[base + 63]) return true;
+  for (unsigned k = 0; k < kMappingAlignBits; k++)
+    if (kb.One[base + kHandleDecodeShift + k]) return true;
   return false;
 }
 
@@ -301,32 +325,98 @@ inline llvm::Value *baseAndConstOffset(llvm::Value *p, const llvm::DataLayout &D
   }
 }
 
-// Tier 2: is store `S` a redundant self-copy `*P = *P` -- storing back into a slot the
-// very value just loaded from it, with nothing in between that could change the slot?
-// If so, the increment of the new value and the decrement of the (identical) old value
-// cancel, so BOTH barriers can be elided.
+// Same-slot updates (below) may move the slot's word only by these links: an add or
+// sub of a constant smaller than kLowBitsSpan; an or/xor with a constant below it; an
+// and with a constant whose bits from kHandleDecodeShift up are all set (`& ~1`: it
+// clears only low bits); a freeze; a select of such chains. They act on 64-bit (or
+// wider) elements only: in narrower lanes a 64-bit word's high half is a lane's low
+// bits. The and/or/xor links never change bits kHandleDecodeShift and up, the ones
+// could_be_aligned_handle and the handle's id are in: a word that fails the prefilter
+// still fails it, a word naming a slot still names it. (An and with a low mask, or a
+// select to a constant, would turn a handle the slot held into a non-handle with its
+// dec elided, a leak: those are left to rule A.) The one residual is an add/sub's carry
+// or borrow out of bit kHandleDecodeShift - 1. For a real handle that is pointer
+// arithmetic out of its object (handle objects are under 4096 bytes). For other data
+// the word after it must also have bit 63 set and a small id, i.e. lie just above
+// INT64_MIN (a negative counter has bits 29-31 set or an id beyond any slab), and name
+// a live slot: the coincidence class rule A has throughout, at most once per crossing.
+static constexpr uint64_t kLowBitsSpan = 1ULL << kHandleDecodeShift;
+
+// Is `v` the same-slot chain of an update: L itself, or a link above applied to one?
+// Every load in it must be the same L. Chains deeper than kSameSlotChainDepth are
+// given up on (and counted), so nested selects cannot blow up compile time.
+static constexpr unsigned kSameSlotChainDepth = 8;
+
+inline bool sameSlotChain(llvm::Value *v, llvm::LoadInst *&L, unsigned depth = 0) {
+  using namespace llvm;
+  using namespace llvm::PatternMatch;
+  if (depth > kSameSlotChainDepth) return false;
+  if (v->getType()->getScalarSizeInBits() < 64) return false;
+  if (auto *ld = dyn_cast<LoadInst>(v)) {
+    if (L && L != ld) return false;  // a second load: another slot's value
+    L = ld;
+    return true;
+  }
+  if (auto *fr = dyn_cast<FreezeInst>(v)) return sameSlotChain(fr->getOperand(0), L, depth + 1);
+  if (auto *sel = dyn_cast<SelectInst>(v))
+    return sameSlotChain(sel->getTrueValue(), L, depth + 1) &&
+           sameSlotChain(sel->getFalseValue(), L, depth + 1);
+  Value *x;
+  const APInt *c;
+  if (match(v, m_c_Add(m_Value(x), m_APInt(c))) || match(v, m_Sub(m_Value(x), m_APInt(c)))) {
+    if (!c->abs().ult(kLowBitsSpan)) return false;
+  } else if (match(v, m_c_And(m_Value(x), m_APInt(c)))) {
+    if (!(~*c).ult(kLowBitsSpan)) return false;
+  } else if (match(v, m_c_Or(m_Value(x), m_APInt(c))) ||
+             match(v, m_c_Xor(m_Value(x), m_APInt(c)))) {
+    if (!c->ult(kLowBitsSpan)) return false;
+  } else {
+    return false;
+  }
+  return sameSlotChain(x, L, depth + 1);
+}
+
+// Tier 2: is store `S` a same-slot update -- storing back into a slot the value just
+// loaded from it, unchanged or moved by a same-slot chain (above), with nothing in
+// between that could change the slot? `*P = *P` (a redundant self-copy), `x->n++`,
+// `x->n -= 1000`, `flags |= 4`, `*w ^= TAG`, `a[i] += 5`. If so, BOTH barriers can be
+// elided: for a self-copy the inc of the new value and the dec of the (identical) old
+// value cancel; for an update, if the old word was a handle h the new one either
+// still names h's object (a tag flip, an interior offset: the slot's count of h is
+// still right) or names nothing (the program dropped the reference: h leaks, it is
+// never freed early), and a word that was no handle does not become one (but for the
+// carry case above). Other arithmetic -- `s*A + C`, shifts, constants reaching bit
+// 29 and up -- could turn non-handle data into a word naming a live handle, stored
+// with no inc, and is left to rule A.
 //
 // SOUND and conservative (a wrong "yes" drops a net decrement -> premature free, or a
 // net increment -> leak). We restrict to the case that is locally provable:
-//   (1) the stored value is a non-volatile load L;
+//   (1) the stored value is a non-volatile load L, or a same-slot chain on L;
 //   (2) L and S are in the SAME basic block, L before S -- the "window" between them is
 //       then exactly the straight-line instructions, with no control flow or loop
 //       back-edge to reason about (cross-block self-copies are left instrumented);
 //   (3) L and S address the IDENTICAL slot: their pointers reduce (through
 //       alaska_translate + constant offsets) to the same base SSA value and the same
-//       constant offset, so they compute the same address; and
+//       constant offset, and they are as wide, so they compute the same address; and
 //   (4) nothing in the window writes that slot or anything that might alias it: every
 //       instruction between L and S is a pure/read-only op, an alaska_translate, a
-//       harmless intrinsic, or a store provably to a DIFFERENT constant slot of the same
-//       base. Any other call (could write through an aliasing pointer), any
-//       not-provably-disjoint store, or any other memory write disqualifies it.
-inline bool storeIsRedundantSelfCopy(llvm::StoreInst *S, const llvm::DataLayout &DL) {
+//       harmless intrinsic, or a store provably to DIFFERENT bytes of the same base.
+//       Any other call (could write through an aliasing pointer), any
+//       not-provably-disjoint store, or any other memory write disqualifies it: had the
+//       slot changed to h2 in between, S would overwrite h2 uncounted and store L's h
+//       with no inc.
+inline bool storeIsSameSlotUpdate(llvm::StoreInst *S, const llvm::DataLayout &DL) {
   using namespace llvm;
 
-  // (1) value being stored is a non-volatile load.
+  // (1) value being stored is a non-volatile load, or a same-slot chain on one.
   auto *L = dyn_cast<LoadInst>(S->getValueOperand()->stripPointerCasts());
+  if (!L && S->getValueOperand()->getType()->isIntOrIntVectorTy() &&
+      !sameSlotChain(S->getValueOperand(), L))
+    return false;
   if (!L) return false;
   if (L->isVolatile() || S->isVolatile()) return false;
+  if (DL.getTypeStoreSize(L->getType()) != DL.getTypeStoreSize(S->getValueOperand()->getType()))
+    return false;
 
   // (2) same basic block, L before S.
   if (L->getParent() != S->getParent()) return false;
@@ -356,8 +446,13 @@ inline bool storeIsRedundantSelfCopy(llvm::StoreInst *S, const llvm::DataLayout 
     if (auto *st = dyn_cast<StoreInst>(I)) {
       APInt o(DL.getIndexTypeSizeInBits(st->getPointerOperand()->getType()), 0);
       Value *b = baseAndConstOffset(st->getPointerOperand(), DL, o);
-      // Safe only if provably a DIFFERENT constant slot of the same base.
-      if (b == sbase && o.getBitWidth() == soff.getBitWidth() && o != soff) continue;
+      // Safe only if provably DIFFERENT bytes of the same base (stores may be vectors).
+      if (b == sbase && o.getBitWidth() == soff.getBitWidth()) {
+        int64_t lo = o.getSExtValue(), slo = soff.getSExtValue();
+        int64_t hi = lo + DL.getTypeStoreSize(st->getValueOperand()->getType()).getFixedValue();
+        int64_t shi = slo + DL.getTypeStoreSize(S->getValueOperand()->getType()).getFixedValue();
+        if (hi <= slo || shi <= lo) continue;
+      }
       return false;  // our slot, or an unknown / possibly-aliasing target.
     }
     if (I->mayWriteToMemory()) return false;  // atomicrmw / cmpxchg / fence / volatile.
