@@ -1321,7 +1321,16 @@ static void say_abort(void) {
   (void)!write(STDERR_FILENO, msg, sizeof(msg) - 1);
 }
 
+// Set from the start of begin() to the end of end(): this thread is stopping the
+// world, or has stopped it. Initial-exec: liballocs reads it from a trap handler.
+static __attribute__((tls_model("initial-exec"))) thread_local bool stopping_the_world = false;
+
+extern "C" __attribute__((visibility("default"))) int alaska_world_stopped_by_me(void) {
+  return stopping_the_world;
+}
+
 bool alaska::barrier::begin(void) {
+  stopping_the_world = true;
   // Pseudocode:
   //
   // function begin():
@@ -1460,6 +1469,7 @@ void alaska::barrier::end(void) {
   // Unlock all the locks we took.
   alaska::thread_tracking::threads().unlock_thread_creation();
   pthread_mutex_unlock(&barrier_lock);
+  stopping_the_world = false;
 }
 
 

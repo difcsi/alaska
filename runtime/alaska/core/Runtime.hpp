@@ -213,8 +213,8 @@ namespace alaska {
     ck::mutex swap_init_lock;
 #endif
 
-    void lock_all_thread_caches(void);
-    void unlock_all_thread_caches(void);
+    ALASKA_EXPORT void lock_all_thread_caches(void);
+    ALASKA_EXPORT void unlock_all_thread_caches(void);
   };
 
 

@@ -55,6 +55,13 @@ extern int alaska_liballocs_free(void *backing_base, unsigned long how);
 #define ALASKA_REL_NO_DEC 4ul   // a cycle member: its out-edges are gone already
 #define ALASKA_REL_PROGRAM 8ul  // the program's free
 
+// Nonzero on the thread that is stopping, or has stopped, the world: from before
+// the stop until after the release, whether or not every thread stopped. Zero on
+// every other thread, and at all other times. liballocs asks, from its syscall
+// trap handlers, so as not to take a lock a stopped thread may hold. Lock-free
+// and async-signal-safe.
+extern int alaska_world_stopped_by_me(void);
+
 // Free a handle's object now: the genuine backing free that alaska_hfree wraps,
 // for callers that must not be caught by an interposed alaska_hfree.
 extern void alaska_hfree_now(void *ptr);

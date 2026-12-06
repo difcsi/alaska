@@ -17,6 +17,7 @@
 #include <dirent.h>
 #include <sys/mman.h>
 #include "libc_thread.hpp"
+#include <alaska/core/Runtime.hpp>
 
 // The stop-the-world itself, as the refcount runtime's barriers drive it.
 
@@ -526,5 +527,72 @@ TEST(Barrier, ExitSaysSoWhenItsLastDrainIsDeclined) {
   size_t at = out.find(said);
   EXPECT_NE(at, std::string::npos) << out;
   if (at != std::string::npos) { EXPECT_EQ(out.find(said, at + 1), std::string::npos) << out; }
+}
+#endif
+
+// liballocs asks whether the calling thread is the one that has stopped the world.
+// Nonzero only on it, from before the stop until after the release.
+static bool in_barrier_here(int *seen) {
+  auto &rt = alaska::Runtime::get();
+  alaska_hfree(alaska_halloc(32));  // makes this thread's cache before with_barrier needs its locks
+  return rt.with_barrier([&]() { *seen = alaska_world_stopped_by_me(); });
+}
+
+TEST(Barrier, NoThreadHasStoppedTheWorldOutsideABarrier) {
+  EXPECT_EQ(alaska_world_stopped_by_me(), 0);
+  int other = -1;
+  std::thread t([&] { other = alaska_world_stopped_by_me(); });
+  t.join();
+  EXPECT_EQ(other, 0);
+}
+
+#if ALASKA_ENABLE_REFCOUNT
+TEST(Barrier, TheThreadThatStopsTheWorldSaysSoOnlyWhileItIsStopped) {
+  int seen = 0;
+  ASSERT_TRUE(in_barrier_here(&seen));
+  EXPECT_NE(seen, 0);
+  EXPECT_EQ(alaska_world_stopped_by_me(), 0);
+}
+
+TEST(Barrier, OnlyTheStoppingThreadSaysTheWorldIsStopped) {
+  std::atomic<int> step{0};
+  std::atomic<int> before{-1}, after{-1};
+  std::thread t([&] {
+    before = alaska_world_stopped_by_me();
+    step = 1;
+    while (step != 2) sched_yield();
+    after = alaska_world_stopped_by_me();
+  });
+  while (step != 1) sched_yield();
+  int seen = 0;
+  ASSERT_TRUE(in_barrier_here(&seen));
+  step = 2;
+  t.join();
+  EXPECT_NE(seen, 0);
+  EXPECT_EQ(before.load(), 0);
+  EXPECT_EQ(after.load(), 0);  // stopped meanwhile or not, never the stopper
+}
+
+// A barrier that fails (a thread blocks the signal) leaves nothing set.
+TEST(Barrier, AFailedBarrierDoesNotLeaveTheThreadSayingTheWorldIsStopped) {
+  std::atomic<int> step{0};
+  testing::internal::CaptureStderr();
+  std::thread t([&] {
+    sigset_t usr2;
+    sigemptyset(&usr2);
+    sigaddset(&usr2, SIGUSR2);
+    pthread_sigmask(SIG_BLOCK, &usr2, nullptr);
+    step = 1;
+    while (step != 2) sched_yield();
+    pthread_sigmask(SIG_UNBLOCK, &usr2, nullptr);
+  });
+  while (step != 1) sched_yield();
+  int seen = 0;
+  EXPECT_FALSE(in_barrier_here(&seen));
+  EXPECT_EQ(seen, 0);  // the callback did not run
+  EXPECT_EQ(alaska_world_stopped_by_me(), 0);
+  step = 2;
+  t.join();
+  testing::internal::GetCapturedStderr();
 }
 #endif
