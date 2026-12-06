@@ -8,6 +8,7 @@
 #include <llvm/IR/Metadata.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InlineAsm.h>
 
 using namespace llvm;
 using alaska::underlyingThroughTranslate;
@@ -22,30 +23,39 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
  public:
   llvm::Module *M;
   std::vector<std::pair<StoreInst *, Value *>> toInstrument;
-  // Byte copies to instrument: {copy instruction, {dest pointer, length}}. A
-  // memcpy/memmove of handle-containing memory deposits new heap references that
-  // the pointer-typed store barrier never sees, so we scan the destination range
-  // at runtime and inc each handle (see alaska_inc_handles_in_range).
-  std::vector<std::pair<Instruction *, std::pair<Value *, Value *>>> copiesToInstrument;
+  // Byte copies to instrument. A memcpy/memmove of handle-containing memory deposits
+  // new heap references that the store barrier never sees, and drops the ones the
+  // destination held. Before the copy, the source range is scanned and each handle
+  // in it inc'd (alaska_inc_handles_in_range), then the destination's old words are
+  // dec'd (__alaska_dec_handles_in_range); counting the source first keeps a handle
+  // in both ranges (memmove) above zero throughout. Both ends' handles are kept
+  // live past the copy, so a barrier during it finds them on the stack or in
+  // registers and frees neither object under the scan or the copy.
+  struct Copy {
+    Instruction *inst;
+    Value *dst, *src, *len;
+  };
+  std::vector<Copy> copiesToInstrument;
 
   RefcountIncVisitor(llvm::Module *M) : M(M) {}
 
   // Record a byte copy for instrumentation unless its destination is a stack
   // slot / sret temporary -- mirroring the heap-only rule for stores, since the
   // matching dec only ever runs on heap objects (alaska_hfree_dec_children).
-  void recordCopy(Instruction &I, Value *dest, Value *len) {
+  void recordCopy(Instruction &I, Value *dest, Value *src, Value *len) {
     auto *underlying = underlyingThroughTranslate(dest);
     if (isa<AllocaInst>(underlying)) return;
     if (auto *arg = dyn_cast<Argument>(underlying)) {
       if (arg->hasStructRetAttr()) return;
     }
-    copiesToInstrument.push_back({&I, {dest, len}});
+    if (alaska::mayBeKeptRaw(dest)) return;
+    copiesToInstrument.push_back({&I, dest, src, len});
   }
 
   // llvm.memcpy / llvm.memmove intrinsics (what clang emits for most struct and
   // container copies).
   void visitMemTransferInst(llvm::MemTransferInst &I) {
-    recordCopy(I, I.getRawDest(), I.getLength());
+    recordCopy(I, I.getRawDest(), I.getRawSource(), I.getLength());
   }
 
   // Explicit calls to the libc memcpy / memmove symbols.
@@ -54,7 +64,7 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     if (callee == nullptr) return;
     auto name = callee->getName();
     if ((name == "memcpy" || name == "memmove") && I.arg_size() >= 3) {
-      recordCopy(I, I.getArgOperand(0), I.getArgOperand(2));
+      recordCopy(I, I.getArgOperand(0), I.getArgOperand(1), I.getArgOperand(2));
     }
   }
 
@@ -143,18 +153,79 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     }
 
     if (!copiesToInstrument.empty()) {
-      // void alaska_inc_handles_in_range(void *dest, size_t bytes)
+      // void alaska_inc_handles_in_range(void *src, size_t bytes)
       auto incRangeType = FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
       auto incRangeFunc = M->getOrInsertFunction("alaska_inc_handles_in_range", incRangeType);
+      Function *decRangeFunc = getDecRange();
+      auto keepType = FunctionType::get(voidTy, {ptrTy}, false);
+      auto keep = InlineAsm::get(keepType, "", "r", /*hasSideEffects=*/true);
 
-      for (auto &[copyInst, destLen] : copiesToInstrument) {
-        // Inc the handles in the destination *after* the copy populates it.
-        IRBuilder<> builder(copyInst->getNextNode());
-        Value *len = destLen.second;
+      for (auto &c : copiesToInstrument) {
+        IRBuilder<> builder(c.inst);
+        Value *len = c.len;
         if (len->getType() != i64Ty) len = builder.CreateZExtOrTrunc(len, i64Ty);
-        builder.CreateCall(incRangeFunc, {destLen.first, len});
+        builder.CreateCall(incRangeFunc, {c.src, len});
+        builder.CreateCall(decRangeFunc, {c.dst, len});
+        // Keep both ends' handles live past the copy.
+        builder.SetInsertPoint(c.inst->getNextNode());
+        for (Value *end : {c.dst, c.src}) {
+          Value *h = handleOf(end);
+          if (isa<Instruction>(h) || isa<Argument>(h)) builder.CreateCall(keep, {h});
+        }
       }
     }
+  }
+
+  // The handle a (translated) copy operand points into: the alaska_translate under
+  // its GEPs and casts, else the operand itself.
+  static Value *handleOf(Value *p) {
+    Value *u = p;
+    while (true) {
+      u = u->stripPointerCasts();
+      if (auto *gep = dyn_cast<GEPOperator>(u)) {
+        u = gep->getPointerOperand();
+        continue;
+      }
+      break;
+    }
+    if (auto *call = dyn_cast<CallInst>(u))
+      if (alaska::isAlaskaTranslate(call)) return call->getArgOperand(0);
+    return p;
+  }
+
+  // void __alaska_dec_handles_in_range(void *dst, size_t bytes): dec each word of
+  // [dst, dst + bytes) as alaska_inc_handles_in_range incs them (alaska_dec_refcount
+  // ignores what is not a live handle). Defined here, internal to the module: the
+  // runtime has no such entry point. The __alaska name keeps the barrier passes out
+  // of it and leaves it out of line; its alaska_dec_refcount calls inline.
+  Function *getDecRange() {
+    if (auto *f = M->getFunction("__alaska_dec_handles_in_range")) return f;
+    auto &ctx = M->getContext();
+    auto ptrTy = PointerType::getUnqual(ctx);
+    auto i64Ty = Type::getInt64Ty(ctx);
+    auto voidTy = Type::getVoidTy(ctx);
+    auto *f = Function::Create(FunctionType::get(voidTy, {ptrTy, i64Ty}, false),
+                               GlobalValue::InternalLinkage, "__alaska_dec_handles_in_range", M);
+    auto decRefcountFunc =
+        M->getOrInsertFunction("alaska_dec_refcount", FunctionType::get(voidTy, {ptrTy}, false));
+    auto *entry = BasicBlock::Create(ctx, "entry", f);
+    auto *loop = BasicBlock::Create(ctx, "loop", f);
+    auto *exit = BasicBlock::Create(ctx, "exit", f);
+    IRBuilder<> b(entry);
+    Value *base = f->getArg(0);
+    Value *words = b.CreateLShr(f->getArg(1), 3);
+    b.CreateCondBr(b.CreateICmpEQ(words, b.getInt64(0)), exit, loop);
+    b.SetInsertPoint(loop);
+    auto *i = b.CreatePHI(i64Ty, 2);
+    i->addIncoming(b.getInt64(0), entry);
+    Value *slot = b.CreateGEP(ptrTy, base, i);
+    b.CreateCall(decRefcountFunc, {b.CreateAlignedLoad(ptrTy, slot, Align(1))});
+    Value *next = b.CreateAdd(i, b.getInt64(1));
+    i->addIncoming(next, loop);
+    b.CreateCondBr(b.CreateICmpULT(next, words), loop, exit);
+    b.SetInsertPoint(exit);
+    b.CreateRetVoid();
+    return f;
   }
 };
 
