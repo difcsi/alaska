@@ -23,6 +23,14 @@
 
 namespace alaska {
 
+  // ALASKA_COMPACT_VERIFY, read once at load as every switch is: compact() runs
+  // with the world stopped, where getenv could race a stopped setenv.
+  static bool compact_verify = false;
+  __attribute__((constructor(101))) static void read_compact_verify(void) {
+    compact_verify = getenv("ALASKA_COMPACT_VERIFY") != nullptr;
+  }
+
+
 
   SizedPage::~SizedPage() { return; }
 
@@ -199,9 +207,7 @@ namespace alaska {
     // ALASKA_COMPACT_VERIFY=1 (diagnostic): no object above the bump pointer, no
     // object on the free list, and no two slots naming one mapping. Says so only
     // on a breach (write(2): the world is stopped).
-    static int verify = -1;
-    if (verify < 0) verify = getenv("ALASKA_COMPACT_VERIFY") != nullptr;
-    if (unlikely(verify)) {
+    if (unlikely(compact_verify)) {
       auto say = [&](const char *what, long i) {
         char msg[160];
         int n = snprintf(msg, sizeof(msg), "[compact-verify] %s page=%p slot=%ld bump=%ld moved=%ld\n",

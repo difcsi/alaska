@@ -92,7 +92,8 @@ namespace alaska {
   // ALASKA_NO_REUSE_CACHE, read once at load: free every handle at once, keep none
   // for reuse (a diagnostic).
   static bool reuse_cache_on = true;
-  __attribute__((constructor)) static void read_reuse_cache_switch(void) {
+  // Priority 101, as its siblings: before alaska_init (102) allocates.
+  __attribute__((constructor(101))) static void read_reuse_cache_switch(void) {
     if (getenv("ALASKA_NO_REUSE_CACHE") == nullptr) return;
     reuse_cache_on = false;
     fprintf(stderr,
