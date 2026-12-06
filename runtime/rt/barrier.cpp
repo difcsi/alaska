@@ -534,6 +534,32 @@ static void untracked_cannot_scan(long tid, const char* why) {
 
 static bool scan_own_untracked(void* sp_lo, bool marked);
 
+// Is `sp` on the stack the calling thread registered with? Not on a stack it made
+// itself (a coroutine's, from makecontext; a sigaltstack): scanning from there up to
+// the registered top runs through unmapped memory (sp below) or scans nothing (sp
+// above), and its own stack, which still holds its caller's roots, is not found.
+// True when the stack's extent is not on record (scanned as before).
+static bool on_registered_stack(void* sp) {
+  void* lo = alaska::thread_tracking::my_state.stack_bottom;
+  void* hi = alaska::thread_tracking::my_state.stack_top;
+  return !lo || !hi || (sp >= lo && sp < hi);
+}
+
+// A barrier fails when a thread in it is on a stack of its own making: its
+// handler stores the barrier's epoch here. Said once. write(2), not stdio.
+static unsigned long g_own_stack_epoch = 0;
+static void say_own_stack(long tid) {
+  static int said = 0;
+  if (__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) return;
+  char msg[300];
+  int n = snprintf(msg, sizeof(msg),
+      "alaska: thread %ld stopped on a stack of its own making (a coroutine's, a sigaltstack), "
+      "so its own stack cannot be scanned: the GC and compaction are paused while a thread is "
+      "on one, and go on once it is back on its own stack\n",
+      tid);
+  if (n > 0) (void)!write(STDERR_FILENO, msg, n);
+}
+
 // Pin (marked) or unpin the calling thread's own roots: what the orchestrator does
 // for itself at either end of a barrier, the participants having done the same
 // for themselves in the signal handler. And done the same way, by a conservative
@@ -561,6 +587,10 @@ __attribute__((noinline)) static bool mark_own_roots(bool marked) {
   // callee-saved register, and so is found both times.
   __builtin_unwind_init();
   void* sp_lo = __builtin_alloca(2 * sizeof(void*));
+  if (!on_registered_stack(sp_lo)) {
+    if (marked) say_own_stack(syscall(SYS_gettid));
+    return false;
+  }
   if (sp_hi) {
     mark_conservative_range(sp_lo, sp_hi, marked);
     return true;
@@ -1429,6 +1459,7 @@ bool alaska::barrier::begin(void) {
   // stacks of the threads that never registered.
   if (!mark_own_roots(/*pin*/ true)) success = false;
   rv_wait_all_parked(joined);
+  if (__atomic_load_n(&g_own_stack_epoch, __ATOMIC_SEQ_CST) == epoch) success = false;
   if (success && !untracked_scan(epoch)) success = false;
 
   (void)signals_sent;
@@ -1539,6 +1570,16 @@ static void untracked_join(Untracked* u, long tid, unsigned long epoch, void* ap
   }
 }
 
+// A thread stopped on a stack of its own making scans nothing (on_registered_stack)
+// and fails the barrier it parks in, so nothing runs that needs its roots.
+static void park_off_stack(long tid, unsigned long epoch) {
+  say_own_stack(tid);
+  do {
+    epoch = rv_epoch_now();
+    __atomic_store_n(&g_own_stack_epoch, epoch, __ATOMIC_SEQ_CST);
+  } while (!rv_park(epoch));
+}
+
 static void alaska_barrier_signal_handler_impl(int sig, siginfo_t* info, void* ptr) {
   ucontext_t* ucontext = (ucontext_t*)ptr;
 
@@ -1574,6 +1615,11 @@ static void alaska_barrier_signal_handler_impl(int sig, siginfo_t* info, void* p
         return;
       }
       alaska::thread_tracking::my_state.join_status = ALASKA_JOIN_REASON_SIGNAL;
+      if (!on_registered_stack(saved_sp)) {
+        park_off_stack(tid, epoch);
+        clear_pending_signals();
+        return;
+      }
       void *sp_hi = alaska::thread_tracking::my_state.stack_top;
       if (!diag_skip_unwind) mark_conservative_range(saved_sp, sp_hi, /*pin*/ true);
       // Stackscan: mark this thread's stack handles present (before parking, so all
@@ -1674,6 +1720,14 @@ static void alaska_barrier_signal_handler_impl(int sig, siginfo_t* info, void* p
   // crashes. Drop sp_lo by the red zone so the pin scan, present scan, and unpin all cover it.
   // The red zone is within the thread's mapped stack, so this never faults; conservative
   // over-scan only over-retains / over-pins, which is safe for reclaim and compaction alike.
+  if (!on_registered_stack(sp_lo)) {
+    park_off_stack(tid, epoch);
+    clear_pending_signals();
+    for (auto [start, end] : managed_blob_text_regions) {
+      __builtin___clear_cache((char*)start, (char*)end);
+    }
+    return;
+  }
   static constexpr long kRedZone = 128;
   sp_lo = (void*)((char*)sp_lo - kRedZone);
   void* sp_hi = alaska::thread_tracking::my_state.stack_top;
@@ -1710,6 +1764,7 @@ static void record_stack_top(void) {
   void *addr = nullptr;
   size_t size = 0;
   if (pthread_attr_getstack(&attr, &addr, &size) == 0 && addr) {
+    alaska::thread_tracking::my_state.stack_bottom = addr;
     alaska::thread_tracking::my_state.stack_top = (char*) addr + size;
   }
   pthread_attr_destroy(&attr);

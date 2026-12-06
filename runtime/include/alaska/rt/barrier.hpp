@@ -31,6 +31,8 @@ struct AlaskaThreadState {
   // interrupted while parked inside a liballocs/systrap syscall emulation
   // (where unwinding across the nested handler frames is unsafe). 0 if unknown.
   void *stack_top;
+  // Lowest address of the same stack, 0 if unknown.
+  void *stack_bottom;
   // The thread's kernel id (set at join), by which the barrier lists it, names a
   // thread that did not stop, and tells a thread it never registered apart.
   long tid;
