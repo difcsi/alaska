@@ -241,6 +241,10 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
     if (isa<AllocaInst>(underlying)) {
       return;
     }
+    // A region keep-raw left on libc takes no handles (see alaska::mayBeKeptRaw).
+    if (alaska::mayBeKeptRaw(pointerOperand)) {
+      return;
+    }
     // An sret return slot is a caller-stack temporary the callee only sees as a
     // hidden pointer argument, so getUnderlyingObject can't reach an alloca. It is
     // likewise uninitialized on entry -- a constructor building the return value

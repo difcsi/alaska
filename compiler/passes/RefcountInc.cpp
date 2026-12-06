@@ -12,33 +12,6 @@
 using namespace llvm;
 using alaska::underlyingThroughTranslate;
 
-// Tier 1: true if `v` provably cannot be a live heap handle at runtime, so
-// alaska_inc_refcount(v) is a guaranteed no-op (from_handle_safe -> nullptr; see
-// runtime/core/translate.cpp) and the increment barrier can be elided. Handles
-// originate only from halloc/hcalloc and always have the top (sign) bit set; globals,
-// stack addresses, null, and non-negative integer constants all have it clear. There is
-// no dec-side concern: the decrement barrier acts on the slot's *old* value, not on this
-// one. Conservative -- anything that could carry a handle (a load, phi, select, argument,
-// or any call result other than a recognized address derivation) returns false.
-static bool incValueIsNeverHandle(Value *v) {
-  Value *u = underlyingThroughTranslate(v);  // strips casts / const GEPs / translate.
-  if (isa<ConstantPointerNull>(u)) return true;
-  if (isa<GlobalValue>(u)) return true;  // global variable / function address.
-  if (isa<AllocaInst>(u)) return true;   // stack address.
-  // inttoptr of a provably non-negative constant: top (handle) bit clear.
-  u = u->stripPointerCasts();
-  if (auto *i2p = dyn_cast<IntToPtrInst>(u)) {
-    if (auto *ci = dyn_cast<ConstantInt>(i2p->getOperand(0))) return !ci->isNegative();
-    return false;
-  }
-  if (auto *ce = dyn_cast<ConstantExpr>(u)) {
-    if (ce->getOpcode() == Instruction::IntToPtr) {
-      if (auto *ci = dyn_cast<ConstantInt>(ce->getOperand(0))) return !ci->isNegative();
-    }
-  }
-  return false;
-}
-
 /**
  * RefcountIncPass - Inserts calls to increment the refcount when a handle
  * is written to memory. This ensures that handles that are stored maintain
@@ -111,6 +84,10 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     if (isa<AllocaInst>(underlying)) {
       return;
     }
+    // A region keep-raw left on libc takes no handles (see alaska::mayBeKeptRaw).
+    if (alaska::mayBeKeptRaw(pointerOperand)) {
+      return;
+    }
     // An sret return slot is a caller-stack temporary (see RefcountDec for the
     // full rationale). Skip it here too, so inc/dec stay balanced: RefcountDec
     // skips the matching store, and an inc with no balancing dec would leak the
@@ -125,7 +102,7 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     // no-op at runtime. Elide it. (The matching dec is independent -- it acts on the
     // old value at the slot, which may well be a real handle -- so we leave it alone.)
     // (Integer words are judged one by one at instrumentation.)
-    if (valueOperand->getType()->isPointerTy() && incValueIsNeverHandle(valueOperand)) {
+    if (valueOperand->getType()->isPointerTy() && alaska::valueIsNeverHandle(valueOperand)) {
       return;
     }
 
@@ -160,7 +137,7 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
       SmallVector<alaska::HandleWord, 4> words;
       alaska::handleWords(builder, value, M->getDataLayout(), words);
       for (auto &w : words) {
-        if (w.neverHandle || incValueIsNeverHandle(w.word)) continue;
+        if (w.neverHandle || alaska::valueIsNeverHandle(w.word)) continue;
         builder.CreateCall(incRefcountFunc, {w.word});
       }
     }

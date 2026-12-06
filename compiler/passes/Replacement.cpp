@@ -1,5 +1,6 @@
 #include <alaska/EscapeAnalysis.h>
 #include <alaska/Passes.h>
+#include <alaska/RefcountElision.h>
 #include <alaska/Translations.h>
 #include <alaska/Utils.h>
 #include <alaska/WrappedFunctions.h>
@@ -117,6 +118,80 @@ static bool traces_to_producer(Value *v, const SmallPtrSetImpl<Value *> &produce
 }
 
 
+#if ALASKA_ENABLE_REFCOUNT
+// Can `F` store a handle anywhere? A store of a type that can hold one, a byte copy,
+// or a call to anything but an intrinsic.
+static bool functionMayStoreHandle(Function &F) {
+  if (F.isDeclaration()) return true;
+  for (auto &I : llvm::instructions(F)) {
+    if (auto *st = dyn_cast<StoreInst>(&I)) {
+      if (alaska::typeMayHoldHandle(st->getValueOperand()->getType())) return true;
+    } else if (isa<MemTransferInst>(&I)) {
+      return true;
+    } else if (auto *cb = dyn_cast<CallBase>(&I)) {
+      if (!isa<IntrinsicInst>(cb)) return true;
+    } else if (I.mayWriteToMemory() && !isa<FenceInst>(&I)) {
+      return true;  // atomicrmw / cmpxchg
+    }
+  }
+  return false;
+}
+
+// Can a handle be stored into the region `producers` make? The refcount barriers
+// would count a handle stored there, but libc's free runs no dec-on-free, and the
+// first store's dec reads whatever libc left in the slot, often a stale handle. So on
+// refcount builds only a region no handle can reach is kept raw, and the barriers skip
+// it (alaska::mayBeKeptRaw). A store of a value that may be a handle, a byte copy into
+// it, a call that may write handles through it (libc's functions never see a handle,
+// its copy functions excepted), and any use not followed all count.
+static bool regionMayReceiveHandle(const SmallPtrSetImpl<Value *> &producers,
+                                   const DataLayout &DL) {
+  SmallVector<Value *, 16> work(producers.begin(), producers.end());
+  SmallPtrSet<Value *, 16> seen(producers.begin(), producers.end());
+  while (!work.empty()) {
+    Value *cur = work.pop_back_val();
+    for (Use &U : cur->uses()) {
+      auto *I = dyn_cast<Instruction>(U.getUser());
+      if (!I) return true;
+      if (isa<LoadInst>(I) || isa<ICmpInst>(I)) continue;
+      if (auto *st = dyn_cast<StoreInst>(I)) {
+        if (U.getOperandNo() != st->getPointerOperandIndex()) return true;  // stored itself
+        if (!alaska::storeValueIsNeverHandle(st->getValueOperand(), DL)) return true;
+        continue;
+      }
+      if (isa<GetElementPtrInst>(I) || isa<BitCastInst>(I) || isa<AddrSpaceCastInst>(I) ||
+          isa<PHINode>(I) || isa<SelectInst>(I)) {
+        if (seen.insert(I).second) work.push_back(I);
+        continue;
+      }
+      auto *cb = dyn_cast<CallBase>(I);
+      if (!cb) return true;  // ptrtoint, atomics, ...
+      if (auto *mt = dyn_cast<MemTransferInst>(cb)) {
+        if (&U == &mt->getRawDestUse()) return true;
+        continue;
+      }
+      if (auto *ii = dyn_cast<IntrinsicInst>(cb)) {
+        Intrinsic::ID id = ii->getIntrinsicID();
+        if (isa<MemSetInst>(ii) || id == Intrinsic::lifetime_start ||
+            id == Intrinsic::lifetime_end)
+          continue;
+        return true;
+      }
+      Function *f = cb->getCalledFunction();
+      if (f == nullptr) return true;
+      if (auto a = alaska::copyCallArgs(f->getName())) {
+        if (cb->isArgOperand(&U) && cb->getArgOperandNo(&U) == a->dst) return true;
+        continue;
+      }
+      if (f->isDeclaration()) continue;
+      if (cb->isArgOperand(&U) && cb->onlyReadsMemory(cb->getArgOperandNo(&U))) continue;
+      if (functionMayStoreHandle(*f)) return true;
+    }
+  }
+  return false;
+}
+#endif
+
 // Find malloc/calloc allocations whose region (the allocation, any realloc that
 // grows it, and the free/usable_size calls that consume it) provably does not
 // escape its function, and record that whole region in `dontReplace` so the
@@ -165,6 +240,10 @@ static void computeKeepRaw(Module &M, SmallPtrSetImpl<Instruction *> &dontReplac
         for (auto *c : esc.deallocUses)
           if (!traces_to_producer(c->getArgOperand(0), esc.regionProducers)) { clean = false; break; }
       if (!clean) continue;
+
+#if ALASKA_ENABLE_REFCOUNT
+      if (regionMayReceiveHandle(esc.regionProducers, M.getDataLayout())) continue;
+#endif
 
       // Commit: keep the whole region (allocation + reallocs + frees) on libc,
       // and tag every producer so the translate analyses treat it like an alloca.

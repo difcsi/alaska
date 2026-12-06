@@ -13,6 +13,7 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Intrinsics.h>
+#include <optional>
 
 namespace alaska {
 
@@ -87,6 +88,21 @@ inline void handleWords(llvm::IRBuilder<> &b, llvm::Value *v, const llvm::DataLa
   }
 }
 
+// The libc copy functions, by name: which arguments are the destination, the source
+// and the length (bcopy takes the source first). A call to one is a byte copy, as
+// llvm.memcpy / llvm.memmove are.
+struct CopyCallArgs {
+  unsigned dst, src, len;
+};
+
+inline std::optional<CopyCallArgs> copyCallArgs(llvm::StringRef n) {
+  if (n == "memcpy" || n == "memmove" || n == "mempcpy" || n == "__memcpy_chk" ||
+      n == "__memmove_chk" || n == "__mempcpy_chk")
+    return CopyCallArgs{0, 1, 2};
+  if (n == "bcopy") return CopyCallArgs{1, 0, 2};
+  return std::nullopt;
+}
+
 // Metadata kind attached by RefcountInc to a store whose INCREMENT barrier it elided
 // as a redundant self-copy (Tier 2). RefcountDec elides the matching DECREMENT barrier
 // iff this tag is present. RefcountInc is the sole decider/writer; RefcountDec only
@@ -132,6 +148,63 @@ inline llvm::Value *underlyingThroughTranslate(llvm::Value *p) {
     }
   }
   return u;
+}
+
+// Tier 1: true if `v` provably cannot be a live heap handle at runtime, so
+// alaska_inc_refcount(v) is a guaranteed no-op (from_handle_safe -> nullptr; see
+// runtime/core/translate.cpp) and the increment barrier can be elided. Handles
+// originate only from halloc/hcalloc and always have the top (sign) bit set; globals,
+// stack addresses, null, and non-negative integer constants all have it clear. There is
+// no dec-side concern: the decrement barrier acts on the slot's *old* value, not on this
+// one. Conservative -- anything that could carry a handle (a load, phi, select, argument,
+// or any call result other than a recognized address derivation) returns false.
+inline bool valueIsNeverHandle(llvm::Value *v) {
+  using namespace llvm;
+  Value *u = underlyingThroughTranslate(v);  // strips casts / const GEPs / translate.
+  if (isa<ConstantPointerNull>(u)) return true;
+  if (isa<GlobalValue>(u)) return true;  // global variable / function address.
+  if (isa<AllocaInst>(u)) return true;   // stack address.
+  // inttoptr of a provably non-negative constant: top (handle) bit clear.
+  u = u->stripPointerCasts();
+  if (auto *i2p = dyn_cast<IntToPtrInst>(u)) {
+    if (auto *ci = dyn_cast<ConstantInt>(i2p->getOperand(0))) return !ci->isNegative();
+    return false;
+  }
+  if (auto *ce = dyn_cast<ConstantExpr>(u)) {
+    if (ce->getOpcode() == Instruction::IntToPtr) {
+      if (auto *ci = dyn_cast<ConstantInt>(ce->getOperand(0))) return !ci->isNegative();
+    }
+  }
+  return false;
+}
+
+// True if storing `v` provably puts no live handle into memory: each word
+// valueIsNeverHandle, or an integer whose words' sign bits are known clear.
+inline bool storeValueIsNeverHandle(llvm::Value *v, const llvm::DataLayout &DL) {
+  using namespace llvm;
+  Type *t = v->getType();
+  if (t->isPointerTy()) return valueIsNeverHandle(v);
+  if (!t->isIntOrIntVectorTy()) return !typeMayHoldHandle(t);
+  unsigned bits = t->getScalarSizeInBits();
+  if (bits % 64) return false;
+  KnownBits kb = computeKnownBits(v, DL);
+  for (unsigned k = 63; k < bits; k += 64)
+    if (!kb.Zero[k]) return false;
+  return true;
+}
+
+// True if `p` may point into a region keep-raw left on the libc allocator (a producer
+// tagged !alaska.keepraw, see Replacement.cpp). On refcount builds keep-raw only keeps
+// a region no handle can be stored into, so the barriers skip it: the dec would read
+// what libc left in the slot.
+inline bool mayBeKeptRaw(llvm::Value *p) {
+  using namespace llvm;
+  SmallVector<const Value *, 4> objs;
+  getUnderlyingObjects(p, objs);
+  for (const Value *o : objs)
+    if (auto *call = dyn_cast<CallInst>(o))
+      if (call->getMetadata("alaska.keepraw")) return true;
+  return false;
 }
 
 // Like underlyingThroughTranslate, but also accumulates the *constant byte offset* from
