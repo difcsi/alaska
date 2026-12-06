@@ -1222,6 +1222,13 @@ static bool one_blocks_usr2(int e) {
   return found;
 }
 
+// A participant asked the barrier to abort. write(2), not printf: a stopped
+// thread may hold stdout's lock.
+static void say_abort(void) {
+  static const char msg[] = "alaska: barrier aborted: a thread stopped where it cannot join\n";
+  (void)!write(STDERR_FILENO, msg, sizeof(msg) - 1);
+}
+
 bool alaska::barrier::begin(void) {
   // Pseudocode:
   //
@@ -1297,14 +1304,14 @@ bool alaska::barrier::begin(void) {
         signals_sent++;
       } else if (state->join_status == ALASKA_JOIN_REASON_ABORT) {
         success = false;
-        printf("Abort barrier. Could not join all threads for some reason!\n");
+        say_abort();
       }
     });
     bool abort = false;
     if (untracked_signal(epoch, retries, abort)) sent_signal = true;
     if (abort) {
       success = false;
-      printf("Abort barrier. Could not join all threads for some reason!\n");
+      say_abort();
     }
     if (!sent_signal) {
       // Every listed thread has stopped: one it made before it stopped is listed now.
