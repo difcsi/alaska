@@ -623,12 +623,15 @@ add_custom_target(own-libc
   COMMENT "Building and running the own-libc-function test"
 )
 
-# unit: run the compiler unit-test suite via tools/unittest.py
+# unit: run the compiler unit-test suite via tools/unittest.py (it needs the
+# compiler, and LLVM's tools)
+if(ALASKA_ENABLE_COMPILER)
 add_custom_target(unit
   COMMAND ${CMAKE_SOURCE_DIR}/tools/unittest.py --prefix ${CMAKE_INSTALL_PREFIX} --llvm ${LLVM_TOOLS_BINARY_DIR}
   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
   COMMENT "Running compiler unit tests"
 )
+endif()
 
 # docker: build and enter the Docker image
 add_custom_target(docker
