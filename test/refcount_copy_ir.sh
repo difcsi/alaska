@@ -2,8 +2,9 @@
 # refcount_copy_ir.sh <alaska-prefix> <source.c> <workdir>
 #
 # A byte copy is counted before it is made, its ends held past it: in copy() of
-# <source.c>, the source range is inc'd, then the destination's old words dec'd,
-# then the memcpy runs, then both ends' handles are kept live (an empty asm use).
+# <source.c>, the source words landing on the destination are inc'd, then the
+# destination's old words dec'd, then the memcpy runs, then both ends' handles are
+# kept live (an empty asm use).
 # Counting after the copy, from the destination's translation alone, left the
 # destination object free to be reclaimed under the scan.
 set -uo pipefail
@@ -27,7 +28,7 @@ clang -O1 -Xclang -disable-llvm-passes -c -emit-llvm "$SRC" -o "$BC" || exit 1
 
 # The events in copy(), in order: I(nc source), D(ec destination), M(emcpy), K(eep).
 SEQ="$(awk '/^define .*@copy\(/ { f = 1 } f && /^}/ { exit }
-  f && /@alaska_inc_handles_in_range\(/ { printf "I" }
+  f && /@__alaska_inc_copied_handles\(/ { printf "I" }
   f && /@__alaska_dec_handles_in_range\(/ { printf "D" }
   f && /@llvm\.memcpy/ { printf "M" }
   f && /asm sideeffect ""/ { printf "K" }' "${OUT%.bc}.ll")"
@@ -39,7 +40,7 @@ fi
 L="$(awk '/^define .*@copy\(/ { f = 1 } f && /^}/ { exit } f' "${OUT%.bc}.ll")"
 SRCARG="$(grep -o '@llvm\.memcpy[^(]*(ptr [^%]*%[^,]*, ptr [^%]*%[^,]*' <<<"$L" | sed 's/.*, ptr [^%]*//')"
 DSTARG="$(grep -o '@llvm\.memcpy[^(]*(ptr [^%]*%[^,]*' <<<"$L" | sed 's/.*(ptr [^%]*//')"
-if ! grep -q "@alaska_inc_handles_in_range(ptr $SRCARG," <<<"$L" ||
+if ! grep -q "@__alaska_inc_copied_handles(ptr $DSTARG, ptr $SRCARG," <<<"$L" ||
    ! grep -q "@__alaska_dec_handles_in_range(ptr $DSTARG," <<<"$L"; then
   echo "[refcount-copy-ir] FAIL: the inc does not scan the source ($SRCARG) or the dec the destination ($DSTARG)"
   exit 1

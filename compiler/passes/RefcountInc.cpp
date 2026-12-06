@@ -26,10 +26,12 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
   std::vector<std::pair<StoreInst *, Value *>> toInstrument;
   // Byte copies to instrument. A memcpy/memmove of handle-containing memory deposits
   // new heap references that the store barrier never sees, and drops the ones the
-  // destination held. Before the copy, the source range is scanned and each handle
-  // in it inc'd (alaska_inc_handles_in_range), then the destination's old words are
+  // destination held. Before the copy, each handle about to land on the destination
+  // is inc'd (__alaska_inc_copied_handles), then the destination's old words are
   // dec'd (__alaska_dec_handles_in_range); counting the source first keeps a handle
-  // in both ranges (memmove) above zero throughout. Both ends' handles are kept
+  // in both ranges (memmove) above zero throughout. Both scans walk the destination's
+  // 8-byte grid, the words dec-on-free sees, wherever the copy starts (a copy from
+  // offset 4 moves the handle at offset 8). Both ends' handles are kept
   // live past the copy, so a barrier during it finds them on the stack or in
   // registers and frees neither object under the scan or the copy.
   struct Copy {
@@ -194,10 +196,8 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     }
 
     if (!copiesToInstrument.empty()) {
-      // void alaska_inc_handles_in_range(void *src, size_t bytes)
-      auto incRangeType = FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
-      auto incRangeFunc = M->getOrInsertFunction("alaska_inc_handles_in_range", incRangeType);
-      Function *decRangeFunc = getDecRange();
+      Function *incRangeFunc = getGridScan(/*inc=*/true);
+      Function *decRangeFunc = getGridScan(/*inc=*/false);
       auto keepType = FunctionType::get(voidTy, {ptrTy}, false);
       auto keep = InlineAsm::get(keepType, "", "r", /*hasSideEffects=*/true);
 
@@ -217,8 +217,8 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
           src = builder.CreateCall(translate, {src});
           dst = builder.CreateCall(translate, {dst});
         }
-        builder.CreateCall(incRangeFunc, {src, len});
-        builder.CreateCall(decRangeFunc, {dst, len});
+        builder.CreateCall(incRangeFunc, {dst, src, len});
+        builder.CreateCall(decRangeFunc, {dst, dst, len});
         // Keep both ends' handles live past the copy.
         builder.SetInsertPoint(c.inst->getNextNode());
         for (Value *end : {c.dst, c.src}) {
@@ -246,36 +246,47 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     return p;
   }
 
-  // void __alaska_dec_handles_in_range(void *dst, size_t bytes): dec each word of
-  // [dst, dst + bytes) as alaska_inc_handles_in_range incs them (alaska_dec_refcount
-  // ignores what is not a live handle). Defined here, internal to the module: the
-  // runtime has no such entry point. The __alaska name keeps the barrier passes out
-  // of it and leaves it out of line; its alaska_dec_refcount calls inline.
-  Function *getDecRange() {
-    if (auto *f = M->getFunction("__alaska_dec_handles_in_range")) return f;
+  // The copy scans, defined here, internal to the module (the runtime has none that
+  // takes the destination's grid). Both walk the 8-byte-aligned words of [dst, dst +
+  // bytes), those dec-on-free sees:
+  //   void __alaska_inc_copied_handles(void *dst, void *src, size_t bytes)
+  //     incs the source word that will land on each (alaska_inc_refcount);
+  //   void __alaska_dec_handles_in_range(void *dst, void *dst_again, size_t bytes)
+  //     decs each (alaska_dec_refcount).
+  // Both ignore what is not a live handle. A source misaligned against the
+  // destination puts its handles off the grid, where dec-on-free does not see them
+  // either. The __alaska names keep the barrier passes out and the scans out of line;
+  // their alaska_inc/dec_refcount calls inline.
+  Function *getGridScan(bool inc) {
+    const char *name = inc ? "__alaska_inc_copied_handles" : "__alaska_dec_handles_in_range";
+    if (auto *f = M->getFunction(name)) return f;
     auto &ctx = M->getContext();
     auto ptrTy = PointerType::getUnqual(ctx);
     auto i64Ty = Type::getInt64Ty(ctx);
     auto voidTy = Type::getVoidTy(ctx);
-    auto *f = Function::Create(FunctionType::get(voidTy, {ptrTy, i64Ty}, false),
-                               GlobalValue::InternalLinkage, "__alaska_dec_handles_in_range", M);
-    auto decRefcountFunc =
-        M->getOrInsertFunction("alaska_dec_refcount", FunctionType::get(voidTy, {ptrTy}, false));
+    auto *f = Function::Create(FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false),
+                               GlobalValue::InternalLinkage, name, M);
+    auto barrier = M->getOrInsertFunction(inc ? "alaska_inc_refcount" : "alaska_dec_refcount",
+                                          FunctionType::get(voidTy, {ptrTy}, false));
     auto *entry = BasicBlock::Create(ctx, "entry", f);
     auto *loop = BasicBlock::Create(ctx, "loop", f);
     auto *exit = BasicBlock::Create(ctx, "exit", f);
     IRBuilder<> b(entry);
-    Value *base = f->getArg(0);
-    Value *words = b.CreateLShr(f->getArg(1), 3);
-    b.CreateCondBr(b.CreateICmpEQ(words, b.getInt64(0)), exit, loop);
+    Value *dst = b.CreatePtrToInt(f->getArg(0), i64Ty);
+    Value *first = b.CreateAnd(b.CreateAdd(dst, b.getInt64(7)), b.getInt64(~7ULL));
+    Value *last = b.CreateAnd(b.CreateAdd(dst, f->getArg(2)), b.getInt64(~7ULL));
+    // The source word landing on `first`: src + (first - dst).
+    Value *base = b.CreateGEP(b.getInt8Ty(), f->getArg(1), b.CreateSub(first, dst));
+    b.CreateCondBr(b.CreateICmpULT(first, last), loop, exit);
     b.SetInsertPoint(loop);
     auto *i = b.CreatePHI(i64Ty, 2);
     i->addIncoming(b.getInt64(0), entry);
     Value *slot = b.CreateGEP(ptrTy, base, i);
-    b.CreateCall(decRefcountFunc, {b.CreateAlignedLoad(ptrTy, slot, Align(1))});
+    b.CreateCall(barrier, {b.CreateAlignedLoad(ptrTy, slot, Align(1))});
     Value *next = b.CreateAdd(i, b.getInt64(1));
     i->addIncoming(next, loop);
-    b.CreateCondBr(b.CreateICmpULT(next, words), loop, exit);
+    Value *at = b.CreateAdd(first, b.CreateShl(next, 3));
+    b.CreateCondBr(b.CreateICmpULT(at, last), loop, exit);
     b.SetInsertPoint(exit);
     b.CreateRetVoid();
     return f;
