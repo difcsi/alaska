@@ -2,16 +2,6 @@
   "version": 3,
   "configurePresets": [
     {
-      "name": "default",
-      "displayName": "Default (local clang)",
-      "binaryDir": "${sourceDir}/build",
-      "cacheVariables": {
-        "CMAKE_C_COMPILER": "${sourceDir}/local/bin/clang",
-        "CMAKE_CXX_COMPILER": "${sourceDir}/local/bin/clang++",
-        "LLVM_DIR": "${sourceDir}/local/lib/cmake/llvm"
-      }
-    },
-    {
       "name": "base-llvm",
       "hidden": true,
       "cacheVariables": {
@@ -111,10 +101,6 @@
     }
   ],
   "buildPresets": [
-    {
-      "name": "default",
-      "configurePreset": "default"
-    },
     {
       "name": "noservice",
       "configurePreset": "noservice"
