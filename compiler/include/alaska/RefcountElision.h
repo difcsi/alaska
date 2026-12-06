@@ -9,11 +9,83 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Function.h>
+#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Intrinsics.h>
 
 namespace alaska {
+
+// Can a store of type `t` put a handle into memory? A pointer, and an integer or a
+// vector of integers or pointers of 64 bits or more: InstCombine copies a pointer-sized
+// struct as an i64, the vectorisers copy pointers as <N x ptr> or <N x i64>, and code
+// keeps handles in uintptr_t. An aggregate holds any of these. Floating point does not
+// carry handles.
+inline bool typeMayHoldHandle(llvm::Type *t) {
+  using namespace llvm;
+  if (t->isPointerTy()) return true;
+  if (auto *it = dyn_cast<IntegerType>(t)) return it->getBitWidth() >= 64;
+  if (auto *vt = dyn_cast<FixedVectorType>(t)) {
+    Type *e = vt->getElementType();
+    if (e->isPointerTy()) return true;
+    return e->isIntegerTy() && e->getIntegerBitWidth() * vt->getNumElements() >= 64;
+  }
+  if (auto *st = dyn_cast<StructType>(t)) {
+    for (Type *e : st->elements())
+      if (typeMayHoldHandle(e)) return true;
+    return false;
+  }
+  if (auto *at = dyn_cast<ArrayType>(t)) return typeMayHoldHandle(at->getElementType());
+  return false;
+}
+
+// The 64-bit words of `v` (a typeMayHoldHandle value) that can be handles, as pointers,
+// in a fixed order: the barriers decompose a store's new value and the slot's old value
+// alike, word for word. An integer word goes through inttoptr; `neverHandle` says its
+// sign (handle) bit is provably clear, so it cannot be a live handle.
+struct HandleWord {
+  llvm::Value *word;
+  bool neverHandle;
+};
+
+inline void handleWords(llvm::IRBuilder<> &b, llvm::Value *v, const llvm::DataLayout &DL,
+                        llvm::SmallVectorImpl<HandleWord> &out) {
+  using namespace llvm;
+  Type *t = v->getType();
+  Type *i64 = b.getInt64Ty();
+  Type *ptr = PointerType::getUnqual(b.getContext());
+  auto intWord = [&](Value *w) {
+    KnownBits kb = computeKnownBits(w, DL);
+    out.push_back({b.CreateIntToPtr(w, ptr), kb.isNonNegative()});
+  };
+  if (t->isPointerTy()) {
+    out.push_back({v, false});
+  } else if (auto *it = dyn_cast<IntegerType>(t)) {
+    unsigned n = it->getBitWidth() / 64;
+    for (unsigned k = 0; k < n; k++) {
+      Value *w = k ? b.CreateLShr(v, k * 64) : v;
+      intWord(it->getBitWidth() == 64 ? w : b.CreateTrunc(w, i64));
+    }
+  } else if (auto *vt = dyn_cast<FixedVectorType>(t)) {
+    unsigned lanes = vt->getNumElements();
+    if (vt->getElementType()->isPointerTy()) {
+      for (unsigned k = 0; k < lanes; k++) out.push_back({b.CreateExtractElement(v, k), false});
+      return;
+    }
+    unsigned bits = vt->getElementType()->getIntegerBitWidth() * lanes;
+    if (bits % 64) return handleWords(b, b.CreateBitCast(v, b.getIntNTy(bits)), DL, out);
+    Value *w = b.CreateBitCast(v, FixedVectorType::get(i64, bits / 64));
+    for (unsigned k = 0; k < bits / 64; k++) intWord(b.CreateExtractElement(w, k));
+  } else if (auto *st = dyn_cast<StructType>(t)) {
+    for (unsigned k = 0; k < st->getNumElements(); k++)
+      if (typeMayHoldHandle(st->getElementType(k)))
+        handleWords(b, b.CreateExtractValue(v, k), DL, out);
+  } else if (auto *at = dyn_cast<ArrayType>(t)) {
+    if (typeMayHoldHandle(at->getElementType()))
+      for (unsigned k = 0; k < at->getNumElements(); k++)
+        handleWords(b, b.CreateExtractValue(v, k), DL, out);
+  }
+}
 
 // Metadata kind attached by RefcountInc to a store whose INCREMENT barrier it elided
 // as a redundant self-copy (Tier 2). RefcountDec elides the matching DECREMENT barrier

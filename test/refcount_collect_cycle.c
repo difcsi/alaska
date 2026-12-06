@@ -65,22 +65,16 @@ __attribute__((noinline)) static void build_garbage_cycle(void) {
   }
 
   // Physically link the two objects in their backing memory: a's first word holds
-  // handle b, and b's first word holds handle a. We write through the *translated*
-  // backing as plain integers so the compiler's store-barrier pass does not also
-  // adjust refcounts here -- we account for every edge explicitly below, exactly
-  // like the runtime's own HeapGarbageCycleIsCollected unit test, which keeps the
-  // test deterministic no matter what the refcount compiler pass does. The bit
-  // pattern is identical either way, so the collector's conservative object scan
-  // (visit_children) still decodes each word back into the handle it points at.
+  // handle b, and b's first word holds handle a. The stores are integer stores into
+  // the heap, which the compiler's store barrier counts as it does pointer stores
+  // (a handle in a uintptr_t is still a reference): now a.rc == b.rc == 1, and each
+  // is kept alive solely by the other: a textbook garbage cycle. The collector's
+  // conservative object scan (visit_children) decodes each word back into the handle
+  // it points at.
   volatile uintptr_t *ba = (volatile uintptr_t *)alaska_translate(a);
   volatile uintptr_t *bb = (volatile uintptr_t *)alaska_translate(b);
   ba[0] = (uintptr_t)b;  // a -> b
   bb[0] = (uintptr_t)a;  // b -> a
-
-  // Account for the two internal edges. Now a.rc == b.rc == 1, and each is kept
-  // alive solely by the other: a textbook garbage cycle.
-  alaska_inc_refcount(b);  // b is referenced by a
-  alaska_inc_refcount(a);  // a is referenced by b
 
   // Model an external root that briefly pointed at each node and was then dropped.
   // A decrement to a *non-zero* count is the only event that buffers a handle as a

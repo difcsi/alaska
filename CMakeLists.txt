@@ -623,6 +623,17 @@ add_custom_target(own-libc
   COMMENT "Building and running the own-libc-function test"
 )
 
+# refcount-copy: handle copies the optimizer turns into integer stores (InstCombine's
+# i64 struct copies, uintptr_t) and vector stores (the loop and SLP vectorisers) are
+# counted: exact refcounts, and the copied-to slots alone keep the children alive.
+add_custom_target(refcount-copy
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_int_copy.c -o ${CMAKE_BINARY_DIR}/refcount_int_copy
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_int_copy
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_vector_copy.c -o ${CMAKE_BINARY_DIR}/refcount_vector_copy
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_vector_copy
+  COMMENT "Building and running the integer and vector handle-copy tests"
+)
+
 # unit: run the compiler unit-test suite via tools/unittest.py (it needs the
 # compiler, and LLVM's tools)
 if(ALASKA_ENABLE_COMPILER)
