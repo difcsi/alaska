@@ -141,6 +141,7 @@ static void patchNop(void) {
   }
 }
 
+static void join_init(void);
 static void setup_signal_handlers(void);
 static void clear_pending_signals(void);
 
@@ -150,7 +151,7 @@ enum class JoinReason { Signal, Safepoint };
 
 
 #define ALASKA_THREAD_TRACK_STATE_T AlaskaThreadState
-#define ALASKA_THREAD_TRACK_INIT setup_signal_handlers();
+#define ALASKA_THREAD_TRACK_INIT join_init();
 #include <alaska/thread_tracking.in.hpp>
 
 
@@ -869,9 +870,9 @@ static void alaska_barrier_signal_handler_impl(int sig, siginfo_t* info, void* p
 
 // Record this thread's stack top (highest address) once, at join, so the barrier
 // can conservatively scan an in-systrap thread (see get_conservative_handles).
-// Safe to call from the initial (non-signal) join; guarded so the repeated calls
-// via clear_pending_signals (which run inside the signal handler) are no-ops and
-// never do the /proc-reading pthread_getattr_np from signal context.
+// Never from the signal handler: pthread_getattr_np allocates, and reads /proc
+// through stdio for the main thread. (The handler's clear_pending_signals used to
+// call it again whenever it had failed at join.)
 static void record_stack_top(void) {
   if (alaska::thread_tracking::my_state.stack_top) return;
   pthread_attr_t attr;
@@ -896,9 +897,14 @@ static void sigaction_or_die(int sig, const struct sigaction* sa) {
   abort();
 }
 
-static void setup_signal_handlers(void) {
+// A thread joins: its stack top, and the barrier's handlers.
+static void join_init(void) {
   record_stack_top();
+  setup_signal_handlers();
+}
 
+// Async-signal-safe: the handler calls it.
+static void setup_signal_handlers(void) {
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
 
