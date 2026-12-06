@@ -83,3 +83,43 @@ jobs:
 
       - name: Run GCC Tests
         run: cmake --build --preset $PRESET --target unit
+
+  # The other presets the products ship as (pycallocs' default is anchorage), and
+  # the deferred-increment runtime: each built and installed, its unit tests and
+  # sanity run, and on -defer the refcount programs too.
+  presets:
+    needs: runtime
+    runs-on: [self-hosted, alaska]
+    container: localhost:5000/alaska-ci:2
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [noservice, anchorage, refcount-gc-anchorage-defer]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Toolchain
+        run: |
+          mkdir -p opt
+          ln -sfn /opt/alaska-opt/llvm opt/llvm; ln -sfn /opt/alaska-opt/gllvm opt/gllvm
+          echo "$PWD/opt/llvm/bin" >> "$GITHUB_PATH"; echo "$PWD/opt/gllvm/bin" >> "$GITHUB_PATH"
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }} -DALASKA_ENABLE_TESTING=ON
+
+      - name: Compile
+        run: cmake --build --preset ${{ matrix.preset }} --target install -j $(nproc)
+
+      - name: Run Tests
+        run: ctest --test-dir build/${{ matrix.preset }}/runtime --output-on-failure --no-tests=error -j $(nproc)
+
+      - name: Run Sanity
+        run: cmake --build --preset ${{ matrix.preset }} --target sanity
+
+      - name: Run Refcount Programs
+        if: matrix.preset == 'refcount-gc-anchorage-defer'
+        run: >
+          cmake --build --preset ${{ matrix.preset }} --target
+          refcount-collect refcount-collect-mt refcount-collect-cycle refcount-reclaim-reuse
+          refcount-elision refcount-huge-children
