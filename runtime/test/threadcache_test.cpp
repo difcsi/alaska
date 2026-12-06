@@ -128,6 +128,21 @@ TEST_F(ThreadCacheTest, HallocHuge) {
 }
 
 
+// A size no object can have fails, as malloc's does; it is not handed out as the
+// page-sized object its wrapped mapping size would give. A failed hrealloc leaves
+// the old object as it was.
+TEST_F(ThreadCacheTest, SizeThatWrapsFails) {
+  void *h = t1->halloc(16);
+  ASSERT_NE(h, nullptr);
+  memset(alaska::Mapping::from_handle_safe(h)->get_pointer(), 0x5a, 16);
+  for (size_t i = 0; i < 8; i++) {
+    size_t size = SIZE_MAX - i * 512;
+    EXPECT_EQ(t1->halloc(size), nullptr) << "halloc(SIZE_MAX - " << i * 512 << ")";
+    EXPECT_EQ(t1->hrealloc(h, size), nullptr) << "hrealloc(h, SIZE_MAX - " << i * 512 << ")";
+  }
+  ASSERT_NE(alaska::Mapping::from_handle_safe(h), nullptr);
+  EXPECT_EQ(((unsigned char *)alaska::Mapping::from_handle_safe(h)->get_pointer())[15], 0x5a);
+}
 
 // A few tests that validate that threadcache hrealloc works correctly and produces objects of the
 // right size

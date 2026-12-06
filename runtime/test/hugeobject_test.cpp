@@ -31,6 +31,13 @@ TEST_F(HugeObjectTest, AllocateAndDeallocate) {
   ASSERT_TRUE(true);
 }
 
+// A size whose mapping (header, reserve, rounding to a page) would wrap fails;
+// it does not get the small mapping the wrapped size asks for.
+TEST_F(HugeObjectTest, SizeThatWrapsFails) {
+  for (size_t i = 0; i < 8; i++)
+    EXPECT_EQ(allocator.allocate(SIZE_MAX - i * 512), nullptr) << "SIZE_MAX - " << i * 512;
+}
+
 TEST_F(HugeObjectTest, AllocateZeroSize) {
   // Allocate a zero-sized object
   void* ptr = allocator.allocate(0);
