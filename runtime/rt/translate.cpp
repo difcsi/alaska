@@ -42,25 +42,33 @@ extern int __LLVM_StackMaps __attribute__((weak));
 
 
 // Pin/unpin a handle so the relocating GC will not move its backing object.
-// `set_pinned` is consulted by the barrier (see rt/barrier.cpp). Both are
-// no-ops on non-handles (from_handle_safe returns null), so callers may pass an
-// arbitrary pointer. Exposed as C symbols so header-only consumers can bind
-// them weakly (see stackscan handle_query.h: ss_pin/ss_unpin).
+// Compaction and the reclaim read the pin (see rt/barrier.cpp, rt/refcount.cpp).
+// All of these are no-ops on anything but a live handle (null, a raw pointer, a
+// word with bit 63 set that names no allocated slot, a freed handle), so callers
+// may pass an arbitrary word, as a conservative scan finds them. Exposed as C
+// symbols so header-only consumers can bind them weakly (see stackscan
+// handle_query.h: ss_pin/ss_unpin).
+static ALASKA_INLINE alaska::Mapping *pin_live_mapping(void *ptr) {
+  if (!alaska::Mapping::could_be_aligned_handle(ptr)) return nullptr;
+  auto *m = alaska::Mapping::from_handle(ptr);
+  return alaska::Runtime::get().handle_table.is_live_handle(m) ? m : nullptr;
+}
+
 extern "C" void alaska_pin(void *ptr) {
-  auto *m = alaska::Mapping::from_handle_safe(ptr);
+  auto *m = pin_live_mapping(ptr);
   if (m == nullptr) return;
   m->set_pinned(true);
 }
 
 extern "C" void alaska_unpin(void *ptr) {
-  auto *m = alaska::Mapping::from_handle_safe(ptr);
+  auto *m = pin_live_mapping(ptr);
   if (m == nullptr) return;
   m->set_pinned(false);
 }
 
 // Query whether a handle is currently pinned. Returns 0 on non-handles.
 extern "C" int alaska_is_pinned(void *ptr) {
-  auto *m = alaska::Mapping::from_handle_safe(ptr);
+  auto *m = pin_live_mapping(ptr);
   if (m == nullptr) return 0;
   return m->is_pinned() ? 1 : 0;
 }

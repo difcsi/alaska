@@ -540,12 +540,10 @@ void alaska_inc_handles_in_range(void *base, size_t bytes) {
 unsigned long alaska_get_refcount(void *ptr) {
   if (ptr == nullptr) return 0;
   
-  // Check if this is actually a handle
-  auto mapping = alaska::Mapping::from_handle_safe(ptr);
-  if (mapping == nullptr) {
-    // Not a handle, return 0
-    return 0;
-  }
+  // Only a live handle has a count: not a garbage word with bit 63 set.
+  if (!alaska::Mapping::could_be_aligned_handle(ptr)) return 0;
+  auto mapping = alaska::Mapping::from_handle(ptr);
+  if (!alaska::Runtime::get().handle_table.is_live_handle(mapping)) return 0;
   
   apply_own_increments();
   // Get and return the refcount using the mapping's method

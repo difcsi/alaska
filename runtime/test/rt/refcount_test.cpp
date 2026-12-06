@@ -49,7 +49,9 @@ TEST(Refcount, IncDecOnHandle) {
 
 TEST(Refcount, NonHandlesAreIgnored) {
   int on_stack; void *raw = alaska_halloc(8192);             // raw: >= 4 KB
-  for (void *p : {(void *)nullptr, (void *)&on_stack, raw}) {
+  // A word with bit 63 set that names no handle: misaligned, and far past the table.
+  void *garbage[] = {(void *)0x8000000000000001ul, (void *)0xbffffffffffffff8ul};
+  for (void *p : {(void *)nullptr, (void *)&on_stack, raw, garbage[0], garbage[1]}) {
     alaska_inc_refcount(p); alaska_dec_refcount(p);
     EXPECT_EQ(alaska_get_refcount(p), 0ul);
     alaska_pin(p); alaska_unpin(p); EXPECT_EQ(alaska_is_pinned(p), 0);
