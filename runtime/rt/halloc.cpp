@@ -295,6 +295,14 @@ void alaska_program_free(void *ptr) {
   if (m != nullptr && counted(m)) {
 #if ALASKA_ENABLE_CYCLE_COLLECTION
     alaska::Runtime::get().cycle_collector.register_candidate(m);
+#else
+    // No GC to free it once the references go: it is kept for good. Said once.
+    static int said = 0;
+    if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+      fprintf(stderr,
+          "alaska: this runtime counts references but collects nothing, so under liballocs a "
+          "handle the program frees while it is still referenced is kept for good (memory "
+          "grows). Fix: use a runtime with cycle collection (refcount-gc-anchorage).\n");
 #endif
     return;
   }
