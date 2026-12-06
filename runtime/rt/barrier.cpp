@@ -590,21 +590,26 @@ static int g_nregistered = 0;
 // How far a registered thread's stack ends above its thread pointer (join_init).
 static uintptr_t g_tcb_delta = 0;
 
-// The top of a stack, from its stack pointer, its thread pointer, and [lo, hi), the
-// mapping that holds the stack pointer (from /proc/self/maps, kept while the thread
-// pointer is the same and the stack pointer stays inside). The kernel merges a
-// stack's mapping with a mapping above it of the same kind (the oldest thread's
-// ran into the runtime's tables, whose every handle then looked held): where the
-// thread pointer lies above the stack pointer in that mapping, it is glibc's
-// struct pthread at the top of the stack block, which ends at the page boundary
-// past it -- or as far past it as a registered thread's did, if further. Else (the
-// main thread, a thread clone made) the mapping's end.
-static uintptr_t stack_top_of(uintptr_t sp, uintptr_t tp, uintptr_t lo, uintptr_t hi) {
-  if (tp <= sp || tp >= hi) return hi;
+// The top of a stack, from its stack pointer, its thread pointer, and `hi`, the end
+// of the mapping that holds the stack pointer (from /proc/self/maps, kept while the
+// thread pointer is the same and the stack pointer stays inside). Where the thread
+// pointer lies a stack's length above the stack pointer, it is glibc's struct
+// pthread at the top of the stack block, which ends at the page boundary past it
+// -- or as far past it as a registered thread's did, if further. Not the mapping's
+// end: the kernel merges a stack's mapping with one above it of the same kind (the
+// oldest thread's ran into the runtime's tables, whose every handle then looked
+// held), and splits it where part of it is mprotect'ed or mlock'ed. Else (the main
+// thread, a thread clone made without CLONE_SETTLS, whose thread pointer is its
+// maker's) the mapping's end.
+static uintptr_t stack_top_of(uintptr_t sp, uintptr_t tp, uintptr_t hi) {
+  if (tp <= sp || tp - sp > kMaxStackScan) return hi;
   uintptr_t delta = __atomic_load_n(&g_tcb_delta, __ATOMIC_RELAXED);
-  uintptr_t top = (tp + (delta ? delta : 1) + 4095) & ~(uintptr_t)4095;
-  return top < hi ? top : hi;
+  return (tp + (delta ? delta : 1) + 4095) & ~(uintptr_t)4095;
 }
+
+// Is [lo, hi) readable memory, by /proc/self/maps? (For a scan without
+// process_vm_readv, which would fault where it is not.)
+static bool readable(uintptr_t lo, uintptr_t hi);
 
 size_t alaska::barrier::untracked_slots(void) {
   return __atomic_load_n(&g_untracked_hi, __ATOMIC_ACQUIRE);
@@ -873,6 +878,14 @@ static bool for_each_mapping(Fn fn) {
   return true;
 }
 
+static bool readable(uintptr_t lo, uintptr_t hi) {
+  uintptr_t at = lo;  // readable up to here; the mappings come in order
+  for_each_mapping([&](uintptr_t a, uintptr_t b) {
+    if (a <= at && at < b) at = b;
+  });
+  return at >= hi;
+}
+
 // Does process_vm_readv work here? Not under a seccomp policy that forbids it:
 // then each barrier reads the maps again, and scans with the world stopped.
 static bool vm_readv_ok(void) {
@@ -893,8 +906,9 @@ static bool vm_readv_ok(void) {
 
 // Scan [lo, hi) of a stack through process_vm_readv, a page per iovec: where the
 // memory is not mapped as it was when the bounds were found, the read stops short
-// (at the end of the readable memory above lo) instead of faulting.
-static void scan_foreign(uintptr_t lo, uintptr_t hi, bool present, bool hold) {
+// (at the end of the readable memory above lo) instead of faulting. False then:
+// the rest of the stack was not scanned.
+static bool scan_foreign(uintptr_t lo, uintptr_t hi, bool present, bool hold) {
   static constexpr size_t kPage = 4096, kVecs = 16;
   static void* buf[kPage * kVecs / sizeof(void*)];
   // This thread's tid, not the pid: a main thread that called pthread_exit is a
@@ -912,11 +926,12 @@ static void scan_foreign(uintptr_t lo, uintptr_t hi, bool present, bool hold) {
       a = b;
     }
     ssize_t got = process_vm_readv(pid, &local, 1, remote, nv, 0);
-    if (got <= 0) return;
+    if (got <= 0) return false;
     scan_range(buf, (char*)buf + (got & ~(ssize_t)(sizeof(void*) - 1)), present, hold);
-    if ((size_t)got < local.iov_len) return;
+    if ((size_t)got < local.iov_len) return false;
     lo += got;
   }
+  return true;
 }
 
 // With the world stopped: scan the stack and registers of each thread barrier `e`
@@ -953,7 +968,7 @@ static void untracked_scan(int e) {
     if (u->tid == 0 || u->epoch != e || u->gone) continue;
     if (__atomic_load_n(&u->st.joined_epoch, __ATOMIC_ACQUIRE) != e) continue;
     const char* why = nullptr;
-    uintptr_t top = u->hi ? stack_top_of(u->sp, u->self, u->lo, u->hi) : 0;
+    uintptr_t top = u->hi ? stack_top_of(u->sp, u->self, u->hi) : 0;
     if (top == 0)
       why = "its stack pointer is in no mapping of /proc/self/maps";
     else if (top - u->sp > kMaxStackScan)
@@ -964,12 +979,22 @@ static void untracked_scan(int e) {
       continue;
     }
     uintptr_t lo = u->sp - kRedZone < u->lo ? u->lo : u->sp - kRedZone;
-    if (vm)
-      scan_foreign(lo, top, present, hold);
-    else
-      scan_range((void*)lo, (void*)top, present, hold);
     for (int r = 0; r < kRegs; r++)
       scan_word((void*)u->regs[r], present, hold);
+    bool whole;
+    if (vm) {
+      whole = scan_foreign(lo, top, present, hold);
+    } else {
+      whole = readable(lo, top);
+      if (whole) scan_range((void*)lo, (void*)top, present, hold);
+    }
+    if (!whole) {
+      // Part of it cannot be read (unmapped or mprotect'ed since its mapping was
+      // found): the rest was not scanned. Next time, find its mapping again.
+      u->lo = u->hi = 0;
+      if (present) present_scan_cannot(u->tid, "part of its stack could not be read");
+      if (hold) holds_cannot(u->tid, "part of its stack could not be read");
+    }
   }
 }
 
@@ -979,11 +1004,10 @@ static bool scan_own_untracked(void* sp_lo, bool present, bool hold) {
   uintptr_t sp = (uintptr_t)sp_lo, top = 0;
   if (!vm_readv_ok()) return false;
   for_each_mapping([&](uintptr_t lo, uintptr_t hi) {
-    if (sp >= lo && sp < hi) top = stack_top_of(sp, (uintptr_t)pthread_self(), lo, hi);
+    if (sp >= lo && sp < hi) top = stack_top_of(sp, (uintptr_t)pthread_self(), hi);
   });
   if (top == 0 || top - sp > kMaxStackScan) return false;
-  scan_foreign(sp, top, present, hold);
-  return true;
+  return scan_foreign(sp, top, present, hold);
 }
 
 // The threads cannot be listed: those not made through alaska's pthread_create

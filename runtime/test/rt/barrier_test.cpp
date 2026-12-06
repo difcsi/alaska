@@ -15,6 +15,7 @@
 #include <thread>
 #include <sys/syscall.h>
 #include <dirent.h>
+#include <sys/mman.h>
 #include "libc_thread.hpp"
 
 // The stop-the-world itself, as the refcount runtime's barriers drive it.
@@ -139,6 +140,37 @@ TEST(Barrier, AnUntrackedThreadThatNeverStopsFailsTheBarrierCleanly) {
   err = testing::internal::GetCapturedStderr();
   EXPECT_EQ(err.find("alaska_refcount_reclaim did nothing"), std::string::npos) << err;
   step = 4;
+  t.join();
+}
+
+// An untracked thread's stack that cannot all be read (here a page of its frame
+// is made unreadable): the scan does not stop short silently; the GC and
+// compaction do nothing, and say why.
+TEST(Barrier, AnUntrackedStackThatCannotBeReadStopsTheGC) {
+  std::atomic<int> step{0};
+  std::atomic<long> tid{0};
+  testing::internal::CaptureStderr();
+  LibcThread t([&] {
+    tid = syscall(SYS_gettid);
+    alignas(4096) volatile char frame[3 * 4096];
+    frame[0] = 1;
+    char *page = (char *)(((uintptr_t)frame + 4095) & ~(uintptr_t)4095);
+    if (mprotect(page, 4096, PROT_NONE) != 0) step = -1;
+    if (step == 0) step = 1;
+    while (step == 1) sched_yield();
+    mprotect(page, 4096, PROT_READ | PROT_WRITE);
+    step = 3;
+  });
+  ASSERT_TRUE(t.ok());
+  while (step == 0) sched_yield();
+  ASSERT_EQ(step.load(), 1);
+  alaska_refcount_reclaim();
+  std::string err = testing::internal::GetCapturedStderr();
+  std::string said = "thread " + std::to_string(tid.load()) +
+                     " has no known stack top (part of its stack could not be read)";
+  EXPECT_NE(err.find(said), std::string::npos) << err;
+  step = 2;
+  while (step != 3) sched_yield();
   t.join();
 }
 
