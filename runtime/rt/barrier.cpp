@@ -775,7 +775,7 @@ static Untracked* untracked_claim(long tid, int e) {
 // Barrier `e` takes part with every thread of the process that is neither
 // registered nor this one. Its first listing also lets go of the slots of threads
 // that have left the process. Returns how many threads it added, -1 if the threads
-// cannot be listed, -2 if they do not fit.
+// cannot be listed, -2 if they do not fit, -3 if /proc is another pid namespace's.
 static int untracked_discover(int e, bool first) {
   if (first) {
     g_nregistered = 0;
@@ -787,6 +787,11 @@ static int untracked_discover(int e, bool first) {
   int n = list_tasks();
   if (n < 0) return n;
   long me = syscall(SYS_gettid);
+  // A /proc of another pid namespace (unshare -p without a /proc of its own) lists
+  // tids that tgkill and gettid do not know: then this thread is not among them.
+  bool mine = false;
+  for (int i = 0; i < n && !mine; i++) mine = g_tasks[i] == me;
+  if (!mine) return -3;
   int added = 0;
   for (int i = 0; i < n; i++) {
     long tid = g_tasks[i];
@@ -1044,14 +1049,20 @@ static void untracked_cannot(int why) {
 #if ALASKA_ENABLE_REFCOUNT
   __atomic_store_n(&g_present_incomplete, 1, __ATOMIC_RELEASE);
 #endif
-  static int said[2];  // once per cause
-  if (__atomic_exchange_n(&said[why == -1], 1, __ATOMIC_RELAXED)) return;
+  static int said[3];  // once per cause
+  if (__atomic_exchange_n(&said[-why - 1], 1, __ATOMIC_RELAXED)) return;
   char msg[300];
   int n = why == -1
               ? snprintf(msg, sizeof(msg),
                     "alaska: /proc/self/task cannot be read, so threads not made through "
                     "alaska's pthread_create are not stopped by a barrier: the GC and "
                     "compaction do nothing (mount /proc)\n")
+          : why == -3
+              ? snprintf(msg, sizeof(msg),
+                    "alaska: /proc does not describe this process's threads (another pid "
+                    "namespace?), so threads not made through alaska's pthread_create are "
+                    "not stopped by a barrier: the GC and compaction do nothing (mount a "
+                    "/proc of this pid namespace)\n")
               : snprintf(msg, sizeof(msg),
                     "alaska: too many threads for a barrier (over %d not made through "
                     "alaska's pthread_create, or over %d in all): barriers fail (raise "
@@ -1324,7 +1335,7 @@ bool alaska::barrier::begin(void) {
     bool relisted = false;
     if (!sent_signal) {
       // Every listed thread has stopped: one it made before it stopped is listed now.
-      int more = listed == -1 ? 0 : untracked_discover(epoch, false);
+      int more = listed == -1 || listed == -3 ? 0 : untracked_discover(epoch, false);
       if (more < 0) untracked_cannot(more);
       if (more == -2) success = false;
       if (more <= 0) break;

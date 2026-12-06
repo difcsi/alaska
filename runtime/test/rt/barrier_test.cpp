@@ -180,6 +180,36 @@ TEST(Barrier, AnUntrackedStackThatCannotBeReadStopsTheGC) {
       << err;
 }
 
+// Under a /proc of another pid namespace (unshare -p without a /proc of its own),
+// /proc/self/task lists tids that tgkill does not know. The barrier must not take
+// them for threads that keep leaving (it went on listing them for ever, holding
+// its locks): the GC and compaction do nothing, and it says why. The test runs
+// itself in such a namespace, with ALASKA_TEST_PIDNS_CHILD set.
+TEST(Barrier, AProcOfAnotherPidNamespaceStopsTheGC) {
+  if (getenv("ALASKA_TEST_PIDNS_CHILD")) {
+    for (int i = 0; i < 3; i++) alaska_refcount_reclaim();
+    fprintf(stderr, "child done\n");
+    return;
+  }
+  if (system("unshare -Urpf true >/dev/null 2>&1") != 0) {
+    GTEST_SKIP() << "no unprivileged pid namespaces here";
+  }
+  char self[4096];
+  ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
+  ASSERT_GT(n, 0);
+  self[n] = '\0';
+  std::string cmd = std::string("ALASKA_TEST_PIDNS_CHILD=1 timeout -s KILL 60 unshare -Urpf '") + self +
+                    "' --gtest_filter=Barrier.AProcOfAnotherPidNamespaceStopsTheGC 2>&1";
+  FILE *p = popen(cmd.c_str(), "r");
+  ASSERT_NE(p, nullptr);
+  std::string out;
+  char buf[512];
+  while (fgets(buf, sizeof(buf), p)) out += buf;
+  EXPECT_EQ(pclose(p), 0) << out;
+  EXPECT_NE(out.find("child done"), std::string::npos) << out;
+  EXPECT_NE(out.find("another pid namespace"), std::string::npos) << out;
+}
+
 // Untracked threads that a barrier saw come and go, by returning or by
 // pthread_exit: each is forgotten once gone, its slot taken by the next, and the
 // barriers after it run. (Without the registry it fails for want of the symbol.)
