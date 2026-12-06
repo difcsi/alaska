@@ -296,20 +296,20 @@ void alaska_program_free(void *ptr) {
     return;
   }
 #endif
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+  // Not the GC's any more: freed below, or another policy holds it and its last
+  // detach frees it. Forgotten first: once released, that detach may free it on
+  // another thread and the slot be someone else's.
+  if (m != nullptr) {
+    alaska::Runtime::get().cycle_collector.forget(m);
+    alaska_nullcount_forget(ptr);
+  }
+#endif
   // `ptr` stays in a register or on the stack throughout (ALASKA_KEEP_HANDLE_ALIVE
   // below): a barrier meanwhile finds it present, so its reclaim does not free
   // the handle under us and compaction does not move the insert liballocs updates.
   int r = __liballocs_alaska_release(base, ALASKA_REL_PROGRAM);
-  if (r < 0) {
-    hfree_unnotified(ptr);  // liballocs has forgotten it
-  } else if (r == 0 && m != nullptr) {
-#if ALASKA_ENABLE_CYCLE_COLLECTION
-    // Another policy holds it, and its last detach frees it: it is not the GC's
-    // any more.
-    alaska::Runtime::get().cycle_collector.forget(m);
-    alaska_nullcount_forget(ptr);
-#endif
-  }
+  if (r < 0) hfree_unnotified(ptr);  // liballocs has forgotten it
   ALASKA_KEEP_HANDLE_ALIVE(ptr);
 }
 

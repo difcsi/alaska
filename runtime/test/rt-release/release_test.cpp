@@ -57,6 +57,10 @@ static std::atomic<int> g_frees{0};     // alaska_liballocs_free calls that free
 static std::atomic<int> g_notified{0};  // __liballocs_notify_alaska_free calls
 static std::atomic<unsigned long> g_last_how{0};
 static std::atomic<int> g_released{0};  // __liballocs_alaska_release calls
+// The program's releases (on a mutator) note whether the handle was still on the
+// zero-refcount set when liballocs was asked.
+static std::atomic<int> g_on_set_at_release{0};
+static bool nullcount_has(void *h);
 
 extern "C" void __liballocs_notify_alaska_alloc(void *base, unsigned long) {
   entry(base, true)->mask = kA;
@@ -76,6 +80,10 @@ static int hand_over(Entry *e, void *base, unsigned long how) {
 
 extern "C" int __liballocs_alaska_release(void *base, unsigned long how) {
   g_released++;
+  if (how & ALASKA_REL_PROGRAM) {
+    void *h = alaska_handle_for(base);
+    if (h != nullptr && nullcount_has(h)) g_on_set_at_release++;
+  }
   Entry *e = entry(base, false);
   if (e == nullptr) return -1;
   if (how & ALASKA_REL_IF_LAST) {
@@ -102,6 +110,22 @@ static unsigned mask(void *base) { return entry(base, false)->mask.load(); }
 
 static char *base_of(void *p) { return (char *)alaska_translate(p); }
 
+static bool nullcount_has(void *h) {
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+  size_t n = alaska_nullcount_snapshot(nullptr, 0);
+  void **all = (void **)calloc(n + 1, sizeof(void *));
+  n = alaska_nullcount_snapshot(all, n + 1);
+  bool found = false;
+  for (size_t i = 0; i < n; i++)
+    if (all[i] == h) found = true;
+  free(all);
+  return found;
+#else
+  (void)h;
+  return false;
+#endif
+}
+
 // A refcount build queues the program's frees; a barrier drains the queues.
 static void drain(void) {
 #if ALASKA_ENABLE_REFCOUNT
@@ -115,6 +139,7 @@ class Release : public ::testing::Test {
     g_frees = 0;
     g_notified = 0;
     g_released = 0;
+    g_on_set_at_release = 0;
   }
 };
 
@@ -359,6 +384,33 @@ TEST_F(Release, AHeldDeadHandleIsFreedAfterTheHoldGoes) {
     EXPECT_TRUE(freed(h)) << p;
     EXPECT_EQ(g_frees.load(), 1) << p;
   }
+}
+
+// The program frees an unreferenced handle another policy holds: it leaves the
+// GC's sets before liballocs is asked, since the holder's detach may free it on
+// another thread right after, and its slot be another object's.
+__attribute__((noinline)) static uintptr_t zero_held(void *volatile *base) {
+  void *h = alaska_halloc(32);
+  alaska_pin(h);
+  alaska_inc_refcount(h);
+  alaska_dec_refcount(h);  // on the zero-refcount set
+  *base = alaska_translate(h);
+  attach(*base, kP);
+  return hide(h);
+}
+
+TEST_F(Release, AHeldHandleLeavesTheGCBeforeItIsReleased) {
+  void *volatile base = nullptr;
+  volatile uintptr_t h = zero_held(&base);
+  EXPECT_TRUE(nullcount_has(unhide(h)));
+  alaska_hfree(unhide(h));
+  EXPECT_EQ(g_released.load(), 1);
+  EXPECT_EQ(g_on_set_at_release.load(), 0);
+  EXPECT_FALSE(nullcount_has(unhide(h)));
+  EXPECT_EQ(g_frees.load(), 0);
+  detach(base, kP);
+  release_pin(&h);
+  EXPECT_EQ(g_frees.load(), 1);
 }
 
 // The program frees a handle that is still referenced: it is left to the GC, a
