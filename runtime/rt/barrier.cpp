@@ -805,6 +805,17 @@ static bool task_is_zombie(long tid) {
   return paren[2] == 'Z' || paren[2] == 'X' || paren[2] == 'x';
 }
 
+bool alaska::barrier::only_a_dead_main_left(void) {
+  long me = syscall(SYS_gettid), pid = getpid();
+  if (me == pid) return false;
+  pthread_mutex_lock(&barrier_lock);  // the listing's buffers are the barrier's
+  int n = list_tasks();
+  bool alone = n == 2 && g_tasks[0] == (pid < me ? pid : me) && g_tasks[1] == (pid < me ? me : pid);
+  pthread_mutex_unlock(&barrier_lock);
+  return alone && task_is_zombie(pid);
+}
+
+
 // Barrier `e` lists thread `u` (it must stop).
 static void untracked_enlist(Untracked* u, int e) {
   u->st.join_status = ALASKA_JOIN_REASON_NOT_JOINED;

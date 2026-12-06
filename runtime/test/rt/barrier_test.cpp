@@ -16,6 +16,10 @@
 #include <sys/syscall.h>
 #include <dirent.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
+#include <spawn.h>
+#include <fcntl.h>
+#include <string.h>
 #include "libc_thread.hpp"
 #include <alaska/core/Runtime.hpp>
 
@@ -594,5 +598,84 @@ TEST(Barrier, AFailedBarrierDoesNotLeaveTheThreadSayingTheWorldIsStopped) {
   step = 2;
   t.join();
   testing::internal::GetCapturedStderr();
+}
+
+// This test binary again, running test `name` alone with `mode` in
+// ALASKA_TEST_CHILD, its output dropped. Waits at most `wait_ms` for it to end,
+// sending `sig` (if not 0) after `sig_after_ms`; then kills it. Its wait status,
+// or -1 if it had to be killed.
+static int run_child(const char *name, const char *mode, int wait_ms, int sig = 0,
+                     int sig_after_ms = 0) {
+  char self[4096];
+  ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
+  if (n <= 0) return -2;
+  self[n] = '\0';
+  std::string filter = std::string("--gtest_filter=") + name;
+  std::string env = std::string("ALASKA_TEST_CHILD=") + mode;
+  std::vector<char *> envp;
+  extern char **environ;
+  for (char **e = environ; *e; e++) envp.push_back(*e);
+  envp.push_back((char *)env.c_str());
+  envp.push_back(nullptr);
+  // pthread_exit unwinds main's stack, which gtest would catch as an exception.
+  char nocatch[] = "--gtest_catch_exceptions=0";
+  char *argv[] = {self, (char *)filter.c_str(), nocatch, nullptr};
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+  posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+  pid_t pid;
+  int rc = posix_spawn(&pid, self, &fa, nullptr, argv, envp.data());
+  posix_spawn_file_actions_destroy(&fa);
+  if (rc != 0) return -2;
+  int status = 0;
+  for (int ms = 0; ms < wait_ms; ms += 10) {
+    if (sig && ms == sig_after_ms) kill(pid, sig);
+    if (waitpid(pid, &status, WNOHANG) == pid) return status;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  kill(pid, SIGKILL);
+  waitpid(pid, &status, 0);
+  return -1;
+}
+
+static void *short_worker(void *) {
+  usleep(50 * 1000);
+  return nullptr;
+}
+static void *endless_worker(void *) {
+  while (true) pause();
+  return nullptr;
+}
+
+// main calls pthread_exit and its workers end: the process ends as glibc ends
+// it when its last thread exits, exit(0), though the barrier thread lives on.
+TEST(Barrier, AProcessWhoseMainCalledPthreadExitEndsWithItsLastWorker) {
+  const char *mode = getenv("ALASKA_TEST_CHILD");
+  if (mode && strcmp(mode, "main-exit") == 0) {
+    pthread_t t;
+    pthread_create(&t, nullptr, short_worker, nullptr);
+    pthread_exit(nullptr);
+  }
+  int status = run_child("Barrier.AProcessWhoseMainCalledPthreadExitEndsWithItsLastWorker",
+                         "main-exit", 10000);
+  ASSERT_NE(status, -1) << "still running after 10 s";
+  ASSERT_TRUE(WIFEXITED(status)) << status;
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
+// main calls pthread_exit while a worker runs on: SIGTERM still ends the process.
+TEST(Barrier, SigtermEndsAProcessWhoseMainCalledPthreadExit) {
+  const char *mode = getenv("ALASKA_TEST_CHILD");
+  if (mode && strcmp(mode, "main-exit-term") == 0) {
+    pthread_t t;
+    pthread_create(&t, nullptr, endless_worker, nullptr);
+    pthread_exit(nullptr);
+  }
+  int status = run_child("Barrier.SigtermEndsAProcessWhoseMainCalledPthreadExit", "main-exit-term",
+                         5000, SIGTERM, 500);
+  ASSERT_NE(status, -1) << "SIGTERM did not end it";
+  ASSERT_TRUE(WIFSIGNALED(status)) << status;
+  EXPECT_EQ(WTERMSIG(status), SIGTERM);
 }
 #endif

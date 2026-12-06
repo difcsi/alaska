@@ -75,6 +75,9 @@ namespace alaska {
 
     // The calling thread holds no program roots (see barrier.cpp).
     void holds_no_roots(void);
+    // Is the calling thread the process's last but for a main thread that called
+    // pthread_exit? (Not from a barrier.)
+    bool only_a_dead_main_left(void);
 
     // Arm (or disarm) the present scan of stacks, registers and globals for the
     // barriers the calling thread runs (REFCOUNT builds; see barrier.cpp).

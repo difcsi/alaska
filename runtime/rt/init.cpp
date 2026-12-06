@@ -174,6 +174,17 @@ static void *barrier_thread_func(void *) {
     else if (toWait < kMaxWait)
       toWait *= 2;
     __atomic_store_n(&barrier_period_ms, (unsigned long)(toWait * 1000 + 0.5), __ATOMIC_RELAXED);
+    // dev-rc: glibc ends the process when its last thread exits, and this thread
+    // would keep it from ever being the last: once main has called pthread_exit and
+    // every other thread has ended, end it as glibc would (no thread is left to
+    // take a SIGTERM: this one blocks it). Every half second.
+    if (tick % 10 == 0 && alaska::barrier::only_a_dead_main_left()) {
+      barrier_thread_should_stop = 1;
+      sigset_t none;
+      sigemptyset(&none);
+      pthread_sigmask(SIG_SETMASK, &none, nullptr);
+      exit(0);
+    }
     continue;
 
 #ifdef ALASKA_SWAP_SUPPORT
