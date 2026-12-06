@@ -93,3 +93,28 @@ TEST_F(HeapTest, LocalityGetPutGet) {
   ASSERT_NE(lp2, nullptr);
   ASSERT_EQ(lp, lp2);
 }
+
+
+
+// A hold names the object at an address and the one ending there, no more; clear() drops it.
+TEST_F(HeapTest, HoldMapHoldsTheObjectAtAnAddress) {
+  auto *page = (char *)heap.pm.alloc_page();
+  heap.holds.hold(page + 100);
+  ASSERT_TRUE(heap.holds.held(page + 96, 16));
+  ASSERT_TRUE(heap.holds.held(page, 4096));
+  ASSERT_FALSE(heap.holds.held(page + 80, 16));
+  ASSERT_FALSE(heap.holds.held(page + 112, 16));
+
+  // One past the end of [112, 128) holds that object too.
+  heap.holds.hold(page + 128);
+  ASSERT_TRUE(heap.holds.held(page + 112, 16));
+  ASSERT_TRUE(heap.holds.held(page + 128, 16));
+
+  // Not a heap address: nothing.
+  int local;
+  heap.holds.hold(&local);
+  ASSERT_FALSE(heap.holds.held(&local, sizeof(local)));
+
+  heap.holds.clear();
+  ASSERT_FALSE(heap.holds.held(page, alaska::page_size));
+}

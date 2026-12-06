@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <string.h>
 #include <alaska.h>
 #include "alaska/HeapPage.hpp"
 #include "alaska/Logger.hpp"
@@ -108,6 +109,49 @@ TEST_F(ThreadCacheTest, HallocFreeHallocRemote) {
   // NOTE: this test only makes sense in this controlled environment.
 }
 
+
+
+
+// An object above a run of free slots moves when compacted, unless a stopped thread may hold its
+// raw address (a hold): then it stays where it is, and nothing is moved into a held free slot.
+TEST_F(ThreadCacheTest, CompactionSkipsHeldObjects) {
+  size_t size = 256;
+  void *fillers[64];
+  for (auto &f : fillers)
+    f = t1->halloc(size);
+  void *h = t1->halloc(size);
+  auto *raw = (char *)alaska::Mapping::translate(h);
+  memset(raw, 0x5a, size);
+  void *first = raw;  // the lowest freed slot, where compaction moves the object first
+  for (auto f : fillers) {
+    if (alaska::Mapping::translate(f) < first) first = alaska::Mapping::translate(f);
+  }
+  for (auto f : fillers)
+    t1->hfree(f);
+#if ALASKA_ENABLE_REFCOUNT
+  t1->flush_reuse_cache();  // as the barrier does: else a freed slot stays allocated, stashed
+#endif
+
+  rt.heap.holds.hold(raw + 8);
+  rt.heap.holds.hold(first);
+  rt.heap.compact_sizedpages();
+  ASSERT_EQ(alaska::Mapping::translate(h), raw);
+  for (size_t i = 0; i < size; i++) {
+    ASSERT_EQ(raw[i], 0x5a);
+  }
+
+  // Let go of the object, not of the free slot: it moves, but not there.
+  rt.heap.holds.clear();
+  rt.heap.holds.hold(first);
+  rt.heap.compact_sizedpages();
+  auto *moved = (char *)alaska::Mapping::translate(h);
+  ASSERT_NE(moved, raw);
+  ASSERT_NE(moved, first);
+  for (size_t i = 0; i < size; i++) {
+    ASSERT_EQ(moved[i], 0x5a);
+  }
+  rt.heap.holds.clear();
+}
 
 
 
