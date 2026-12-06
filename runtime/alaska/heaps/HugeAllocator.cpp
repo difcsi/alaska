@@ -13,6 +13,7 @@
 #include <alaska/util/NoStop.hpp>
 #include <sys/mman.h>
 #include <string.h>
+#include <errno.h>
 
 namespace alaska {
 
@@ -67,7 +68,10 @@ namespace alaska {
   void *HugeAllocator::alloc_aligned(size_t size, size_t align) {
     if (size == 0) return nullptr;
     // Stop align_up from wrapping around to a small size.
-    if (size > SIZE_MAX / 2 || align > SIZE_MAX / 4) return nullptr;
+    if (size > SIZE_MAX / 2 || align > SIZE_MAX / 4) {
+      errno = ENOMEM;
+      return nullptr;
+    }
     if (align < sizeof(HugeHeader)) align = sizeof(HugeHeader);
 
     // Runs and mappings start on a page, so the data can only start on a larger

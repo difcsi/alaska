@@ -162,6 +162,26 @@ TEST_F(ThreadCacheTest, HallocAligned) {
   }
 }
 
+// A size the insert reserve would wrap fails with ENOMEM, as any size too big
+// does; it is not handed out as the wrapped small one.
+TEST_F(ThreadCacheTest, SizeTheReserveWrapsFails) {
+  void *h = t1->halloc(16);
+  ASSERT_NE(h, nullptr);
+  for (size_t i = 0; i < 8; i++) {
+    size_t size = SIZE_MAX - i;
+    errno = 0;
+    EXPECT_EQ(t1->halloc(size), nullptr) << "halloc(SIZE_MAX - " << i << ")";
+    EXPECT_EQ(errno, ENOMEM);
+    errno = 0;
+    EXPECT_EQ(t1->halloc_aligned(64, size), nullptr) << "halloc_aligned(64, SIZE_MAX - " << i << ")";
+    EXPECT_EQ(errno, ENOMEM);
+    errno = 0;
+    EXPECT_EQ(t1->hrealloc(h, size), nullptr) << "hrealloc(h, SIZE_MAX - " << i << ")";
+    EXPECT_EQ(errno, ENOMEM);
+  }
+  t1->hfree(h);
+}
+
 TEST_F(ThreadCacheTest, MallocAligned) {
   for (size_t align : {8, 16, 64, 4096, 1 << 21}) {
     void *p = t1->malloc_aligned(align, 100);

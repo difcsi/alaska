@@ -320,9 +320,18 @@ namespace alaska {
 
 
 
+  // A size the insert reserve would wrap: too big, not the wrapped small one.
+  static inline bool reserve_wraps(size_t size) {
+    return alaska::insert_reserve && size > SIZE_MAX - alaska::insert_reserve;
+  }
+
   LTO_INLINE void *ThreadCache::halloc(size_t size) {
     FTR_SCOPE("Halloc");
     // Room for liballocs' insert at the end (0 unless the build reserves it).
+    if (unlikely(reserve_wraps(size))) {
+      errno = ENOMEM;
+      return NULL;
+    }
     size += alaska::insert_reserve;
 
     if (unlikely(size >= alaska::max_large_size)) {
@@ -412,6 +421,10 @@ namespace alaska {
       return nullptr;
     }
 
+    if (unlikely(reserve_wraps(new_size))) {
+      errno = ENOMEM;
+      return nullptr;
+    }
     // liballocs' insert ends the object and is not the caller's: copy only what
     // the caller could use, and size the new object for the insert too.
     auto original_size = this->get_size(handle) - alaska::insert_reserve;
@@ -854,6 +867,10 @@ namespace alaska {
 
   void *ThreadCache::halloc_aligned(size_t align, size_t size) {
     if (align <= min_object_align) return this->halloc(size);
+    if (unlikely(reserve_wraps(size))) {
+      errno = ENOMEM;
+      return nullptr;
+    }
 #if ALASKA_ENABLE_EVENT_COUNTERS
     if (size >= alaska::max_large_size && size < 0x10000) alaska::events::mid_size_event();
 #endif
