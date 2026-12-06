@@ -1,7 +1,16 @@
 #!/bin/bash
+# A step that fails stops the script with a non-zero exit, not a half toolchain.
+set -e
 
 # Find the root of the artifact
 ROOT="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )/../"
+
+# This script deletes and unpacks inside opt/: through a symlinked opt it would do
+# so in someone else's tree.
+if [ -L "$ROOT/opt" ]; then
+	echo "opt is a symlink to $(realpath "$ROOT/opt"): build the toolchain in a checkout with its own opt directory" >&2
+	exit 1
+fi
 
 mkdir -p $ROOT/opt
 pushd $ROOT/opt
@@ -96,7 +105,8 @@ if [ ! -f "${PREFIX_LLVM}/bin/clang" ]; then
 
 		if [ ! -f llvm-${LLVM_VERSION}.tar.xz ]; then
 			wget -O llvm-${LLVM_VERSION}.tar.xz.part https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/$LLVM_FILE \
-				&& mv llvm-${LLVM_VERSION}.tar.xz.part llvm-${LLVM_VERSION}.tar.xz
+				|| { echo "downloading ${LLVM_FILE} failed" >&2; exit 1; }
+			mv llvm-${LLVM_VERSION}.tar.xz.part llvm-${LLVM_VERSION}.tar.xz
 		fi
 		tar xf llvm-${LLVM_VERSION}.tar.xz --strip-components=1 -C ${PREFIX_LLVM}
 
@@ -132,4 +142,9 @@ if [ ! -f "${PREFIX_LLVM}/bin/clang" ]; then
 
 
 
+fi
+
+if [ ! -f "${PREFIX_LLVM}/bin/clang" ] || [ ! -f "${PREFIX_GLLVM}/bin/gclang" ]; then
+	echo "the toolchain is not complete: no ${PREFIX_LLVM}/bin/clang or ${PREFIX_GLLVM}/bin/gclang" >&2
+	exit 1
 fi
