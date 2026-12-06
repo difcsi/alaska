@@ -301,12 +301,31 @@ static void holds_begin(void) {
   __atomic_store_n(&g_holds_incomplete, 0, __ATOMIC_RELAXED);
 }
 
+// Why a stack cannot be scanned. Each is said once, by its address.
+static const char kNoAttr[] = "pthread_getattr_np failed";
+static const char kNoOwnStack[] = "it never registered, and its stack cannot be read";
+static const char kNoMapping[] = "its stack pointer is in no mapping of /proc/self/maps";
+static const char kTooBig[] = "its stack is over 256 MiB";
+static const char kUnreadable[] = "part of its stack could not be read";
+
+// The first time `why` is said through `said` (async-signal-safe: no lock).
+static bool first_time(const char** said, int n, const char* why) {
+  for (int i = 0; i < n; i++) {
+    const char* cur = nullptr;
+    if (__atomic_compare_exchange_n(&said[i], &cur, why, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      return true;
+    if (cur == why) return false;
+  }
+  return false;
+}
+
 // A thread with roots and no stack top on record: nothing may move. Says so
-// once, naming the thread and why (write(2): this may run in the signal handler).
+// once per cause, naming the thread and why (write(2): this may run in the
+// signal handler).
 static void holds_cannot(long tid, const char* why) {
   __atomic_store_n(&g_holds_incomplete, 1, __ATOMIC_RELEASE);
-  static int said = 0;
-  if (__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) return;
+  static const char* said[8];
+  if (!first_time(said, 8, why)) return;
   char msg[300];
   int n = snprintf(msg, sizeof(msg),
       "alaska: thread %ld has no known stack top (%s), so its stack "
@@ -358,11 +377,12 @@ static volatile int g_present_scan = 0;
 static int g_present_incomplete = 0;
 
 // A thread with roots and no stack top on record: the marks are incomplete. Says
-// so once, naming the thread and why (write(2): this may run in the signal handler).
+// so once per cause, naming the thread and why (write(2): this may run in the
+// signal handler).
 static void present_scan_cannot(long tid, const char* why) {
   __atomic_store_n(&g_present_incomplete, 1, __ATOMIC_RELEASE);
-  static int said = 0;
-  if (__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) return;
+  static const char* said[8];
+  if (!first_time(said, 8, why)) return;
   char msg[300];
   int n = snprintf(msg, sizeof(msg),
       "alaska: thread %ld has no known stack top (%s), so its stack "
@@ -415,8 +435,8 @@ static void scan_self(void* sp_lo, ucontext_t* uc) {
   void* sp_hi = alaska::thread_tracking::my_state.stack_top;
   if (!sp_hi) {
     long tid = syscall(SYS_gettid);
-    if (present) present_scan_cannot(tid, "pthread_getattr_np failed");
-    if (hold) holds_cannot(tid, "pthread_getattr_np failed");
+    if (present) present_scan_cannot(tid, kNoAttr);
+    if (hold) holds_cannot(tid, kNoAttr);
     return;
   }
   scan_range(sp_lo, sp_hi, present, hold);
@@ -440,8 +460,7 @@ __attribute__((noinline)) static void scan_own(bool present, bool hold) {
   bool untracked = alaska::thread_tracking::my_state.tid == 0;
   if (untracked && scan_own_untracked(sp_lo, present, hold)) return;
   long tid = syscall(SYS_gettid);
-  const char* why = untracked ? "it never registered, and its stack cannot be read"
-                              : "pthread_getattr_np failed";
+  const char* why = untracked ? kNoOwnStack : kNoAttr;
   if (present) present_scan_cannot(tid, why);
   if (hold) holds_cannot(tid, why);
 }
@@ -970,9 +989,9 @@ static void untracked_scan(int e) {
     const char* why = nullptr;
     uintptr_t top = u->hi ? stack_top_of(u->sp, u->self, u->hi) : 0;
     if (top == 0)
-      why = "its stack pointer is in no mapping of /proc/self/maps";
+      why = kNoMapping;
     else if (top - u->sp > kMaxStackScan)
-      why = "its stack is over 256 MiB";
+      why = kTooBig;
     if (why) {
       if (present) present_scan_cannot(u->tid, why);
       if (hold) holds_cannot(u->tid, why);
@@ -992,8 +1011,8 @@ static void untracked_scan(int e) {
       // Part of it cannot be read (unmapped or mprotect'ed since its mapping was
       // found): the rest was not scanned. Next time, find its mapping again.
       u->lo = u->hi = 0;
-      if (present) present_scan_cannot(u->tid, "part of its stack could not be read");
-      if (hold) holds_cannot(u->tid, "part of its stack could not be read");
+      if (present) present_scan_cannot(u->tid, kUnreadable);
+      if (hold) holds_cannot(u->tid, kUnreadable);
     }
   }
 }
@@ -1011,14 +1030,14 @@ static bool scan_own_untracked(void* sp_lo, bool present, bool hold) {
 }
 
 // The threads cannot be listed: those not made through alaska's pthread_create
-// are not stopped, so the GC and compaction must do nothing. Says so once.
+// are not stopped, so the GC and compaction must do nothing. Says so once per cause.
 static void untracked_cannot(int why) {
   __atomic_store_n(&g_holds_incomplete, 1, __ATOMIC_RELEASE);
 #if ALASKA_ENABLE_REFCOUNT
   __atomic_store_n(&g_present_incomplete, 1, __ATOMIC_RELEASE);
 #endif
-  static int said = 0;
-  if (__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) return;
+  static int said[2];  // once per cause
+  if (__atomic_exchange_n(&said[why == -1], 1, __ATOMIC_RELAXED)) return;
   char msg[300];
   int n = why == -1
               ? snprintf(msg, sizeof(msg),

@@ -145,7 +145,8 @@ TEST(Barrier, AnUntrackedThreadThatNeverStopsFailsTheBarrierCleanly) {
 
 // An untracked thread's stack that cannot all be read (here a page of its frame
 // is made unreadable): the scan does not stop short silently; the GC and
-// compaction do nothing, and say why.
+// compaction do nothing, and say why. Then the thread runs a barrier itself, which
+// cannot scan its own stack either: a second cause, said too.
 TEST(Barrier, AnUntrackedStackThatCannotBeReadStopsTheGC) {
   std::atomic<int> step{0};
   std::atomic<long> tid{0};
@@ -158,6 +159,7 @@ TEST(Barrier, AnUntrackedStackThatCannotBeReadStopsTheGC) {
     if (mprotect(page, 4096, PROT_NONE) != 0) step = -1;
     if (step == 0) step = 1;
     while (step == 1) sched_yield();
+    alaska_refcount_reclaim();
     mprotect(page, 4096, PROT_READ | PROT_WRITE);
     step = 3;
   });
@@ -165,13 +167,15 @@ TEST(Barrier, AnUntrackedStackThatCannotBeReadStopsTheGC) {
   while (step == 0) sched_yield();
   ASSERT_EQ(step.load(), 1);
   alaska_refcount_reclaim();
-  std::string err = testing::internal::GetCapturedStderr();
-  std::string said = "thread " + std::to_string(tid.load()) +
-                     " has no known stack top (part of its stack could not be read)";
-  EXPECT_NE(err.find(said), std::string::npos) << err;
   step = 2;
   while (step != 3) sched_yield();
   t.join();
+  std::string err = testing::internal::GetCapturedStderr();
+  std::string named = "thread " + std::to_string(tid.load()) + " has no known stack top ";
+  EXPECT_NE(err.find(named + "(part of its stack could not be read)"), std::string::npos) << err;
+  EXPECT_NE(err.find(named + "(it never registered, and its stack cannot be read)"),
+      std::string::npos)
+      << err;
 }
 
 // Untracked threads that a barrier saw come and go, by returning or by
