@@ -129,6 +129,37 @@ namespace alaska {
   };
 
 
+  // The HoldMap records the objects that a thread stopped by a barrier may be using through a raw
+  // address -- the runtime's own code, a library, anything past a translation -- which therefore
+  // must not move in that barrier, though no handle to them is on the thread. The barrier's
+  // conservative scan holds every stack word and register that points into the heap, from the
+  // signal handler; the orchestrator clears them all as each barrier begins.
+  //
+  // One bit per word of the heap, so a hold is the object at that address, not its page. A byte
+  // per page says which pages have bits set, so clearing touches only those.
+  class HoldMap final {
+   public:
+    HoldMap(void *heap_start);
+    ~HoldMap(void);
+
+    // Hold the objects at `addr` and at `addr - 1` (a pointer one past the end of an object).
+    // Async-signal-safe: atomic ORs into memory mapped up front, no locks, no allocation.
+    void hold(void *addr);
+    // Is any byte of [start, start + size) held?
+    bool held(void *start, size_t size) const;
+    // Drop every hold. The orchestrator, before it stops the world.
+    void clear(void);
+
+   private:
+    void hold_granule(uintptr_t off);
+
+    uintptr_t heap_start;
+    uint64_t *bits;
+    uint8_t *dirty;
+    long high_page = -1;  // the highest page ever held: clear() looks no further
+  };
+
+
   // The Heap provides a simple interface for allocating and freeing memory. It's main job
   // is to take requests for allocations of a certain size, and to redirect those requests to
   // alaska::HeapPage instances, which manage memory issued by the PageManager. The interesting
@@ -139,6 +170,7 @@ namespace alaska {
    public:
     PageManager pm;
     HeapPageTable pt;
+    HoldMap holds;
 
     HugeObjectAllocator huge_allocator;
 

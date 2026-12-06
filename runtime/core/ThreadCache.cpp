@@ -769,6 +769,8 @@ namespace alaska {
 
     // Arbitrarially block objects larger than 512 from being moved.
     if (size > 512) return false;
+    // Nor one a stopped thread may be using through its raw address.
+    if (this->runtime.heap.holds.held(ptr, size)) return false;
 
     if (locality_page == nullptr or locality_page->available() < size * 2) {
       auto *lp = new_locality_page(size + 32);

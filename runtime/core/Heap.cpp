@@ -11,6 +11,7 @@
 
 
 #include <sys/mman.h>
+#include <string.h>
 #include <alaska/Logger.hpp>
 #include <alaska/Heap.hpp>
 #include "alaska/HeapPage.hpp"
@@ -172,10 +173,72 @@ namespace alaska {
 
 
 
+  // A granule is a word: every size class is a whole number of words and every object starts
+  // aligned, so a granule lies in exactly one object of a sized page.
+  static constexpr long hold_shift = 3;
+  static constexpr size_t hold_words_per_page = (alaska::page_size >> hold_shift) / 64;
+
+  HoldMap::HoldMap(void *heap_start)
+      : heap_start((uintptr_t)heap_start) {
+    bits = (uint64_t *)mmap_alloc(alaska::heap_size >> hold_shift >> 3);
+    dirty = (uint8_t *)mmap_alloc(alaska::heap_size >> alaska::page_shift_factor);
+  }
+
+  HoldMap::~HoldMap(void) {
+    mmap_free(bits, alaska::heap_size >> hold_shift >> 3);
+    mmap_free(dirty, alaska::heap_size >> alaska::page_shift_factor);
+  }
+
+  // The bit goes in before the page's byte, and clear() takes the byte before it wipes the bits,
+  // so a bit is never left set on a page whose byte is not.
+  void HoldMap::hold_granule(uintptr_t off) {
+    uintptr_t g = off >> hold_shift;
+    __atomic_fetch_or(&bits[g / 64], 1LU << (g % 64), __ATOMIC_SEQ_CST);
+    long p = off >> alaska::page_shift_factor;
+    if (!__atomic_load_n(&dirty[p], __ATOMIC_SEQ_CST)) {
+      __atomic_store_n(&dirty[p], 1, __ATOMIC_SEQ_CST);
+    }
+    long h = __atomic_load_n(&high_page, __ATOMIC_RELAXED);
+    while (p > h and not __atomic_compare_exchange_n(
+                         &high_page, &h, p, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+    }
+  }
+
+  void HoldMap::hold(void *addr) {
+    uintptr_t off = (uintptr_t)addr - heap_start;
+    if (off < alaska::heap_size) hold_granule(off);
+    if (off - 1 < alaska::heap_size) hold_granule(off - 1);
+  }
+
+  bool HoldMap::held(void *start, size_t size) const {
+    uintptr_t off = (uintptr_t)start - heap_start;
+    if (size == 0 or off >= alaska::heap_size) return false;
+    uintptr_t last_off = off + size - 1;
+    if (!__atomic_load_n(&dirty[off >> alaska::page_shift_factor], __ATOMIC_SEQ_CST) and
+        !__atomic_load_n(&dirty[last_off >> alaska::page_shift_factor], __ATOMIC_SEQ_CST))
+      return false;
+    uintptr_t last = last_off >> hold_shift;
+    for (uintptr_t g = off >> hold_shift; g <= last; g = (g | 63) + 1) {
+      uint64_t w = __atomic_load_n(&bits[g / 64], __ATOMIC_RELAXED) >> (g % 64);
+      if (w != 0 and (uintptr_t)__builtin_ctzll(w) <= last - g) return true;
+    }
+    return false;
+  }
+
+  void HoldMap::clear(void) {
+    long h = __atomic_load_n(&high_page, __ATOMIC_SEQ_CST);
+    for (long p = 0; p <= h; p++) {
+      if (__atomic_exchange_n(&dirty[p], 0, __ATOMIC_SEQ_CST))
+        memset(bits + p * hold_words_per_page, 0, hold_words_per_page * sizeof(uint64_t));
+    }
+  }
+
+
   ////////////////////////////////////
   Heap::Heap(alaska::Configuration &config)
       : pm()
       , pt(pm.get_start())
+      , holds(pm.get_start())
       , huge_allocator(config.huge_strategy) {
     log_debug("Heap: Initialized heap");
   }
@@ -292,7 +355,7 @@ namespace alaska {
     long c = 0;
     for (auto &mag : size_classes) {
       mag.foreach ([&](SizedPage *sp) {
-        long moved = sp->compact();
+        long moved = sp->compact(&holds);
         c += moved;
         bytes_saved += moved * sp->get_object_size();
         return true;
@@ -315,7 +378,7 @@ namespace alaska {
       int compaction_iterations = 0;
       auto start = alaska_timestamp();
       if (lp->utilization() < 0.8) {
-        while (lp->compact() != 0) {
+        while (lp->compact(&holds) != 0) {
           compaction_iterations++;
         }
       }

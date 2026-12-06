@@ -176,14 +176,19 @@ static pthread_mutex_t rv_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  rv_cv  = PTHREAD_COND_INITIALIZER;
 static int             rv_parked   = 0;     // # participants currently parked (arrived, not released)
 static bool            rv_released = true;   // true between barriers: a late/stale arrival must NOT park
+static unsigned long   rv_epoch    = 0;      // bumped as each barrier opens, after its holds are cleared
 
 // Orchestrator: open the rendezvous for a new stop-the-world (call before any
 // thread can be signalled). After this, arriving participants park.
 static void rv_begin(void) {
   pthread_mutex_lock(&rv_mtx);
   rv_released = false;
+  __atomic_store_n(&rv_epoch, rv_epoch + 1, __ATOMIC_SEQ_CST);
   pthread_mutex_unlock(&rv_mtx);
 }
+
+// Participant: the epoch to pass rv_park, read before scanning the roots.
+static unsigned long rv_scan_epoch(void) { return __atomic_load_n(&rv_epoch, __ATOMIC_SEQ_CST); }
 
 // Participant: park until the orchestrator releases the world, then depart. Run
 // from the barrier signal handler; safe because the handler is non-reentrant
@@ -195,15 +200,21 @@ static void rv_begin(void) {
 // or a stale re-delivered signal. Parking now would wait for a release that has
 // already happened -- the lost-wakeup deadlock. Returning is safe: the world is
 // resuming anyway, and our roots were pinned/unpinned around this call.
-static void rv_park(void) {
+//
+// Returns false, without parking, if a barrier has opened since the caller read
+// `epoch` and scanned its roots: that barrier cleared the holds the scan set (a
+// late handler from a failed barrier), so the caller must scan again first.
+static bool rv_park(unsigned long epoch) {
   pthread_mutex_lock(&rv_mtx);
-  if (rv_released) { pthread_mutex_unlock(&rv_mtx); return; }
+  if (rv_released) { pthread_mutex_unlock(&rv_mtx); return true; }
+  if (rv_epoch != epoch) { pthread_mutex_unlock(&rv_mtx); return false; }
   rv_parked++;
   pthread_cond_broadcast(&rv_cv);  // notify orchestrator of arrival
   while (!rv_released) pthread_cond_wait(&rv_cv, &rv_mtx);
   rv_parked--;
   pthread_cond_broadcast(&rv_cv);  // notify orchestrator of departure
   pthread_mutex_unlock(&rv_mtx);
+  return true;
 }
 
 // Orchestrator: block until at least `expected` participants have parked. Called
@@ -278,6 +289,15 @@ static void record_handle(void* possible_handle, bool marked) {
   if (not ht.is_live_handle(m)) return;
   ht.hold(m, marked);  // not the pin bit: that is the program's (alaska_pin)
 }
+
+
+
+// Hold the object a word may be the raw address of: a stopped thread may be in
+// the middle of using it -- the runtime's own code, a library, anything past a
+// translation -- so compaction must not move it this barrier (see HoldMap). A
+// pin only reaches objects whose handle is on the thread. Cleared as each
+// barrier begins, not here.
+static inline void record_raw(void* word) { alaska::Runtime::get().heap.holds.hold(word); }
 
 
 
@@ -373,16 +393,18 @@ void alaska::barrier::get_pinned_handles(ck::set<void*>& out) {
 
 // Conservatively pin (marked=true) or unpin (marked=false) every handle found on
 // the stack range [sp_lo, sp_hi) of a thread parked inside a systrap syscall
-// emulation. This must be MALLOC-FREE: such a thread may be parked in an
-// mmap/brk syscall *issued by malloc*, holding the allocator lock, so building a
-// ck::set here (which allocates) would deadlock or corrupt. record_handle only
-// does a bounds-checked table lookup + a bit set/clear (no locks, no allocation),
-// and ignores non-handles, so we call it directly. Over-approximation is GC-safe
+// emulation, and when pinning hold every raw heap address there too. This must be
+// MALLOC-FREE: such a thread may be parked in an mmap/brk syscall *issued by
+// malloc*, holding the allocator lock, so building a ck::set here (which
+// allocates) would deadlock or corrupt. record_handle only does a bounds-checked
+// table lookup + a bit set/clear (no locks, no allocation), and ignores
+// non-handles, record_raw a range check + a bit set, so we call them directly. Over-approximation is GC-safe
 // (never under-pins). We re-scan to unpin rather than remembering a set.
 static void mark_conservative_range(void* sp_lo, void* sp_hi, bool marked) {
   if (!sp_lo || !sp_hi || sp_lo >= sp_hi) return;
   for (void** p = (void**) sp_lo; p < (void**) sp_hi; ++p) {
     record_handle(*p, marked);
+    if (marked) record_raw(*p);
   }
 }
 
@@ -440,6 +462,7 @@ static void mark_registers_conservative(ucontext_t* uc, bool marked) {
 #if defined(__amd64__)
   for (int i = 0; i < NGREG; i++) {
     record_handle((void*)uc->uc_mcontext.gregs[i], marked);
+    if (marked) record_raw((void*)uc->uc_mcontext.gregs[i]);
   }
 #endif
 }
@@ -594,6 +617,11 @@ bool alaska::barrier::begin(void) {
   // Mark the orch thread (us) as joined
   alaska::thread_tracking::my_state.join_status = ALASKA_JOIN_REASON_ORCHESTRATOR;
 
+  // Drop the last barrier's holds before anyone can be signalled: this barrier's
+  // participants set their own. (rv_begin then bumps the epoch, which sends a
+  // late handler that scanned before this clear back to scan again.)
+  alaska::Runtime::get().heap.holds.clear();
+
   // Open the rendezvous before anyone can be signalled, so arriving participants
   // park rather than skip.
   rv_begin();
@@ -735,12 +763,31 @@ static void alaska_barrier_signal_handler_impl(int sig, siginfo_t* info, void* p
       // a thread parked mid-syscall.
       alaska::thread_tracking::my_state.join_status = ALASKA_JOIN_REASON_SIGNAL;
       void *sp_hi = alaska::thread_tracking::my_state.stack_top;
-      if (!diag_skip_unwind) mark_conservative_range(saved_sp, sp_hi, /*pin*/ true);
-      // Stackscan: mark this thread's stack handles present (before parking, so all
-      // marks are committed before the orchestrator runs the reclaim callback).
-      present_scan_self(saved_sp, nullptr, /*from_systrap=*/true);
-      rv_park();  // wait until the orchestrator releases the world
-      if (!diag_skip_unwind) mark_conservative_range(saved_sp, sp_hi, /*unpin*/ false);
+      // Scan from below the application's red zone. And when systrap's handler
+      // runs on this same stack, from below where this signal stopped it: its
+      // frames between there and saved_sp hold the application's registers, as
+      // saved at the trap, and the syscall's own arguments (read's buffer...).
+      void *sp_lo = (char *)saved_sp - 128;
+      void *stopped_sp = (void *)ucontext->uc_mcontext.gregs[REG_RSP];
+      void *sp_bottom = alaska::thread_tracking::my_state.stack_bottom;
+      if (sp_bottom && stopped_sp >= sp_bottom && stopped_sp < saved_sp) {
+        sp_lo = (char *)stopped_sp - 128;
+      }
+      unsigned long epoch;
+      do {
+        epoch = rv_scan_epoch();
+        if (!diag_skip_unwind) {
+          mark_conservative_range(sp_lo, sp_hi, /*pin*/ true);
+          mark_registers_conservative(ucontext, /*pin*/ true);
+        }
+        // Stackscan: mark this thread's stack handles present (before parking, so all
+        // marks are committed before the orchestrator runs the reclaim callback).
+        present_scan_self(sp_lo, nullptr, /*from_systrap=*/true);
+      } while (!rv_park(epoch));  // wait until the orchestrator releases the world
+      if (!diag_skip_unwind) {
+        mark_registers_conservative(ucontext, /*unpin*/ false);
+        mark_conservative_range(sp_lo, sp_hi, /*unpin*/ false);
+      }
       clear_pending_signals();
       return;
     }
@@ -825,15 +872,18 @@ static void alaska_barrier_signal_handler_impl(int sig, siginfo_t* info, void* p
   static constexpr long kRedZone = 128;
   sp_lo = (void*)((char*)sp_lo - kRedZone);
   void* sp_hi = alaska::thread_tracking::my_state.stack_top;
-  mark_conservative_range(sp_lo, sp_hi, /*pin*/ true);
-  mark_registers_conservative(ucontext, /*pin*/ true);
+  unsigned long epoch;
+  do {
+    epoch = rv_scan_epoch();
+    mark_conservative_range(sp_lo, sp_hi, /*pin*/ true);
+    mark_registers_conservative(ucontext, /*pin*/ true);
 
-  // Stackscan: conservatively mark this thread's stack+register handles present
-  // (before parking, so all marks are committed before the reclaim callback runs).
-  present_scan_self(sp_lo, ucontext, /*from_systrap=*/false);
+    // Stackscan: conservatively mark this thread's stack+register handles present
+    // (before parking, so all marks are committed before the reclaim callback runs).
+    present_scan_self(sp_lo, ucontext, /*from_systrap=*/false);
 
-  // Park until the orchestrator releases the world, then unpin.
-  rv_park();
+    // Park until the orchestrator releases the world, then unpin.
+  } while (!rv_park(epoch));
   mark_registers_conservative(ucontext, /*unpin*/ false);
   mark_conservative_range(sp_lo, sp_hi, /*unpin*/ false);
 
@@ -858,6 +908,7 @@ static void record_stack_top(void) {
   void *addr = nullptr;
   size_t size = 0;
   if (pthread_attr_getstack(&attr, &addr, &size) == 0 && addr) {
+    alaska::thread_tracking::my_state.stack_bottom = addr;
     alaska::thread_tracking::my_state.stack_top = (char*) addr + size;
   }
   pthread_attr_destroy(&attr);

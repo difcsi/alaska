@@ -11,6 +11,7 @@
  */
 
 #include <alaska/SizedPage.hpp>
+#include <alaska/Heap.hpp>
 #include <alaska/SizeClass.hpp>
 #include <alaska/Logger.hpp>
 #include <alaska/SizedAllocator.hpp>
@@ -114,7 +115,10 @@ namespace alaska {
   // to free memory back to the kernel.
   //
   // This function then returns how many objects it moved
-  long SizedPage::compact(void) {
+  //
+  // A slot in `holds` is treated like a pinned object if allocated and like an allocated one if
+  // free: a stopped thread may be using it through its raw address.
+  long SizedPage::compact(const alaska::HoldMap *holds) {
     // If there's nothing to do, early return.
     // TODO: threshold this.
     if (live_objects == capacity) return 0;
@@ -140,13 +144,17 @@ namespace alaska {
     Header *left = headers;  // the first object
     Header *right = headers + capacity - 1;
 
+    auto held = [&](Header *h) {
+      return holds != nullptr and holds->held(ind_to_object(header_to_ind(h)), object_size);
+    };
+
 
 
 
     while (right > left) {
       // if left points to an allocated object, we can't do anything so
       // walk it forward (towards the right)
-      if (not left->is_free()) {
+      if (not left->is_free() or held(left)) {
         left++;
         continue;
       }
@@ -173,7 +181,7 @@ namespace alaska {
       // block us from doing this is if the object we want to move is
       // pinned. If it is we maybe update `last_object` and tick
       // the right pointer.
-      if (handle_mapping->is_pinned()) {
+      if (handle_mapping->is_pinned() or held(right)) {
         if (last_object == nullptr) last_object = right;
         right--;
         continue;

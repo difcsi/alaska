@@ -19,6 +19,7 @@
 #include <alaska/HeapPage.hpp>
 
 namespace alaska {
+  class HoldMap;
 
 
   // A locality page is meant to strictly bump allocate objects of variable size in order
@@ -73,7 +74,8 @@ namespace alaska {
     }
 
 
-    size_t compact(void);
+    // Nothing held in `holds` moves, and nothing moves into a held place.
+    size_t compact(const alaska::HoldMap *holds = nullptr);
 
    private:
     Metadata *find_md(void *ptr);

@@ -10,6 +10,7 @@
  */
 
 #include <alaska/LocalityPage.hpp>
+#include <alaska/Heap.hpp>
 
 
 
@@ -88,7 +89,7 @@ namespace alaska {
   }
 
 
-  size_t LocalityPage::compact(void) {
+  size_t LocalityPage::compact(const alaska::HoldMap *holds) {
     long moved_count = 0;
 
     auto end = md_bump_next;
@@ -100,6 +101,10 @@ namespace alaska {
       if (l->allocated) continue;
       // If the right is not allocated, or it cannot move, skip.
       if (!r->allocated or r->mapping->is_pinned()) continue;
+      // Or if a stopped thread may be using either place through its raw address.
+      if (holds != nullptr and (holds->held(r->get_data(), r->size) or
+                                   holds->held(l->get_data(), l->size)))
+        continue;
 
       // swap right and left
       // Copy the metadata to the stack

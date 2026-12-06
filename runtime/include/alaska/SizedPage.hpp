@@ -18,6 +18,7 @@
 
 namespace alaska {
   struct Block;
+  class HoldMap;
 
   // A SizedPage allocates objects of one specific size class.
   class SizedPage : public alaska::HeapPage {
@@ -52,8 +53,8 @@ namespace alaska {
     void dump_json(FILE *stream) override;
 
 
-    // Compact the page.
-    long compact(void);
+    // Compact the page. Nothing held in `holds` moves, and nothing moves into a held slot.
+    long compact(const alaska::HoldMap *holds = nullptr);
     // Run through the page and validate as much info as possible w/ asserts.
     void validate(void);
     // Move every object somewhere else in the page (for testing)
