@@ -366,24 +366,31 @@ TEST_F(Release, TheGCsReleaseFreesOnceInTheBarrier) {
 
 // Another policy holds a dead handle: the GC keeps it, on the zero-refcount set,
 // and frees it at a barrier after that policy is detached.
-TEST_F(Release, AHeldDeadHandleIsFreedAfterTheHoldGoes) {
-  for (unsigned p : {kM, kP}) {
-    g_frees = 0;
-    void *volatile base = nullptr;
-    volatile uintptr_t h = dead_object(&base);
-    attach(base, p);
-    release_pin(&h);
-    reclaim();
-    reclaim();
-    EXPECT_TRUE(kept(&h)) << p;
-    EXPECT_EQ(alaska_nullcount_map_size() > 0, true) << p;
-    EXPECT_EQ(mask_h(&h), kA | p) << p;
-    detach_h(&h, p);  // alaska's policy is left: nothing freed yet
-    EXPECT_EQ(g_frees.load(), 0) << p;
-    reclaim();
-    EXPECT_TRUE(freed(h)) << p;
-    EXPECT_EQ(g_frees.load(), 1) << p;
-  }
+// One policy per test: a handle freed in one round can be the next round's
+// (slots are reused), and a copy of it left in the test's frame would hold it.
+static void held_dead_handle_is_freed_after_the_hold_goes(unsigned p) {
+  void *volatile base = nullptr;
+  volatile uintptr_t h = dead_object(&base);
+  attach(base, p);
+  release_pin(&h);
+  reclaim();
+  reclaim();
+  EXPECT_TRUE(kept(&h));
+  EXPECT_EQ(alaska_nullcount_map_size() > 0, true);
+  EXPECT_EQ(mask_h(&h), kA | p);
+  detach_h(&h, p);  // alaska's policy is left: nothing freed yet
+  EXPECT_EQ(g_frees.load(), 0);
+  reclaim();
+  EXPECT_TRUE(freed(h));
+  EXPECT_EQ(g_frees.load(), 1);
+}
+
+TEST_F(Release, AManuallyPinnedDeadHandleIsFreedAfterTheDetach) {
+  held_dead_handle_is_freed_after_the_hold_goes(kM);
+}
+
+TEST_F(Release, AClientHeldDeadHandleIsFreedAfterTheDetach) {
+  held_dead_handle_is_freed_after_the_hold_goes(kP);
 }
 
 // The program frees an unreferenced handle another policy holds: it leaves the
