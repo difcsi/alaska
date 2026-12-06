@@ -7,6 +7,8 @@
 #include <unistd.h>
 #include <vector>
 #include <pthread.h>
+#include <chrono>
+#include <thread>
 #include <alaska/core/Runtime.hpp>
 
 // libalaska's C API, through the runtime its constructor sets up.
@@ -83,8 +85,9 @@ static int live_caches(void) {
 }
 
 static void late_key_dtor(void *) {
+  int before = live_caches();  // the thread's own cache is deleted
   void *h = alaska_halloc(16);
-  g_dtor_caches = live_caches();  // with the thread's own cache deleted
+  g_dtor_caches = live_caches() - before;
   memset(alaska_translate(h), 1, 16);
   alaska_hfree(h);
 #if ALASKA_ENABLE_REFCOUNT
@@ -102,11 +105,13 @@ TEST(RtHalloc, AKeyDestructorAfterAlaskasGetsAFreshCache) {
   pthread_key_t key;
   ASSERT_EQ(pthread_key_create(&key, late_key_dtor), 0);
   g_dtor_keep = alaska_halloc(16);
+  // The barrier thread makes its own cache at its first tick: past it.
+  std::this_thread::sleep_for(std::chrono::milliseconds(3 * alaska_barrier_period_ms()));
   int caches = live_caches();
   pthread_t t;
   ASSERT_EQ(pthread_create(&t, nullptr, late_key_thread, &key), 0);
   pthread_join(t, nullptr);
-  EXPECT_EQ(g_dtor_caches, caches + 1);  // a fresh one: not the deleted one
+  EXPECT_EQ(g_dtor_caches, 1);           // a fresh one: not the deleted one
   EXPECT_EQ(live_caches(), caches);      // and it went in a later round
 #if ALASKA_ENABLE_REFCOUNT
   EXPECT_EQ(alaska_get_refcount(g_dtor_keep), 1ul);
