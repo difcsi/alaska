@@ -258,6 +258,9 @@ namespace alaska {
     // while it is being reallocated.
 
 
+    // A size no object can have fails here, with the old object untouched.
+    if (unlikely(!HugeObjectAllocator::fits(new_size))) return nullptr;
+
     alaska::Mapping *m = alaska::Mapping::from_handle_safe(handle);
     void *original_data = NULL;
     size_t original_size = 0;
