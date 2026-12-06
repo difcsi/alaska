@@ -475,10 +475,10 @@ extern "C" ALASKA_EXPORT AlaskaCtlResult __alaska_ctl(AlaskaCtlOperation op, uin
       auto cfg = (struct alaska_barrier_config *)arg;
       if (!cfg->callback) return ALASKA_INVALID;
 
-      rt.with_barrier([cfg]() {
+      bool ran = rt.with_barrier([cfg]() {
         cfg->callback(cfg->user);
       });
-      return ALASKA_SUCCESS;
+      return ran ? ALASKA_SUCCESS : ALASKA_DECLINED;
     }
 
     case ALASKA_CTL_COMPRESS_TEST: {

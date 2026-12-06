@@ -222,6 +222,7 @@ typedef enum {
   ALASKA_NOT_LINKED,  // The runtime is not linked in
   ALASKA_SUCCESS,
   ALASKA_INVALID,  // Invalid handle, invalid op, etc.
+  ALASKA_DECLINED,  // ALASKA_CTL_RUN_BARRIER: the barrier did not run (a thread did not stop)
 } AlaskaCtlResult;
 
 
