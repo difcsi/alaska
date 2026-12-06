@@ -293,10 +293,16 @@ else
 
 	# If the program is being linked, link it as the user requests, then
 	# use get-bc to run our pass on it behind the scenes :)
-	$GCLANG -O2 -g3 -Wno-unused-command-line-argument "-I${PFX}/include" "${COLLECT_CLANG_ARGS[@]}" "${BC_FLAGS[@]}" `alaska-config --cflags --ldflags`
-
-	get-bc "$OUTFILE" >/dev/null
+	# Every step below stops the build at its first failure, and drops what it
+	# made: an untransformed program left at the output path, make would take as
+	# up to date.
 	TMPFILE="${OUTFILE}.bc"
+	$GCLANG -O2 -g3 -Wno-unused-command-line-argument "-I${PFX}/include" "${COLLECT_CLANG_ARGS[@]}" "${BC_FLAGS[@]}" `alaska-config --cflags --ldflags` || {
+		rm -f "$OUTFILE"
+		exit 1
+	}
+
+	get-bc "$OUTFILE" >/dev/null || { rm -f "$OUTFILE" "$TMPFILE"; exit 1; }
 
 	# gclang left each source it compiled here as .<name>.o and .<name>.o.bc next
 	# to it; get-bc has read them, so drop them.
@@ -309,8 +315,10 @@ else
 	done
 
 
-  alaska-type-infer "${TMPFILE}"
-  opt $OPT "${OPT_FLAGS[@]}" "${TMPFILE}" -o "${TMPFILE}"
+	alaska-type-infer "${TMPFILE}" && opt $OPT "${OPT_FLAGS[@]}" "${TMPFILE}" -o "${TMPFILE}" || {
+		rm -f "$OUTFILE" "$TMPFILE"
+		exit 1
+	}
 
 	if [ "$BASELINE" == "true" ]; then
 
@@ -322,8 +330,11 @@ else
 			exit 1
 		}
 
-    llc -O3 "${LLC_FLAGS[@]}" "${BASETMPFILE}" --relocation-model=pic --filetype=obj -o "${BASETMPFILE}.o"
-    $CLANG -gdwarf-4 "${PIE_FLAGS[@]}" "${BASETMPFILE}.o" -o "$OUTFILE.base" "${LINK_FLAGS[@]}" -ldl `alaska-config --ldflags --cflags`
+		llc -O3 "${LLC_FLAGS[@]}" "${BASETMPFILE}" --relocation-model=pic --filetype=obj -o "${BASETMPFILE}.o" &&
+			$CLANG -gdwarf-4 "${PIE_FLAGS[@]}" "${BASETMPFILE}.o" -o "$OUTFILE.base" "${LINK_FLAGS[@]}" -ldl `alaska-config --ldflags --cflags` || {
+			rm -f "$OUTFILE.base_input" "$OUTFILE.bc" "$BASETMPFILE" "$BASETMPFILE.o" "$OUTFILE.base.ll" "$OUTFILE.base"
+			exit 1
+		}
 		rm -f "$OUTFILE.base_input" "$BASETMPFILE" "$BASETMPFILE.o" "$OUTFILE.base.ll"
 	fi
 
@@ -337,8 +348,11 @@ else
 	[ "$KEEP" == "true" ] && llvm-dis "${TMPFILE}" -o "${OUTFILE}.out.ll"
 
 	# Compile the bitcode to object code
-	llc -O3 "${LLC_FLAGS[@]}" "${TMPFILE}" --relocation-model=pic --filetype=obj -o "${TMPFILE}.o"
-	$CLANG -gdwarf-4 "${PIE_FLAGS[@]}" "${TMPFILE}.o" -o "$OUTFILE" "${LINK_FLAGS[@]}" -ldl `alaska-config --ldflags --cflags`
+	llc -O3 "${LLC_FLAGS[@]}" "${TMPFILE}" --relocation-model=pic --filetype=obj -o "${TMPFILE}.o" &&
+		$CLANG -gdwarf-4 "${PIE_FLAGS[@]}" "${TMPFILE}.o" -o "$OUTFILE" "${LINK_FLAGS[@]}" -ldl `alaska-config --ldflags --cflags` || {
+		rm -f "$OUTFILE" "$TMPFILE" "${TMPFILE}.o" "${OUTFILE}.ll"
+		exit 1
+	}
 	# alaska-transform also left its disassembly (-k keeps .in.ll/.out.ll instead).
 	rm -f "${TMPFILE}" "${TMPFILE}.o" "${OUTFILE}.ll"
 fi

@@ -593,6 +593,13 @@ add_custom_target(own-names
   COMMENT "Building and running the own-allocator-names test"
 )
 
+# driver-status: a failed step of the driver (llc, the final link, the compile)
+# fails it and leaves no untransformed program at the output path.
+add_custom_target(driver-status
+  COMMAND bash ${CMAKE_SOURCE_DIR}/test/driver_status.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/sanity.c ${CMAKE_BINARY_DIR}
+  COMMENT "Running the driver exit-status test"
+)
+
 # computed-goto: a loop whose latch is an indirectbr (computed goto), which
 # place-safepoints cannot split the backedge of. It must build and run (at -O3
 # and -O0) and its latch must still poll.
