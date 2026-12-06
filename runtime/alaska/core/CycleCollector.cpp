@@ -150,11 +150,13 @@ namespace alaska {
     auto &sh = shard_for(m);
     // The barrier's frees and decrements take shard locks too (see NoStop.hpp).
     alaska::NoStopRegion ns;
-    ck::scoped_lock l(sh.lock);
-    if (sh.buffered.contains(m)) return;  // already buffered (dedup within the shard)
-    sh.buffered.add(m);
-    sh.roots.push(m);
-    __atomic_fetch_add(&total_buffered, 1, __ATOMIC_RELAXED);
+    ns.acquire(sh.lock);
+    if (!sh.buffered.contains(m)) {  // else already buffered (dedup within the shard)
+      sh.buffered.add(m);
+      sh.roots.push(m);
+      __atomic_fetch_add(&total_buffered, 1, __ATOMIC_RELAXED);
+    }
+    sh.lock.unlock();
   }
 
   void CycleCollector::forget(alaska::Mapping *m) {
@@ -164,13 +166,14 @@ namespace alaska {
     if (__atomic_load_n(&total_buffered, __ATOMIC_RELAXED) == 0) return;
     auto &sh = shard_for(m);
     alaska::NoStopRegion ns;
-    ck::scoped_lock l(sh.lock);
+    ns.acquire(sh.lock);
     if (sh.buffered.contains(m)) {
       sh.buffered.remove(m);
       // The (now stale) entry is left in sh.roots; the collect() drain skips any
       // root no longer present in sh.buffered, so it never gets traced.
       __atomic_fetch_sub(&total_buffered, 1, __ATOMIC_RELAXED);
     }
+    sh.lock.unlock();
   }
 
   // MarkGray(S), iterative. Each node is expanded once (the first time it is

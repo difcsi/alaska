@@ -4,6 +4,11 @@
 #include <alaska/util/Logger.hpp>
 #include <alaska/util/utils.h>
 #include <alaska/util/NoStop.hpp>
+#include <ck/lock.h>
+#include <errno.h>
+#include <signal.h>
+#include <unistd.h>
+#include <sys/syscall.h>
 
 static constexpr size_t ALIGNMENT = 16;
 static constexpr size_t SLAB_SIZE = 2 * 1024 * 1024;  // 2MB
@@ -27,7 +32,7 @@ static constexpr size_t BIN_LIMIT = 4096;
 static constexpr size_t NUM_BINS = BIN_LIMIT / ALIGNMENT + 1;
 
 static struct {
-  int lock;
+  ck::mutex lock;
   char *slab;
   size_t slab_offset;
   size_t slab_remaining;
@@ -37,19 +42,23 @@ static struct {
 
 // Defined here, in the core's first user: see NoStop.hpp.
 __attribute__((tls_model("initial-exec"))) thread_local int alaska::no_stop_depth = 0;
+__attribute__((tls_model("initial-exec"))) thread_local volatile sig_atomic_t alaska::no_stop_owed = 0;
+
+// The barrier's signal found this thread in a region, now left: stop the way a
+// signalled thread does. The handler stops nothing if that barrier has closed.
+void alaska::no_stop_owed_stop(void) {
+  int saved = errno;
+  no_stop_owed = 0;
+  syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), SIGUSR2);
+  errno = saved;
+}
 
 static inline size_t align_up(size_t n, size_t a) { return (n + a - 1) & ~(a - 1); }
 
-static inline void spin_lock() {
-  while (__atomic_test_and_set(&state.lock, __ATOMIC_ACQUIRE)) {
-    // spin
-  }
-}
-
-static inline void spin_unlock() { __atomic_clear(&state.lock, __ATOMIC_RELEASE); }
+static inline void spin_unlock() { state.lock.unlock(); }
 
 // fork(): held across it, so the child finds the allocator whole.
-extern "C" void alaska_internal_fork_lock(void) { spin_lock(); }
+extern "C" void alaska_internal_fork_lock(void) { state.lock.lock(); }
 extern "C" void alaska_internal_fork_unlock(void) { spin_unlock(); }
 
 static void *alloc_large(size_t alloc_size) {
@@ -63,7 +72,7 @@ static void *alloc_large(size_t alloc_size) {
 static void *alloc_small(size_t alloc_size) {
   // The barrier callback allocates too: never stop a thread holding the lock.
   alaska::NoStopRegion ns;
-  spin_lock();
+  ns.acquire(state.lock);
 
   if (alloc_size <= BIN_LIMIT) {
     FreeChunk *c = state.bins[alloc_size / ALIGNMENT];
@@ -134,7 +143,7 @@ extern "C" void alaska_internal_free(void *ptr) {
   auto *chunk = reinterpret_cast<FreeChunk *>(hdr);
   chunk->size = alloc_size;
   alaska::NoStopRegion ns;
-  spin_lock();
+  ns.acquire(state.lock);
   FreeChunk **list = alloc_size <= BIN_LIMIT ? &state.bins[alloc_size / ALIGNMENT] : &state.freelist;
   chunk->next = *list;
   *list = chunk;

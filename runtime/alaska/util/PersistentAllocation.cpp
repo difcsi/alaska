@@ -3,30 +3,25 @@
 
 #include <alaska/util/LazyGlobal.hpp>
 #include <alaska/util/NoStop.hpp>
+#include <ck/lock.h>
 
 namespace alaska {
   static LazyGlobal<Arena> persistent_allocation_arena;
   // Thread caches (under init_mutex) and heap pages (under the heap's lock) are
   // made concurrently: the arena is not thread-safe. As internal_alloc: never
   // stop a thread holding the lock.
-  static int persistent_allocation_lock;
+  static ck::mutex persistent_allocation_lock;
 
   void *PersistentAllocation::operator new(size_t size) {
     alaska::NoStopRegion ns;
-    while (__atomic_test_and_set(&persistent_allocation_lock, __ATOMIC_ACQUIRE)) {
-    }
+    ns.acquire(persistent_allocation_lock);
     void *p = persistent_allocation_arena->push(size);
-    __atomic_clear(&persistent_allocation_lock, __ATOMIC_RELEASE);
+    persistent_allocation_lock.unlock();
     return p;
   }
 
-  void persistent_allocation_fork_lock(void) {
-    while (__atomic_test_and_set(&persistent_allocation_lock, __ATOMIC_ACQUIRE)) {
-    }
-  }
-  void persistent_allocation_fork_unlock(void) {
-    __atomic_clear(&persistent_allocation_lock, __ATOMIC_RELEASE);
-  }
+  void persistent_allocation_fork_lock(void) { persistent_allocation_lock.lock(); }
+  void persistent_allocation_fork_unlock(void) { persistent_allocation_lock.unlock(); }
 
   void PersistentAllocation::operator delete(void *ptr) {
     // alaska::printf("Invalid call to delete made for persistent allocation object at %p\n", ptr);

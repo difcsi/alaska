@@ -102,7 +102,7 @@ namespace alaska {
 
     if (direct) {
       alaska::NoStopRegion ns;
-      lock.lock();
+      ns.acquire(lock);
       direct_maps.add((uintptr_t)ptr);
       lock.unlock();
     }
@@ -122,7 +122,7 @@ namespace alaska {
     bool found;
     {
       alaska::NoStopRegion ns;
-      lock.lock();
+      ns.acquire(lock);
       found = direct_maps.contains((uintptr_t)ptr);
       if (found) direct_maps.remove((uintptr_t)ptr);
       lock.unlock();
@@ -151,7 +151,7 @@ namespace alaska {
     if (in_region(ptr)) return true;
 
     alaska::NoStopRegion ns;
-    lock.lock();
+    ns.acquire(lock);
     bool found = direct_maps.contains((uintptr_t)ptr);
     lock.unlock();
     return found;
@@ -179,7 +179,7 @@ namespace alaska {
     uintptr_t ptr = 0;
 
     alaska::NoStopRegion ns;
-    lock.lock();
+    ns.acquire(lock);
     if (in_region(interior)) {
       size_t idx = (addr - (uintptr_t)region_base) / PAGE_SIZE;
       if ((alloc_bitmap[idx / 64] >> (idx % 64)) & 1) {
@@ -238,7 +238,7 @@ namespace alaska {
     size_t pages_needed = total / PAGE_SIZE;
 
     alaska::NoStopRegion ns;
-    lock.lock();
+    ns.acquire(lock);
 
     size_t start = search_hint;
     size_t run = 0;
@@ -304,7 +304,7 @@ namespace alaska {
     madvise(ptr, total, MADV_DONTNEED);
 
     alaska::NoStopRegion ns;
-    lock.lock();
+    ns.acquire(lock);
 
     for (size_t i = start_page; i < start_page + pages; i++) {
       bitmap_clear(alloc_bitmap, i);

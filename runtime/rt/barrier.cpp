@@ -1599,9 +1599,13 @@ static void alaska_barrier_signal_handler(int sig, siginfo_t* info, void* ptr) {
   // masks SIGUSR2), it does not block it (one_blocks_usr2).
   __atomic_store_n(&self->arrived_epoch, epoch, __ATOMIC_RELEASE);
 
-  // In a no-stop region (see NoStop.hpp): not now. The orchestrator signals
-  // again until the thread joins. (Only loads and gettid above: no lock.)
-  if (sig == SIGUSR2 && alaska::no_stop_depth > 0) return;
+  // In a no-stop region (see NoStop.hpp): not now, but as the region ends. The
+  // orchestrator signals again meanwhile. (Only loads and gettid above: no lock.)
+  if (sig == SIGUSR2 && alaska::no_stop_depth > 0) {
+    alaska::no_stop_owed = 1;
+    return;
+  }
+  alaska::no_stop_owed = 0;  // stopping now: the region's end need not
 
   ucontext_t* ucontext = (ucontext_t*)ptr;
   uintptr_t return_address = 0;

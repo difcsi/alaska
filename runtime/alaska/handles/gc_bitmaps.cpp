@@ -149,8 +149,11 @@ namespace alaska::gc {
     inline void nullcount_init(void) {
       if (likely(__atomic_load_n(&g_nullcount.words, __ATOMIC_ACQUIRE) != nullptr)) return;
       alaska::NoStopRegion ns;  // a decrement in the barrier may init it too
-      ck::scoped_lock l(g_nullcount_init_lock);
-      if (g_nullcount.words != nullptr) return;  // lost the race; already up
+      ns.acquire(g_nullcount_init_lock);
+      if (g_nullcount.words != nullptr) {  // lost the race; already up
+        g_nullcount_init_lock.unlock();
+        return;
+      }
       auto &ht = alaska::Runtime::get().handle_table;
       g_nullcount.base = (uintptr_t)ht.get_base();
       g_nullcount.nbits = kNullcountSlots;
@@ -160,6 +163,7 @@ namespace alaska::gc {
       ALASKA_ASSERT(mem != MAP_FAILED, "failed to reserve the nullcount bitmap");
       // Publish last: a racing reader either sees null (and inits) or the live array.
       __atomic_store_n(&g_nullcount.words, (uint64_t *)mem, __ATOMIC_RELEASE);
+      g_nullcount_init_lock.unlock();
     }
 
     inline long nullcount_slot(alaska::Mapping *m) {
