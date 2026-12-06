@@ -891,10 +891,11 @@ static void clear_pending_signals(void) {
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
 
-  // Ignoring a signal while it is pending will clear it's pending status
+  // Ignoring a signal while it is pending will clear it's pending status. Only
+  // SIGUSR2's (main-rc cc8f8e04): a SIGILL that another thread raises meanwhile --
+  // a patched safepoint, a syscall libsystrap traps -- is fatal while ignored, and
+  // liballocs' sigaction drops its chain to systrap's handler.
   sa.sa_handler = SIG_IGN;
-  // Attach this action on two signals:
-  assert(sigaction(SIGILL, &sa, NULL) == 0);
   assert(sigaction(SIGUSR2, &sa, NULL) == 0);
   // Now, set them up again
   setup_signal_handlers();
