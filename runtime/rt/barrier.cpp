@@ -570,8 +570,11 @@ static constexpr uintptr_t kMaxStackScan = 256UL << 20;
 struct Untracked {
   long tid;           // 0: free
   int epoch;          // the barrier that listed it last
-  bool gone;          // has left the process during this barrier: not waited for
-  bool zombie;        // a zombie (a main thread that called pthread_exit): never answers
+  bool gone;          // has left the process (ESRCH) during this barrier: its tid is free
+  // A zombie this barrier: not waited for. Only the main thread stays one (after
+  // pthread_exit, till the process ends) and keeps the mark; another thread is a
+  // zombie only while a tracer has not reaped it, and is looked at again.
+  bool zombie;
   AlaskaThreadState st;  // tid, said_no_stop; the handler's joined_epoch, left_epoch, join_status
   // The handler's, before it joins: where the thread stopped.
   uintptr_t sp, self;
@@ -688,8 +691,9 @@ static bool is_registered(long tid) {
   return lo < g_nregistered && g_registered[lo] == tid;
 }
 
-// Is the task a zombie (or dead)? A zombie is listed, and takes signals, until the
-// process ends, but runs no handler.
+// Is the task a zombie (or dead)? A zombie is listed, and takes signals, but runs
+// no handler: the main thread after pthread_exit, till the process ends; another
+// thread only while a tracer (gdb, strace) has not reaped it.
 static bool task_is_zombie(long tid) {
   char path[64], buf[512];
   snprintf(path, sizeof(path), "/proc/self/task/%ld/stat", tid);
@@ -707,8 +711,17 @@ static bool task_is_zombie(long tid) {
 // Barrier `e` lists thread `u` (it must stop).
 static void untracked_enlist(Untracked* u, int e) {
   u->st.join_status = ALASKA_JOIN_REASON_NOT_JOINED;
-  u->gone = u->zombie;
+  u->gone = false;
+  u->zombie = u->zombie && u->tid == getpid();
   __atomic_store_n(&u->epoch, e, __ATOMIC_RELEASE);
+}
+
+// The slot's thread is new: what is known of the last one is not of it.
+static void untracked_reset(Untracked* u, long tid) {
+  u->st = AlaskaThreadState{};
+  u->st.tid = tid;
+  u->zombie = false;
+  u->lo = u->hi = u->at = 0;
 }
 
 static Untracked* untracked_claim(long tid, int e) {
@@ -720,10 +733,7 @@ static Untracked* untracked_claim(long tid, int e) {
     if (g_untracked_hi == kMaxUntracked) return nullptr;
     u = &g_untracked[g_untracked_hi];
   }
-  u->st = AlaskaThreadState{};
-  u->st.tid = tid;
-  u->zombie = false;
-  u->lo = u->hi = u->at = 0;
+  untracked_reset(u, tid);
   untracked_enlist(u, e);
   __atomic_store_n(&u->tid, tid, __ATOMIC_RELEASE);
   if (fresh) __atomic_store_n(&g_untracked_hi, g_untracked_hi + 1, __ATOMIC_RELEASE);
@@ -752,7 +762,10 @@ static int untracked_discover(int e, bool first) {
     Untracked* u = nullptr;
     for (int j = 0; j < g_untracked_hi && !u; j++)
       if (g_untracked[j].tid == tid) u = &g_untracked[j];
-    if (u && u->epoch == e) continue;
+    // Gone (ESRCH) earlier in this barrier, and listed again: the tid is a new
+    // thread's, which a running thread made meanwhile. It must stop too.
+    if (u && u->epoch == e && u->gone) untracked_reset(u, tid);
+    else if (u && u->epoch == e) continue;
     if (u)
       untracked_enlist(u, e);
     else if (!untracked_claim(tid, e))
@@ -783,13 +796,13 @@ static bool untracked_signal(int e, int retries, bool& abort) {
   pid_t pid = getpid();
   for (int i = 0; i < g_untracked_hi; i++) {
     Untracked* u = &g_untracked[i];
-    if (u->tid == 0 || u->epoch != e || u->gone) continue;
+    if (u->tid == 0 || u->epoch != e || u->gone || u->zombie) continue;
     if (__atomic_load_n(&u->st.joined_epoch, __ATOMIC_ACQUIRE) == e) {
       if (u->st.join_status == ALASKA_JOIN_REASON_ABORT) abort = true;
       continue;
     }
     if (retries == 3 && task_is_zombie(u->tid)) {
-      u->zombie = u->gone = true;
+      u->zombie = true;
       continue;
     }
     if (retries < 1000 && syscall(SYS_tgkill, pid, u->tid, SIGUSR2) != 0 && errno == ESRCH) {
@@ -1104,7 +1117,7 @@ static void say_not_stopped(int epoch) {
   });
   for (int i = 0; i < g_untracked_hi; i++) {
     Untracked* u = &g_untracked[i];
-    if (u->tid != 0 && u->epoch == epoch && !u->gone) say_not_stopped(&u->st, epoch);
+    if (u->tid != 0 && u->epoch == epoch && !u->gone && !u->zombie) say_not_stopped(&u->st, epoch);
   }
 }
 
