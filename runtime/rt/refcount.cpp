@@ -441,6 +441,10 @@ namespace alaska {
       if (!alaska::Runtime::get().handle_table.is_live_handle(m)) continue;
       if (m->get_refcount() != 0) continue;       // re-published (defensive)
       if (alaska::gc::present_test(m)) continue;   // on some thread's stack
+      // A stopped thread may use the object through a raw address alone (compiled code past
+      // the handle's last use, a library handed the translation): this barrier's scan held it.
+      if (alaska::Runtime::get().heap.holds.held(m->get_pointer(), tc.get_size(m->to_handle())))
+        continue;
       // Manual lifetime policy overrides the GC: a pinned handle is kept alive even
       // at refcount 0 and stack-unreachable. Its bit stays set and it is reconsidered
       // on later barriers, becoming reclaimable once unpinned (hfree).
