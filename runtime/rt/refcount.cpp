@@ -242,10 +242,13 @@ namespace alaska {
       // the edges to the rest went through the decrement routing in collect).
       ck::vec<alaska::Mapping *> garbage;
       rt.cycle_collector.take_garbage(garbage);
-      // None is held by another lifetime policy (is_root), so each is let go.
+      // None is held by another lifetime policy (is_root), so each is let go:
+      // kept, its edges would stay taken out by trial deletion.
       for (auto *m : garbage) {
         if (!rt.handle_table.is_live_handle(m)) continue;
-        if (gc_let_go(tc, m, /*dec_children=*/false)) freed++;
+        bool let_go = gc_let_go(tc, m, /*dec_children=*/false);
+        ALASKA_ASSERT(let_go, "a proven cycle member was kept");
+        if (let_go) freed++;
       }
     }
     // Then the zero-refcount handles, among them what the members' edges left at 0.
