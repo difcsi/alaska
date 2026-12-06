@@ -1754,9 +1754,9 @@ static void setup_signal_handlers(void) {
   sa.sa_flags = SA_SIGINFO | SA_RESTART;
   // Go to the `barrier_signal_handler`
   sa.sa_sigaction = alaska_barrier_signal_handler;
-  // Attach this action on two signals:
-  assert(sigaction(SIGILL, &sa, NULL) == 0);
-  assert(sigaction(SIGUSR2, &sa, NULL) == 0);
+  // Attach this action on two signals. Not in assert: under NDEBUG the first
+  // SIGUSR2 would kill the process.
+  if (sigaction(SIGILL, &sa, NULL) != 0 || sigaction(SIGUSR2, &sa, NULL) != 0) abort();
 }
 
 
@@ -1769,7 +1769,7 @@ static void clear_pending_signals(void) {
   // a patched safepoint, a syscall libsystrap traps -- is fatal while ignored, and
   // liballocs' sigaction drops its chain to systrap's handler.
   sa.sa_handler = SIG_IGN;
-  assert(sigaction(SIGUSR2, &sa, NULL) == 0);
+  if (sigaction(SIGUSR2, &sa, NULL) != 0) abort();
   // Now, set them up again
   setup_signal_handlers();
 }
