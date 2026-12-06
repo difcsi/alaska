@@ -75,6 +75,15 @@ static void mutate(int t, std::atomic<bool> &stop, std::atomic<long> &bad,
     for (void *h = head; h != nullptr; h = at(h)->next, seen++) {
       if (!intact(at(h), owner)) bad++;
       fill(at(h), owner, seq++);
+      if (seen % 16 == 0) {
+        // Write through a raw pointer held across a pause, as a barrier lands in
+        // it: a write to where the object was is lost.
+        Node *volatile n = at(h);
+        usleep(50);
+        uint64_t s2 = seq++;
+        fill(n, owner, s2);
+        if (at(h)->seq != s2 || !intact(at(h), owner)) bad++;
+      }
     }
     if (seen != len) bad++;
     checked += seen;
@@ -135,6 +144,8 @@ static void mutators_under_compaction(int wrapped, int untracked) {
 TEST(Compaction, MutatorsKeepTheirDataUnderCompaction) { mutators_under_compaction(6, 0); }
 
 // Half of them made by libc's pthread_create, which the barrier never heard of.
+// A smoke test: it does not catch a barrier that skips them within 2 s (their
+// objects seldom move); AnUntrackedThreadsRawPointerHoldsItsObject does.
 TEST(Compaction, UntrackedMutatorsKeepTheirDataUnderCompaction) {
   mutators_under_compaction(4, 4);
 }

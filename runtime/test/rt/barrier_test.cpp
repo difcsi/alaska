@@ -131,7 +131,7 @@ TEST(Barrier, AnUntrackedThreadThatNeverStopsFailsTheBarrierCleanly) {
 
 // Untracked threads that a barrier saw come and go, by returning or by
 // pthread_exit: each is forgotten once gone, its slot taken by the next, and the
-// barriers after it run.
+// barriers after it run. (Without the registry it fails for want of the symbol.)
 TEST(Barrier, UntrackedThreadsThatExitAreForgotten) {
   ASSERT_NE(&alaska::barrier::untracked_slots, nullptr) << "no registry of untracked threads";
   testing::internal::CaptureStderr();
