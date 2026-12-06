@@ -606,7 +606,8 @@ static int g_untracked_hi = 0;  // slots [0, hi) have been used
 static long g_tasks[kMaxTasks], g_tasks2[kMaxTasks];
 static long g_registered[kMaxTasks];
 static int g_nregistered = 0;
-// How far a registered thread's stack ends above its thread pointer (join_init).
+// The furthest a registered thread's stack has ended above its thread pointer
+// (join_init).
 static uintptr_t g_tcb_delta = 0;
 
 // The top of a stack, from its stack pointer, its thread pointer, and `hi`, the end
@@ -1514,11 +1515,16 @@ static void join_init(void) {
   record_stack_top();
   if (!alaska::thread_tracking::my_state.tid)
     alaska::thread_tracking::my_state.tid = syscall(SYS_gettid);
-  // dev-rc: where glibc ends a thread's stack above its thread pointer (see
-  // stack_top_of). Not the main thread's: its thread pointer is not on its stack.
+  // dev-rc: how far glibc ends a thread's stack above its thread pointer, the
+  // furthest seen (see stack_top_of). Not the main thread's: its thread pointer
+  // is not on its stack.
   uintptr_t tp = (uintptr_t)pthread_self(), top = (uintptr_t)alaska::thread_tracking::my_state.stack_top;
-  if (alaska::thread_tracking::my_state.tid != getpid() && top > tp && top - tp < 65536)
-    __atomic_store_n(&g_tcb_delta, top - tp, __ATOMIC_RELAXED);
+  if (alaska::thread_tracking::my_state.tid != getpid() && top > tp && top - tp < 65536) {
+    uintptr_t seen = __atomic_load_n(&g_tcb_delta, __ATOMIC_RELAXED);
+    while (seen < top - tp && !__atomic_compare_exchange_n(&g_tcb_delta, &seen, top - tp, true,
+                                  __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+  }
   setup_signal_handlers();
 }
 
