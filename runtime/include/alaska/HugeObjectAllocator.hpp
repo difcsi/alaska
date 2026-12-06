@@ -63,6 +63,10 @@ namespace alaska {
     // liballocs to claim as a bigalloc. Returns true and fills the outputs on hit.
     bool extent_of(void* interior, void** out_base, size_t* out_size);
 
+    // fork(): held across it, so the child finds the list whole.
+    void fork_lock(void) { m_lock.lock(); }
+    void fork_unlock(void) { m_lock.unlock(); }
+
    private:
     HugeAllocationStrategy strat;
     // Held in a no-stop region (NoStop.h): liballocs and hrealloc take it with no

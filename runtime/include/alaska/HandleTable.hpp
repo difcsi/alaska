@@ -169,6 +169,10 @@ namespace alaska {
 
     void enable_mlock() { do_mlock = true; }
 
+    // fork(): held across it, so the child finds the table whole.
+    void fork_lock(void) { lock.lock(); }
+    void fork_unlock(void) { lock.unlock(); }
+
    protected:
     friend HandleSlab;
 

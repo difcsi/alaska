@@ -114,6 +114,14 @@ namespace alaska {
     }
     size_t total_collected(void) const { return num_collected; }
 
+    // fork(): every shard held across it, so the child finds the buffers whole.
+    void fork_lock(void) {
+      for (auto &s : candidate_shards) s.lock.lock();
+    }
+    void fork_unlock(void) {
+      for (auto &s : candidate_shards) s.lock.unlock();
+    }
+
    protected:
     // --- heap-facing operations, isolated so the trial-deletion algorithm
     // above does not depend on the in-memory layout of an object. Tests
