@@ -114,7 +114,9 @@ namespace alaska {
           ALASKA_REL_IF_LAST | ALASKA_REL_BARRIER | (dec_children ? 0 : ALASKA_REL_NO_DEC));
       let_go_tc = nullptr;
       if (r >= 0) return r == 1;
-      // Not liballocs' to say (it has forgotten the object): freed as without it.
+      // Not liballocs' to say (it has forgotten the object): told of the free all
+      // the same, then freed as without it.
+      if (&__liballocs_notify_alaska_free) __liballocs_notify_alaska_free(m->get_pointer());
     } else if (&__liballocs_notify_alaska_free) {
       if (&__liballocs_alaska_manual_pinned && __liballocs_alaska_manual_pinned(m->get_pointer()))
         return false;

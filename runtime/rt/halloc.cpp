@@ -333,7 +333,9 @@ void alaska_program_free(void *ptr) {
   // below): a barrier meanwhile finds it present, so its reclaim does not free
   // the handle under us and compaction does not move the insert liballocs updates.
   int r = __liballocs_alaska_release(base, ALASKA_REL_PROGRAM);
-  if (r < 0) hfree_unnotified(ptr);  // liballocs has forgotten it
+  // liballocs has forgotten it: told of the free all the same (a record it still
+  // keeps, a region claim, goes with it), then freed.
+  if (r < 0) alaska_hfree_now(ptr);
   ALASKA_KEEP_HANDLE_ALIVE(ptr);
 }
 
