@@ -8,6 +8,8 @@ PFX=$(realpath "$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd 
 # The LLVM tools/build_deps.sh put next to this install (opt/llvm), if any,
 # goes before whatever clang/opt is on PATH: the passes are built against it.
 [ -d "$PFX/../llvm/bin" ] && PATH=$(realpath "$PFX/../llvm/bin"):$PATH
+# So does its gllvm (opt/gllvm): gclang and get-bc.
+[ -d "$PFX/../gllvm/bin" ] && PATH=$(realpath "$PFX/../gllvm/bin"):$PATH
 export PATH=$PFX/bin:$PATH
 export LD_LIBRARY_PATH=$PFX/lib:$LD_LIBRARY_PATH:/lib64:/lib
 
