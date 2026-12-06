@@ -152,8 +152,8 @@ namespace alaska {
     ck::vec<alaska::Mapping *> to_free;
     alaska::gc::nullcount_bm_collect(cands);
     for (auto *m : cands) {
-      // Not live: freed (hfree takes the bit with it, so this is a stale one), or
-      // a slot on the handle allocator's free list, which is_free() would pass.
+      // Not live: freed since its bit was set (a stale bit; hfree normally takes
+      // it), or a slot drained outside a barrier and not yet on its free list.
       if (!ht.is_live_handle(m)) {
         alaska::gc::nullcount_bm_clear(m);
         continue;
@@ -291,8 +291,8 @@ static size_t run_gc(const char *who, bool collect, size_t *proven) {
 #endif
   if (!ran) {
     fprintf(stderr,
-        "alaska: %s did nothing: the runtime declined the barrier (too soon after the last "
-        "one, or a thread did not stop); call it again later\n",
+        "alaska: %s did nothing: the runtime declined the barrier (a thread did not stop); "
+        "call it again later\n",
         who);
   }
   return freed;
@@ -397,7 +397,6 @@ void alaska_dec_refcount_slow(void *ptr, int new_count) {
     auto *m = alaska::Mapping::from_handle_safe(ptr);
     if (m) alaska::Runtime::get().cycle_collector.register_candidate(m);
   }
-  in_refcount_operation = false;
 #endif
 }
 
@@ -431,10 +430,9 @@ void alaska_dec_refcount_slow(void *ptr, int new_count) {
 // inc/dec_refcount would dereference and crash on. HandleTable::is_live_handle does the
 // bounds-check (pure pointer arithmetic, no deref) before any field is read.
 //
-// It uses is_live_handle, NOT valid_handle() + !is_free(): a slot sitting on the handle
-// allocator's free list keeps its invl bit clear (its word is a raw next-link), so
-// is_free() reports it live and the inc/dec below would CAS-corrupt that link. See
-// HandleTable::is_live_handle. (Mirrors CycleCollector::is_collectable.)
+// It uses is_live_handle, NOT valid_handle() + !is_free(): that also rejects a never-used
+// slot and a mapping whose backing lies inside the table, as a free one (invl set by
+// set_next). See HandleTable::is_live_handle. (Mirrors CycleCollector::is_collectable.)
 static inline bool word_is_live_handle(void *p) {
   // Cheap early-out via the alignment invariant (see Mapping::could_be_aligned_handle): only a
   // sign-bit-set word whose >>29 is 8-aligned can name a real slot -- skip the table load otherwise.

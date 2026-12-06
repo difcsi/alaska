@@ -209,8 +209,9 @@ namespace alaska {
     ALASKA_EXPORT bool valid_handle(alaska::Mapping *m) const;
 
     // valid_handle for a word from a conservative scan (dec-on-free, copy-inc,
-    // the store barriers): also rejects a mapping whose backing lies inside the
-    // table, which a free-list link would.
+    // the store barriers): also rejects a free slot (invl, set_next sets it), a
+    // never-used one (no backing), and a mapping whose backing lies inside the
+    // table.
     inline bool is_live_handle(alaska::Mapping *m) const {
       if (m == nullptr) return false;
       // Slot 0 of a slab holds its HandleSlab pointer (INT64_MIN decodes to slab 0's).

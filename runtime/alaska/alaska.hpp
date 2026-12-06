@@ -152,13 +152,13 @@ static_assert(ALASKA_SWAP_OFFSET_BITS + ALASKA_SWAP_SIZE_BITS + ALASKA_SWAP_TAG_
         uint64_t refcount : 14;  // bits 47-60: reference count
         uint64_t pinned : 1;     // bit  61: this handle is pinned currently
         uint64_t invl : 1;       // bit  62: this handle is not mapped (ptr is a free list)
-        uint64_t swap : 1;       // bit  63: this handle is swapped
+        uint64_t swap : 1;       // bit  63: the nullcount hint (kOnNullcountBit), not swap
       } rc __attribute__((packed));
       struct {
         uint64_t misc : 61;   // Some kind of extra info (usually just a pointer)
         uint64_t pinned : 1;  // If this handle is pinned currently.
         uint64_t invl : 1;    // This handle is not mapped. ptr is a free list
-        uint64_t swap : 1;    // This handle is swapped
+        uint64_t swap : 1;    // The nullcount hint (kOnNullcountBit), not swap
       } alt __attribute__((packed));
     };
 
@@ -542,7 +542,7 @@ static_assert(ALASKA_SWAP_OFFSET_BITS + ALASKA_SWAP_SIZE_BITS + ALASKA_SWAP_TAG_
     // bits [29,31] of the word -- are clear. One mask test rejects ~15/16 of arbitrary stack/
     // register words before any handle-table load or Runtime::get(). NECESSARY, NOT SUFFICIENT:
     // a caller that passes this must still run HandleTable::is_live_handle (bounds + is_free +
-    // backing) -- a freed slot's raw free-list link is aligned and in-range but must be rejected.
+    // backing) -- a freed slot is aligned and in-range but must be rejected.
     // Real handles are never filtered: an object offset < 2^29 leaves bits [29,31] zero.
     static ALASKA_INLINE bool could_be_aligned_handle(void *ptr) {
       constexpr unsigned kShift = ALASKA_SIZE_BITS - ALASKA_SQUEEZE_BITS;

@@ -21,9 +21,9 @@ extern void *alaska_halloc(size_t sz) NOEXCEPT;  // __attribute__((alloc_size(1)
 // `size`
 extern void *alaska_hcalloc(size_t nmemb, size_t size);
 
-// Realloc a handle. This function will always return the original handle, as it
-// just needs to reallocate the backing memory. Thus, if your application relies
-// on realloc returning something different, you should be careful!
+// Realloc a handle. A handle that stays under the huge-object threshold keeps its
+// value: only the backing memory moves. One that crosses it (handle to raw, raw to
+// handle) comes back as a new value, and the old one is freed, as realloc does.
 extern void *alaska_hrealloc(void *handle, size_t sz);
 
 // Free a given handle. Is a no-op if ptr=null.
@@ -66,8 +66,9 @@ extern int alaska_liballocs_free(void *backing_base, unsigned long how);
 // and async-signal-safe.
 extern int alaska_world_stopped_by_me(void);
 
-// Free a handle's object now: the genuine backing free that alaska_hfree wraps,
-// for callers that must not be caught by an interposed alaska_hfree.
+// The genuine backing free that alaska_hfree wraps, for callers that must not be
+// caught by an interposed alaska_hfree: it tells liballocs now; with deferred
+// dec-on-free (the default) the backing free itself waits for the queue's drain.
 extern void alaska_hfree_now(void *ptr);
 
 extern size_t alaska_usable_size(void *ptr);

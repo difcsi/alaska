@@ -494,7 +494,6 @@ namespace alaska {
 
 
   LTO_INLINE void ThreadCache::free_object(alaska::Mapping &m, void *ptr) {
-    // auto *header = alaska::ObjectHeader::from(ptr);
     auto *heap_page = FTR_EXPR("GetPage", alaska::Heap::get_page(ptr));
     bool heap_owned = FTR_EXPR("ChkOwner", heap_page->is_owned_by(this));
 
@@ -807,8 +806,10 @@ namespace alaska {
     drain_inc_locked();
   }
 
-  // Apply the log in order. An entry whose handle was freed since is skipped: its
-  // word is a free-list link now. Decrements were not deferred, so one may have
+  // Apply the log in order. An entry whose handle was freed since is skipped (not
+  // live); one whose slot was handed out again meanwhile gives the new handle the
+  // stale +1, a leak, never a wrong free. (No slot is handed out again within a
+  // barrier, nor, since drains outside one keep their slots, between two.) Decrements were not deferred, so one may have
   // run before an increment it follows in eager order, and the GC's sets are put
   // right here: an increment that brings a handle back to 0 (the decrement wrapped
   // the count) puts it on the zero-refcount set, as that decrement would have;

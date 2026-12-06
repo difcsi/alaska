@@ -69,9 +69,9 @@ namespace alaska {
   }
 
   bool CycleCollector::is_collectable(alaska::Mapping *m) {
-    // is_live_handle, not valid_handle() + !is_free(): a slot on the handle allocator's free
-    // list keeps its invl bit clear (its word is a raw next-link), so is_free() reports it
-    // live -- and trial deletion's inc/dec_refcount would then CAS-corrupt that link. See
+    // is_live_handle, not valid_handle() + !is_free(): it also bounds-checks the slot
+    // before reading it, and rejects a mapping whose backing lies inside the table or is
+    // null. (A free-list slot has invl set: set_next sets it.) See
     // HandleTable::is_live_handle.
     return rt.handle_table.is_live_handle(m);
   }

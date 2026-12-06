@@ -172,7 +172,7 @@ extern "C" void *__alaska_leak(void *ptr) { return alaska_translate(ptr); }
 // (Mapping::inc_refcount, now inline in alaska.hpp) inlined, instead of a PLT call
 // into the shared library on every store. Only the rare bookkeeping case -- a
 // handle reaching refcount 1 while it is still on the zero-refcount nullcount list
-// -- is handed to an out-of-line slow path (it needs the lock-protected map, so it
+// -- is handed to an out-of-line slow path (it clears the nullcount bitmap's bit, so it
 // is not worth inlining and only fires after a prior dec-to-zero).
 extern "C" void alaska_inc_refcount_nullcount(void *ptr);
 
