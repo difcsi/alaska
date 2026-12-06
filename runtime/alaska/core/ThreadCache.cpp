@@ -44,6 +44,7 @@ extern "C" void alaska_dec_refcount(void *handle) __attribute__((weak));
 
 #if ALASKA_ENABLE_DEFER_RC
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 
@@ -526,9 +527,19 @@ namespace alaska {
 
     auto *handle_slab = FTR_EXPR("GetSlab", this->runtime.handle_table.get_slab(m));
 #if ALASKA_ENABLE_REFCOUNT
+    // Said once, to stderr through write(2) (a barrier's drain may free with the
+    // world stopped): a count over 1 at a free is legitimate (words the passes do
+    // not count, a count that wrapped), and every one of them flooded stdout.
     if (unlikely(m->get_refcount() > 1)) {
-      alaska::printf("Warning: Freeing handle %p with a > 1 refcount %lu\n", handle,
-                     m->get_refcount());
+      static int said = 0;
+      if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) {
+        char msg[160];
+        int n = snprintf(msg, sizeof(msg),
+            "alaska: handle %p was freed with refcount %lu (> 1): a reference may outlive "
+            "it; said once\n",
+            handle, (unsigned long)m->get_refcount());
+        if (n > 0) (void)!write(STDERR_FILENO, msg, n);
+      }
     }
 #endif
 #if ALASKA_ENABLE_CYCLE_COLLECTION

@@ -1631,11 +1631,17 @@ static void alaska_barrier_signal_handler(int sig, siginfo_t* info, void* ptr) {
       }
 
       {
-        // write(2), not printf: the interrupted code may hold stdout's lock.
-        char msg[96];
-        int n = snprintf(msg, sizeof(msg), "ManagedUntracked: pc:0x%zx sig:%d invl:%d!\n",
-                         return_address, sig, invalid_state_abort);
-        if (n > 0) (void)!write(STDOUT_FILENO, msg, n);
+        // write(2), not printf: the interrupted code may hold stdout's lock. To
+        // stderr, once: never the program's stdout.
+        static int said = 0;
+        if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) {
+          char msg[160];
+          int n = snprintf(msg, sizeof(msg),
+              "alaska: a thread stopped in compiled code away from a safepoint (pc 0x%zx, "
+              "signal %d); said once\n",
+              return_address, sig);
+          if (n > 0) (void)!write(STDERR_FILENO, msg, n);
+        }
       }
       if (sig == SIGILL) {
         self->join_status = ALASKA_JOIN_REASON_ABORT;
