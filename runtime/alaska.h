@@ -36,7 +36,13 @@ extern void alaska_hfree(void *ptr);
 // The program's free when liballocs is loaded: alaska lets go of the object as
 // the program's (liballocs' release, ALASKA_REL_PROGRAM), and liballocs frees it
 // if no other policy holds it. A handle still referenced (refcount > 0) is left
-// to the GC, as a cycle candidate. Without liballocs it is alaska_hfree_now.
+// to the GC, as a cycle candidate. Two kinds of handle are kept for good:
+//  - in a build without reference counts, every handle the program frees (it
+//    may still be referenced; a client's hold on a handle is a count): kept, and
+//    never freed while liballocs is loaded;
+//  - in a reference-counting build without the cycle collector, a counted handle
+//    the program frees: kept, and nothing ever frees it.
+// Without liballocs it is alaska_hfree_now.
 extern void alaska_program_free(void *ptr);
 // liballocs' real free of the object at `backing_base`, called by liballocs only,
 // once no lifetime policy holds the object; it never notifies liballocs back.
