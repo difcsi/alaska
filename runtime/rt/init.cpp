@@ -17,6 +17,7 @@
 #include <alaska/alaska.hpp>
 #include <rt/barrier.hpp>
 #include <rt/refcount.hpp>
+#include <alaska/handles/gc_bitmaps.hpp>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -551,6 +552,9 @@ void __attribute__((constructor(102))) alaska_init(void) {
 #endif
   // Trigger the current() bootstrap swap now so the hot path skips init checks.
   alaska::ThreadCache::current();
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+  alaska::gc::nullcount_reserve();  // not first from a decrement in a barrier
+#endif
   pthread_atfork(fork_prepare, fork_parent, fork_child);
 #if ALASKA_BARRIER_THREAD_ENABLED
   if (getenv("ALASKA_NO_BARRIER_THREAD") == nullptr) {

@@ -51,6 +51,7 @@ namespace alaska::gc {
   // atomic OR/AND with no rehash and no resize -- a mutator parked mid-update can
   // never leave it inconsistent, so the in-barrier scan needs no lock and never
   // skips a cycle. (It replaced a lock-guarded hashmap; see refcount.cpp.)
+  void nullcount_reserve(void);  // at init: never mmap'd first in a barrier
   void nullcount_bm_set(alaska::Mapping *m);    // dec->0: mark zero-refcount
   void nullcount_bm_clear(alaska::Mapping *m);  // inc->1 / free: unmark
   // Append every currently-set handle to `out`. World-stopped (barrier) scan.

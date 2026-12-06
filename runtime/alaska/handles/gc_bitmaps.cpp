@@ -44,23 +44,35 @@ namespace alaska::gc {
       return ht.capacity() * alaska::HandleTable::slab_capacity;
     }
 
-    // Resize (if needed) and zero a bitmap to cover the current table capacity.
-    // Runs on the barrier thread before the barrier -- allocation here is fine.
+    // As the nullcount bitmap's (below): any table the process will reach.
+    constexpr size_t kBitmapSlots() {
+      return alaska::HandleTable::handle_count + 1 < (1UL << 28) ? alaska::HandleTable::handle_count + 1
+                                                                 : 1UL << 28;
+    }
+
+    // Zero a bitmap to cover the current table capacity. Runs before the barrier
+    // signals anyone. dev-rc: the storage is reserved once, for the largest table
+    // (MAP_NORESERVE: only the words a table reaches are ever touched), and never
+    // freed: a straggler of a failed barrier may still be marking into it, and
+    // nothing is allocated here.
     void clear(Bitmap &b) {
+      if (b.words == nullptr) {
+        b.nwords = (kBitmapSlots() + 63) / 64;
+        void *mem = mmap(nullptr, b.nwords * sizeof(uint64_t), PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        ALASKA_ASSERT(mem != MAP_FAILED, "failed to reserve a barrier bitmap");
+        b.words = (uint64_t *)mem;
+      }
       auto &ht = alaska::Runtime::get().handle_table;
       b.base = (uintptr_t)ht.get_base();
       size_t need_bits = table_slot_count();
-      size_t need_words = (need_bits + 63) / 64;
-      if (need_words > b.nwords) {
-        uint64_t *nw = (uint64_t *)alaska_internal_calloc(need_words, sizeof(uint64_t));
-        if (b.words) alaska_internal_free(b.words);
-        b.words = nw;
-        b.nwords = need_words;
-      } else if (b.words) {
-        memset(b.words, 0, b.nwords * sizeof(uint64_t));
-      }
-      // Publish the new bit capacity last, after storage/base are in place, so a
-      // concurrent mark() either sees the old (cleared) state or the new one.
+      if (need_bits > b.nwords * 64) need_bits = b.nwords * 64;
+      // What the last barrier may have marked, and what this one may.
+      size_t was_bits = __atomic_load_n(&b.nbits, __ATOMIC_RELAXED);
+      size_t bits = was_bits > need_bits ? was_bits : need_bits;
+      memset(b.words, 0, (bits + 63) / 64 * sizeof(uint64_t));
+      // Publish the new bit capacity last, after base is in place, so a concurrent
+      // mark() either sees the old (cleared) state or the new one.
       __atomic_store_n(&b.nbits, need_bits, __ATOMIC_RELEASE);
     }
 
@@ -171,6 +183,8 @@ namespace alaska::gc {
       return aw < g_nullcount.nwords ? aw : g_nullcount.nwords;
     }
   }  // namespace
+
+  void nullcount_reserve(void) { nullcount_init(); }
 
   void nullcount_bm_set(alaska::Mapping *m) {
     nullcount_init();
