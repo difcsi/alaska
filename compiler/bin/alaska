@@ -247,6 +247,11 @@ elif [ "$phase" = "compile" ]; then
 	exit
 else
 
+	# A failed step below stops the driver (set -e) and drops what it made: the
+	# first link leaves an untransformed program at the output path, which make
+	# would take as up to date.
+	trap 'rm -f "$OUTFILE" "$OUTFILE.bc" "$OUTFILE.bc.o" "$OUTFILE.ll" "$OUTFILE.base" "$OUTFILE.base_input" "$OUTFILE.base.bc" "$OUTFILE.base.bc.o" "$OUTFILE.base.ll"' ERR
+
 	# If the program is being linked, link it as the user requests, then
 	# use get-bc to run our pass on it behind the scenes :)
 	$GCLANG -O1 -Xclang -disable-llvm-passes -Wno-unused-command-line-argument -I${PFX}/include ${COLLECT_CLANG_ARGS[@]} ${ALASKA_CFG_FLAGS[@]} ${LDFLAGS}
