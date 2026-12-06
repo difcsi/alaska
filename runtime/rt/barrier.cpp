@@ -1096,29 +1096,87 @@ void dump_thread_states(void) {
 
 
 
-// A failed barrier: name each thread that did not stop, once per thread.
-// write(2), not stdio: a thread that joined may have stopped inside stdio.
-static void say_not_stopped(AlaskaThreadState* state, int epoch) {
+// A line of a task's /proc file, by system calls (no stdio: a stopped thread may
+// hold its locks): the text after `key` in /proc/self/task/<tid>/<file>, or null.
+static const char* task_proc_line(long tid, const char* file, const char* key, char* buf,
+                                  size_t size) {
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/self/task/%ld/%s", tid, file);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return nullptr;
+  ssize_t n = read(fd, buf, size - 1);
+  close(fd);
+  if (n <= 0) return nullptr;
+  buf[n] = '\0';
+  const char* at = strstr(buf, key);
+  return at ? at + strlen(key) : nullptr;
+}
+
+// Does the thread block the barrier's signal (SigBlk in its status)?
+static bool task_blocks_usr2(long tid) {
+  char buf[4096];
+  const char* c = task_proc_line(tid, "status", "\nSigBlk:", buf, sizeof(buf));
+  if (!c) return false;
+  while (*c == ' ' || *c == '\t') c++;
+  unsigned long long mask = 0;
+  for (;; c++) {
+    int d = *c >= '0' && *c <= '9' ? *c - '0' : *c >= 'a' && *c <= 'f' ? *c - 'a' + 10 : -1;
+    if (d < 0) break;
+    mask = mask * 16 + d;
+  }
+  return (mask >> (SIGUSR2 - 1)) & 1;
+}
+
+// A failed barrier: name each thread that did not stop, once per thread, with
+// its name (a library's helper thread is not the program's to change). With
+// `blocked_only`, those that block the barrier's signal. write(2), not stdio: a
+// thread that joined may have stopped inside stdio.
+static void say_not_stopped(AlaskaThreadState* state, int epoch, bool blocked_only) {
   if (__atomic_load_n(&state->joined_epoch, __ATOMIC_ACQUIRE) == epoch) return;
   if (state->said_no_stop) return;
+  if (blocked_only && !task_blocks_usr2(state->tid)) return;
   state->said_no_stop = true;
-  char msg[300];
+  char comm[32] = "?", *nl;
+  if (task_proc_line(state->tid, "comm", "", comm, sizeof(comm)) && (nl = strchr(comm, '\n')))
+    *nl = '\0';
+  char msg[400];
   int n = snprintf(msg, sizeof(msg),
-      "alaska: thread %ld did not stop for a barrier within 1s: it blocks SIGUSR2 or sits "
-      "in a long no-stop region; the GC and compaction are paused while it does not "
-      "answer (unblock SIGUSR2 in it, or shorten the region)\n",
-      state->tid);
+      "alaska: thread %ld (%s) did not stop for a barrier: it blocks SIGUSR2 (often a "
+      "library's helper thread: timers, AIO) or sits in a long no-stop region; the GC and "
+      "compaction are paused while it does not answer\n",
+      state->tid, comm);
   if (n > 0) (void)!write(STDERR_FILENO, msg, n);
 }
 
-static void say_not_stopped(int epoch) {
+static void say_not_stopped(int epoch, bool blocked_only) {
   alaska::thread_tracking::threads().for_each_locked([&](auto thread, AlaskaThreadState* state) {
-    if (state != &alaska::thread_tracking::my_state) say_not_stopped(state, epoch);
+    if (state != &alaska::thread_tracking::my_state) say_not_stopped(state, epoch, blocked_only);
   });
   for (int i = 0; i < g_untracked_hi; i++) {
     Untracked* u = &g_untracked[i];
-    if (u->tid != 0 && u->epoch == epoch && !u->gone && !u->zombie) say_not_stopped(&u->st, epoch);
+    if (u->tid != 0 && u->epoch == epoch && !u->gone && !u->zombie)
+      say_not_stopped(&u->st, epoch, blocked_only);
   }
+}
+
+// Does a thread that has not joined barrier `e` block its signal? It would not
+// join in the second either: fail now, not after a second with the world stopped.
+// (One that blocks it only for a moment has unblocked it by now; one that blocks
+// it just after this look is caught by the second.)
+static bool one_blocks_usr2(int e) {
+  bool found = false;
+  alaska::thread_tracking::threads().for_each_locked([&](auto thread, AlaskaThreadState* state) {
+    if (state == &alaska::thread_tracking::my_state || found) return;
+    if (__atomic_load_n(&state->joined_epoch, __ATOMIC_ACQUIRE) != e && task_blocks_usr2(state->tid))
+      found = true;
+  });
+  for (int i = 0; i < g_untracked_hi && !found; i++) {
+    Untracked* u = &g_untracked[i];
+    if (u->tid == 0 || u->epoch != e || u->gone || u->zombie) continue;
+    if (__atomic_load_n(&u->st.joined_epoch, __ATOMIC_ACQUIRE) != e && task_blocks_usr2(u->tid))
+      found = true;
+  }
+  return found;
 }
 
 bool alaska::barrier::begin(void) {
@@ -1213,11 +1271,16 @@ bool alaska::barrier::begin(void) {
       if (more > 0) continue;  // signal them at once
       break;
     }
+    if (retries == 10 && one_blocks_usr2(epoch)) {
+      success = false;
+      say_not_stopped(epoch, true);
+      break;
+    }
     if (retries++ >= 1000) {
       // Not everyone arrived: nothing may run with a thread still going. Release
       // the ones that did; with_barrier skips the callback.
       success = false;
-      say_not_stopped(epoch);
+      say_not_stopped(epoch, false);
       break;
     }
     usleep(1000);  // lazy optimization

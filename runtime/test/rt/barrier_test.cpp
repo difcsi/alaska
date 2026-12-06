@@ -40,13 +40,22 @@ TEST(Barrier, AThreadThatCalledPthreadExitIsNotWaitedFor) {
 }
 
 // A registered thread that never answers (here it blocks the barrier's signal)
-// fails the barrier after a second, with every lock released; nothing ran, and it
-// says so, naming the thread once. Once the thread answers again, barriers work.
+// fails the barrier, with every lock released; nothing ran, and it says so,
+// naming the thread once. As it blocks the signal, at once, not after a second.
+// Once the thread answers again, barriers work.
+static bool soon(std::chrono::steady_clock::time_point t0) {
+  return std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(500);
+}
+
 TEST(Barrier, AThreadThatNeverStopsFailsTheBarrierCleanly) {
   std::atomic<int> step{0};
   std::atomic<long> tid{0};
+  // From before the thread exists: the periodic barrier may stop this thread before
+  // it sees step 1, and fail on the new one meanwhile.
+  testing::internal::CaptureStderr();
   std::thread t([&] {
     tid = syscall(SYS_gettid);
+    pthread_setname_np(pthread_self(), "blocks-usr2");
     sigset_t usr2;
     sigemptyset(&usr2);
     sigaddset(&usr2, SIGUSR2);
@@ -58,11 +67,12 @@ TEST(Barrier, AThreadThatNeverStopsFailsTheBarrierCleanly) {
     while (step != 4) sched_yield();
   });
   while (step != 1) sched_yield();
-  testing::internal::CaptureStderr();
+  auto t0 = std::chrono::steady_clock::now();
   alaska_refcount_reclaim();
+  EXPECT_TRUE(soon(t0));
   std::string err = testing::internal::GetCapturedStderr();
   EXPECT_NE(err.find("alaska_refcount_reclaim did nothing"), std::string::npos) << err;
-  std::string named = "thread " + std::to_string(tid.load()) + " did not stop";
+  std::string named = "thread " + std::to_string(tid.load()) + " (blocks-usr2) did not stop";
   EXPECT_NE(err.find(named), std::string::npos) << err;
   testing::internal::CaptureStderr();
   alaska_refcount_reclaim();
@@ -80,8 +90,8 @@ TEST(Barrier, AThreadThatNeverStopsFailsTheBarrierCleanly) {
 }
 
 // The same for a thread libc's pthread_create made, which never registered with
-// the barrier: it is stopped like any other, so one that does not answer fails
-// the barrier, and the barrier thread backs off from it.
+// the barrier: it is stopped like any other, so one that blocks the signal fails
+// the barrier at once, and the barrier thread backs off from it.
 TEST(Barrier, AnUntrackedThreadThatNeverStopsFailsTheBarrierCleanly) {
   std::atomic<int> step{0};
   std::atomic<long> tid{0};
@@ -90,6 +100,7 @@ TEST(Barrier, AnUntrackedThreadThatNeverStopsFailsTheBarrierCleanly) {
   testing::internal::CaptureStderr();
   LibcThread t([&] {
     tid = syscall(SYS_gettid);
+    pthread_setname_np(pthread_self(), "blocks-usr2");
     sigset_t usr2;
     sigemptyset(&usr2);
     sigaddset(&usr2, SIGUSR2);
@@ -102,11 +113,13 @@ TEST(Barrier, AnUntrackedThreadThatNeverStopsFailsTheBarrierCleanly) {
   });
   EXPECT_TRUE(t.ok());
   while (t.ok() && step != 1) sched_yield();
+  auto t0 = std::chrono::steady_clock::now();
   alaska_refcount_reclaim();
+  EXPECT_TRUE(soon(t0));
   std::string err = testing::internal::GetCapturedStderr();
   ASSERT_TRUE(t.ok());
   EXPECT_NE(err.find("alaska_refcount_reclaim did nothing"), std::string::npos) << err;
-  std::string named = "thread " + std::to_string(tid.load()) + " did not stop";
+  std::string named = "thread " + std::to_string(tid.load()) + " (blocks-usr2) did not stop";
   EXPECT_NE(err.find(named), std::string::npos) << err;
   testing::internal::CaptureStderr();
   if (alaska_barrier_period_ms() != 0) {
