@@ -41,6 +41,10 @@ struct AlaskaThreadState {
   // did not stop.
   long tid;
   bool said_no_stop;
+  // dev-rc: the barrier whose signal handler it is in (stored first thing), and
+  // how many looks in a row that barrier saw it block SIGUSR2 (barrier.cpp).
+  int arrived_epoch;
+  int blocked_epoch, blocked_looks;
 #define ALASKA_JOIN_REASON_NOT_JOINED -1        // This thread has not joined the barrier.
 #define ALASKA_JOIN_REASON_SIGNAL 0        // This thread was signalled.
 #define ALASKA_JOIN_REASON_SAFEPOINT 1     // This thread was at a safepoint

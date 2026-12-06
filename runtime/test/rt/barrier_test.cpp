@@ -42,7 +42,8 @@ TEST(Barrier, AThreadThatCalledPthreadExitIsNotWaitedFor) {
 
 // A registered thread that never answers (here it blocks the barrier's signal)
 // fails the barrier, with every lock released; nothing ran, and it says so,
-// naming the thread once. As it blocks the signal, at once, not after a second.
+// naming the thread once. As it blocks the signal, soon (at a second look 90 ms
+// after the first), not after a second.
 // Once the thread answers again, barriers work.
 static bool soon(std::chrono::steady_clock::time_point t0) {
   return std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(500);
@@ -178,6 +179,33 @@ TEST(Barrier, AnUntrackedStackThatCannotBeReadStopsTheGC) {
   EXPECT_NE(err.find(named + "(it never registered, and its stack cannot be read)"),
       std::string::npos)
       << err;
+}
+
+// A thread that blocks the barrier's signal for a moment (as posix_spawn does while
+// its child execs) is waited for, not taken for one that never answers: the
+// barrier runs once it unblocks. One of each kind of thread.
+TEST(Barrier, AThreadThatBlocksTheSignalForAMomentIsWaitedFor) {
+  std::atomic<int> ready{0};
+  auto body = [&] {
+    sigset_t usr2;
+    sigemptyset(&usr2);
+    sigaddset(&usr2, SIGUSR2);
+    pthread_sigmask(SIG_BLOCK, &usr2, nullptr);
+    ready++;
+    usleep(20 * 1000);
+    pthread_sigmask(SIG_UNBLOCK, &usr2, nullptr);
+  };
+  testing::internal::CaptureStderr();
+  std::thread a(body);
+  LibcThread b(body);
+  EXPECT_TRUE(b.ok());
+  while (ready != (b.ok() ? 2 : 1)) sched_yield();
+  alaska_refcount_reclaim();
+  a.join();
+  b.join();
+  std::string err = testing::internal::GetCapturedStderr();
+  EXPECT_EQ(err.find("did nothing"), std::string::npos) << err;
+  EXPECT_EQ(err.find("did not stop"), std::string::npos) << err;
 }
 
 // Under a /proc of another pid namespace (unshare -p without a /proc of its own),

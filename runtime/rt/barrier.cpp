@@ -1200,7 +1200,7 @@ static bool task_blocks_usr2(long tid) {
 static void say_not_stopped(AlaskaThreadState* state, int epoch, bool blocked_only) {
   if (__atomic_load_n(&state->joined_epoch, __ATOMIC_ACQUIRE) == epoch) return;
   if (state->said_no_stop) return;
-  if (blocked_only && !task_blocks_usr2(state->tid)) return;
+  if (blocked_only && (state->blocked_epoch != epoch || state->blocked_looks < 2)) return;
   state->said_no_stop = true;
   char comm[32] = "?", *nl;
   if (task_proc_line(state->tid, "comm", "", comm, sizeof(comm)) && (nl = strchr(comm, '\n')))
@@ -1225,21 +1225,43 @@ static void say_not_stopped(int epoch, bool blocked_only) {
   }
 }
 
-// Does a thread that has not joined barrier `e` block its signal? It would not
-// join in the second either: fail now, not after a second with the world stopped.
-// (One that blocks it only for a moment has unblocked it by now; one that blocks
-// it just after this look is caught by the second.)
+// A look, in barrier `e`, at a thread that has not come: does it block the signal?
+// Two looks in a row that say so: it would not come within the second either.
+// A thread in the handler also shows SIGUSR2 blocked (the handler masks it): one
+// that has arrived is not looked at. Returns whether it has blocked at two looks.
+static bool look_blocks_usr2(AlaskaThreadState* state, int e) {
+  if (__atomic_load_n(&state->arrived_epoch, __ATOMIC_ACQUIRE) == e) return false;
+  if (!task_blocks_usr2(state->tid) ||
+      __atomic_load_n(&state->arrived_epoch, __ATOMIC_ACQUIRE) == e) {
+    state->blocked_looks = 0;
+    return false;
+  }
+  if (state->blocked_epoch != e) {
+    state->blocked_epoch = e;
+    state->blocked_looks = 0;
+  }
+  return ++state->blocked_looks >= 2;
+}
+
+// Does a thread that has not come to barrier `e` block its signal, at this look and
+// the one before (90 ms apart)? It would not come in the second either: fail now,
+// not after a second with the world stopped. One that blocks it for a while
+// (posix_spawn waiting for its child to exec, a library's critical section) has
+// unblocked it by the second look; one that blocks it just after a look is caught
+// by the second. A thread that has become a zombie is not waited for.
 static bool one_blocks_usr2(int e) {
   bool found = false;
   alaska::thread_tracking::threads().for_each_locked([&](auto thread, AlaskaThreadState* state) {
-    if (state == &alaska::thread_tracking::my_state || found) return;
-    if (__atomic_load_n(&state->joined_epoch, __ATOMIC_ACQUIRE) != e && task_blocks_usr2(state->tid))
-      found = true;
+    if (state == &alaska::thread_tracking::my_state) return;
+    if (look_blocks_usr2(state, e)) found = true;
   });
-  for (int i = 0; i < g_untracked_hi && !found; i++) {
+  for (int i = 0; i < g_untracked_hi; i++) {
     Untracked* u = &g_untracked[i];
     if (u->tid == 0 || u->epoch != e || u->gone || u->zombie) continue;
-    if (__atomic_load_n(&u->st.joined_epoch, __ATOMIC_ACQUIRE) != e && task_blocks_usr2(u->tid))
+    if (__atomic_load_n(&u->st.joined_epoch, __ATOMIC_ACQUIRE) == e) continue;
+    if (task_is_zombie(u->tid))
+      u->zombie = true;
+    else if (look_blocks_usr2(&u->st, e))
       found = true;
   }
   return found;
@@ -1347,7 +1369,7 @@ bool alaska::barrier::begin(void) {
       // listing, however it changes, keeps the barrier going.
       relisted = true;
     }
-    if (retries == 10 && one_blocks_usr2(epoch)) {
+    if (retries % 90 == 10 && one_blocks_usr2(epoch)) {
       success = false;
       say_not_stopped(epoch, true);
       break;
@@ -1414,10 +1436,6 @@ struct SavedErrno {
 
 static void alaska_barrier_signal_handler(int sig, siginfo_t* info, void* ptr) {
   SavedErrno saved_errno;
-  // In a no-stop region (see NoStop.hpp): not now. The orchestrator signals
-  // again until the thread joins.
-  if (sig == SIGUSR2 && alaska::no_stop_depth > 0) return;
-
   // No barrier open: a signal that outlived the barrier it was for.
   int epoch = __atomic_load_n(&rv_epoch, __ATOMIC_ACQUIRE);
   if ((epoch & 1) == 0) return;
@@ -1428,6 +1446,13 @@ static void alaska_barrier_signal_handler(int sig, siginfo_t* info, void* ptr) {
   Untracked* untracked = untracked_find(syscall(SYS_gettid), epoch);
   if (!untracked && alaska::thread_tracking::my_state.tid == 0) return;
   AlaskaThreadState* self = untracked ? &untracked->st : &alaska::thread_tracking::my_state;
+  // It takes the signal: whatever its mask shows while it is in here (the handler
+  // masks SIGUSR2), it does not block it (one_blocks_usr2).
+  __atomic_store_n(&self->arrived_epoch, epoch, __ATOMIC_RELEASE);
+
+  // In a no-stop region (see NoStop.hpp): not now. The orchestrator signals
+  // again until the thread joins. (Only loads and gettid above: no lock.)
+  if (sig == SIGUSR2 && alaska::no_stop_depth > 0) return;
 
   ucontext_t* ucontext = (ucontext_t*)ptr;
   uintptr_t return_address = 0;
