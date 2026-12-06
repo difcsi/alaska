@@ -1321,13 +1321,16 @@ bool alaska::barrier::begin(void) {
       success = false;
       say_abort();
     }
+    bool relisted = false;
     if (!sent_signal) {
       // Every listed thread has stopped: one it made before it stopped is listed now.
       int more = listed == -1 ? 0 : untracked_discover(epoch, false);
       if (more < 0) untracked_cannot(more);
       if (more == -2) success = false;
-      if (more > 0) continue;  // signal them at once
-      break;
+      if (more <= 0) break;
+      // Signal them at once. The round counts toward the second all the same: no
+      // listing, however it changes, keeps the barrier going.
+      relisted = true;
     }
     if (retries == 10 && one_blocks_usr2(epoch)) {
       success = false;
@@ -1341,7 +1344,7 @@ bool alaska::barrier::begin(void) {
       say_not_stopped(epoch, false);
       break;
     }
-    usleep(1000);  // lazy optimization
+    if (!relisted) usleep(1000);  // lazy optimization
   }
 
   if (success) {
