@@ -22,6 +22,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <signal.h>
+#include <dirent.h>
+#include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/syscall.h>
 #include <ck/queue.h>
 
 
@@ -73,6 +79,45 @@ static pthread_t barrier_thread;
 // its own GC thread), and the nested barrier handler runs against half-torn-down
 // state. Plain volatile sig_atomic_t is enough -- single writer, single reader.
 static volatile sig_atomic_t barrier_thread_should_stop = 0;
+
+// Whether the calling thread and a main thread that called pthread_exit (a zombie
+// until the process ends) are all that is left of the process. Main's state first:
+// one read while it lives.
+static bool only_a_dead_main_left(void) {
+  long pid = getpid(), me = syscall(SYS_gettid);
+  if (me == pid) return false;
+  char path[64], buf[256];
+  snprintf(path, sizeof(path), "/proc/self/task/%ld/stat", pid);
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) {
+    static bool said = false;
+    if (!said)
+      fprintf(stderr,
+          "alaska: cannot read %s (%s): if main calls pthread_exit, the process will not end "
+          "when its other threads do. Fix: make /proc readable to the program\n",
+          path, strerror(errno));
+    said = true;
+    return false;
+  }
+  ssize_t len = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (len <= 0) return false;
+  buf[len] = '\0';
+  char *paren = strrchr(buf, ')');  // the state follows the name, which may hold anything
+  if (paren == nullptr || paren[1] != ' ' || paren[2] != 'Z') return false;
+  DIR *d = opendir("/proc/self/task");
+  if (d == nullptr) return false;
+  int n = 0, known = 0;
+  while (struct dirent *e = readdir(d)) {
+    if (e->d_name[0] == '.') continue;
+    long t = atol(e->d_name);
+    n++;
+    known += t == pid || t == me;
+  }
+  closedir(d);
+  return n == 2 && known == 2;
+}
+
 static void *barrier_thread_func(void *) {
   // Make sure this thread owns a thread cache before it ever enters a barrier:
   // lazily creating one needs locks that with_barrier already holds. The cycle
@@ -84,6 +129,13 @@ static void *barrier_thread_func(void *) {
   while (!barrier_thread_should_stop) {
     usleep(50 * 1000);
     if (barrier_thread_should_stop) break;
+    // glibc ends the process when its last thread exits, and this thread would keep
+    // it from ever being the last: once main has called pthread_exit and every other
+    // thread has ended, end it as glibc would.
+    if (only_a_dead_main_left()) {
+      barrier_thread_should_stop = 1;
+      exit(0);
+    }
     auto &rt = alaska::Runtime::get();
 
 #if ALASKA_ENABLE_CYCLE_COLLECTION
@@ -191,7 +243,8 @@ static void *barrier_thread_func(void *) {
 // is still intact here -- destructors have not run yet).
 static void alaska_stop_barrier_thread(void) {
   barrier_thread_should_stop = 1;
-  pthread_join(barrier_thread, NULL);
+  // Not when the barrier thread itself ends the process (only_a_dead_main_left).
+  if (!pthread_equal(pthread_self(), barrier_thread)) pthread_join(barrier_thread, NULL);
 #if ALASKA_ENABLE_REFCOUNT
   // Final flush of the deferred-RC increment logs now that the periodic barrier is gone, so the
   // exit-time event dump / handle census reflect every increment -- otherwise the last <=1 epoch
