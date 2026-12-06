@@ -728,7 +728,15 @@ static thread_local int in_barrier_handler = 0;
 
 static void alaska_barrier_signal_handler_impl(int sig, siginfo_t* info, void* ptr);
 
+// The interrupted code's errno, put back on every return: the handler's system
+// calls (the futex waits of rv_park, sigaction) may set it.
+struct SavedErrno {
+  int saved = errno;
+  ~SavedErrno() { errno = saved; }
+};
+
 static void alaska_barrier_signal_handler(int sig, siginfo_t* info, void* ptr) {
+  SavedErrno saved_errno;
   // In a no-stop region (see NoStop.h): not now. The orchestrator signals
   // again until the thread joins.
   if (sig == SIGUSR2 && alaska_no_stop_depth > 0) return;
