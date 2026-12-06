@@ -773,14 +773,17 @@ namespace alaska {
     deferred_frees.clear_with_capacity();
     deferred_bytes = 0;
     // No barrier has come for a long while (none runs: ALASKA_NO_BARRIER_THREAD,
-    // or each fails): the slots pile up. Said once.
+    // or each fails, as while a thread blocks SIGUSR2): the slots pile up. Said once.
     static constexpr size_t kHeldSlotsWarn = 1 << 20;
     static int said = 0;
-    if ((size_t)held_slots.size() >= kHeldSlotsWarn && !__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+    if ((size_t)held_slots.size() >= kHeldSlotsWarn &&
+        !__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
       fprintf(stderr,
           "alaska: over %zu freed handle slots wait for a barrier to reuse them, and none has "
           "run: they are memory the program cannot have back. Fix: let the barrier thread run "
-          "(unset ALASKA_NO_BARRIER_THREAD), or call alaska_refcount_reclaim()\n",
+          "(unset ALASKA_NO_BARRIER_THREAD), or call alaska_refcount_reclaim(); if a thread "
+          "never stops for a barrier (it blocks SIGUSR2: see the \"did not stop for a "
+          "barrier\" warning, which names it), no barrier completes until it does\n",
           kHeldSlotsWarn);
   }
 
@@ -809,12 +812,13 @@ namespace alaska {
   // Apply the log in order. An entry whose handle was freed since is skipped (not
   // live); one whose slot was handed out again meanwhile gives the new handle the
   // stale +1, a leak, never a wrong free. (No slot is handed out again within a
-  // barrier, nor, since drains outside one keep their slots, between two.) Decrements were not deferred, so one may have
-  // run before an increment it follows in eager order, and the GC's sets are put
-  // right here: an increment that brings a handle back to 0 (the decrement wrapped
-  // the count) puts it on the zero-refcount set, as that decrement would have;
-  // one that lifts it off 0 takes it out and makes it a cycle candidate, as the
-  // decrement, landing above 0 in eager order, would have.
+  // barrier, nor, since drains outside one keep their slots, between two.)
+  // Decrements were not deferred, so one may have run before an increment it
+  // follows in eager order, and the GC's sets are put right here: an increment
+  // that brings a handle back to 0 (the decrement wrapped the count) puts it on
+  // the zero-refcount set, as that decrement would have; one that lifts it off 0
+  // takes it out and makes it a cycle candidate, as the decrement, landing above
+  // 0 in eager order, would have.
   void ThreadCache::drain_inc_locked(void) {
     size_t n = inc_log_head;
     if (n == 0) return;

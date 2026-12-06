@@ -337,7 +337,8 @@ TEST(Reclaim, AThreadOnAStackOfItsOwnMakingIsNotScannedPastIt) {
   t.join();
   munmap(stack, kSize);
   std::string err = testing::internal::GetCapturedStderr();
-  std::string named = "thread " + std::to_string(tid.load()) + " has no known stack top ";
+  std::string named =
+      "thread " + std::to_string(tid.load()) + " runs on a stack alaska did not record ";
   EXPECT_NE(err.find(named + "(its stack pointer is outside the stack it registered with"),
       std::string::npos)
       << err;

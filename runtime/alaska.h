@@ -43,9 +43,10 @@ extern void alaska_hfree(void *ptr);
 //  - in a reference-counting build without the cycle collector, a counted handle
 //    the program frees: kept, and nothing ever frees it.
 // With deferred increments (the -defer presets), "referenced" is by the counts
-// this thread's own increments have reached: one still in another thread's log
-// until the next barrier is not seen, and a handle counted only there is freed
-// as unreferenced (so is it by alaska_liballocs_free).
+// this thread's own increments have reached: an increment still in another
+// thread's log is not seen, so a handle referenced only through it is freed (so
+// is it by alaska_liballocs_free) while that thread still uses it: a use after
+// free. The -defer presets are unsupported under liballocs.
 // Without liballocs it is alaska_hfree_now.
 extern void alaska_program_free(void *ptr);
 // liballocs' real free of the object at `backing_base`, called by liballocs only,

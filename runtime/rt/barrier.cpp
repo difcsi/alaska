@@ -357,11 +357,17 @@ static void holds_cannot(long tid, const char* why) {
   __atomic_store_n(&g_holds_incomplete, 1, __ATOMIC_RELEASE);
   static const char* said[8];
   if (!first_time(said, 8, why)) return;
-  char msg[300];
-  int n = snprintf(msg, sizeof(msg),
-      "alaska: thread %ld has no known stack top (%s), so its stack "
-      "cannot be scanned: the heap is not compacted while it runs\n",
-      tid, why);
+  char msg[400];
+  int n = why == kOffStack
+              ? snprintf(msg, sizeof(msg),
+                    "alaska: thread %ld runs on a stack alaska did not record (%s), so a "
+                    "barrier that stops it there cannot scan it: that barrier compacts "
+                    "nothing. Fix: run code that holds handles on the thread's own stack\n",
+                    tid, why)
+              : snprintf(msg, sizeof(msg),
+                    "alaska: thread %ld has no known stack top (%s), so its stack "
+                    "cannot be scanned: the heap is not compacted while it runs\n",
+                    tid, why);
   if (n > 0) (void)!write(STDERR_FILENO, msg, n);
 }
 
@@ -414,11 +420,17 @@ static void present_scan_cannot(long tid, const char* why) {
   __atomic_store_n(&g_present_incomplete, 1, __ATOMIC_RELEASE);
   static const char* said[8];
   if (!first_time(said, 8, why)) return;
-  char msg[300];
-  int n = snprintf(msg, sizeof(msg),
-      "alaska: thread %ld has no known stack top (%s), so its stack "
-      "cannot be scanned: the GC frees nothing while it runs\n",
-      tid, why);
+  char msg[400];
+  int n = why == kOffStack
+              ? snprintf(msg, sizeof(msg),
+                    "alaska: thread %ld runs on a stack alaska did not record (%s), so a "
+                    "barrier that stops it there cannot scan it: that barrier frees nothing "
+                    "(no GC). Fix: run code that holds handles on the thread's own stack\n",
+                    tid, why)
+              : snprintf(msg, sizeof(msg),
+                    "alaska: thread %ld has no known stack top (%s), so its stack "
+                    "cannot be scanned: the GC frees nothing while it runs\n",
+                    tid, why);
   if (n > 0) (void)!write(STDERR_FILENO, msg, n);
 }
 static thread_local bool present_scan_armed = false;
@@ -1481,8 +1493,8 @@ bool alaska::barrier::begin(void) {
   bool aborted = false;
 
   // Signal every thread that has not joined this barrier, every millisecond (a
-  // thread in a no-stop region ignores the signal and gets the next one), until all
-  // have joined or a second has passed.
+  // thread in a no-stop region stops as its region ends), until all have joined or
+  // a second has passed.
   while (listed != -2) {
     bool sent_signal = false;
 
