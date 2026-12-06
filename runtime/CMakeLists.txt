@@ -395,8 +395,9 @@ if (ALASKA_ENABLE_TESTING)
     endif()
     # Which liballocs hooks resolve is fixed at load, for a whole binary. test/rt/
     # has an older liballocs' (no release hand-off); test/rt-release/ one with the
-    # hand-off, whose free paths run queued and inline; test/rt-nohook/ none.
-    foreach(v release nohook)
+    # hand-off, whose free paths run queued and inline; test/rt-nopolicies/ one
+    # built without lifetime policies; test/rt-nohook/ none.
+    foreach(v release nopolicies nohook)
       file(GLOB V_SOURCES CONFIGURE_DEPENDS "test/rt-${v}/*.cpp")
       add_executable(alaska_rt_${v}_test ${V_SOURCES})
       target_link_libraries(alaska_rt_${v}_test GTest::gtest_main alaska dl pthread)

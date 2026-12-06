@@ -63,6 +63,13 @@ extern "C" void __liballocs_notify_alaska_realloc(void *old_base, void *new_base
   record(REALLOC, old_base, new_base, size);
 }
 
+// The base whose object liballocs' manual policy holds. (A liballocs with
+// lifetime policies has this query, in every build.)
+static void *volatile g_held_base;
+extern "C" int __liballocs_alaska_manual_pinned(void *base) {
+  return base != nullptr && base == g_held_base;
+}
+
 static size_t count(Kind kind, void *base = nullptr) {
   size_t n = g_nevents.load(), c = 0;
   if (n > kMaxEvents) n = kMaxEvents;
@@ -489,11 +496,6 @@ TEST_F(Liballocs, ReallocAcrossTheHandleLineKeepsTheInsert) {
 // of the cycle collector. As in reclaim_test.cpp, an unreferenced handle is kept
 // only as its complement, and dead stack and registers are scrubbed first.
 
-// The base whose object liballocs' manual policy holds.
-static void *volatile g_held_base;
-extern "C" int __liballocs_alaska_manual_pinned(void *base) {
-  return base != nullptr && base == g_held_base;
-}
 
 static uintptr_t hide(void *h) { return ~(uintptr_t)h; }
 static void *unhide(uintptr_t x) { return (void *)~x; }

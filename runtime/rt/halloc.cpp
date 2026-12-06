@@ -51,11 +51,15 @@ extern "C" void __liballocs_notify_alaska_realloc(void *old_base, void *new_base
 // none holds it. Alaska lets go here: on the program's free, and in the GC.
 extern "C" int __liballocs_alaska_release(void *base, unsigned long how) __attribute__((weak));
 
-// An older liballocs tells us of nothing but frees: the GC frees dead handles
-// itself, honouring the manual policy only. Said at load (the GC's frees run
-// with the world stopped, where nothing may print).
+// An older liballocs with lifetime policies (it has the manual-pin query) tells
+// us of nothing but frees: the GC frees dead handles itself, honouring the manual
+// policy only. Said at load (the GC's frees run with the world stopped, where
+// nothing may print). One built without policies (its configure's default) has
+// none to honour: nothing to say.
+extern "C" int __liballocs_alaska_manual_pinned(void *base) __attribute__((weak));
 __attribute__((constructor)) static void liballocs_check_release(void) {
-  if (&__liballocs_notify_alaska_free && !&__liballocs_alaska_release)
+  if (&__liballocs_notify_alaska_free && &__liballocs_alaska_manual_pinned &&
+      !&__liballocs_alaska_release)
     fprintf(stderr,
         "alaska: liballocs has no __liballocs_alaska_release; dead handles are freed without "
         "asking its lifetime policies other than the manual pin. Fix: update liballocs to a "
