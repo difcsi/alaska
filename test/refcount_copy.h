@@ -33,6 +33,7 @@ static int failures;
 __attribute__((noinline)) static void scrub_stack(void) {
   volatile uintptr_t buf[2048];
   for (int i = 0; i < 2048; i++) buf[i] = (uintptr_t)i;
+  (void)buf[0];  // a use, for gcc's -Wunused-but-set-variable
 }
 
 // n children, each stored (a counted pointer store) into slots[i].
