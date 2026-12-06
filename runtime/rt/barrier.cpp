@@ -44,6 +44,7 @@
 #include <unistd.h>
 #include <sys/syscall.h>
 #include <linux/futex.h>
+#include <errno.h>
 
 
 enum class StackState {
@@ -748,7 +749,15 @@ void alaska_barrier(void) {
 
 thread_local bool invalid_state_abort = false;
 
+// The interrupted code's errno, put back on every return: the handler's system
+// calls (the futex wait, sigaction) may set it.
+struct SavedErrno {
+  int saved = errno;
+  ~SavedErrno() { errno = saved; }
+};
+
 static void alaska_barrier_signal_handler(int sig, siginfo_t* info, void* ptr) {
+  SavedErrno saved_errno;
   // In a no-stop region (see NoStop.hpp): not now. The orchestrator signals
   // again until the thread joins.
   if (sig == SIGUSR2 && alaska::no_stop_depth > 0) return;
