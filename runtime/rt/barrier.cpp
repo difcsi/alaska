@@ -261,6 +261,32 @@ static inline alaska::Mapping* word_mapping(void* word) {
   return ht.is_live_handle(m) ? m : nullptr;
 }
 
+// The live handle whose object a raw heap address points into, or null. For a
+// conservative scan, which runs in the signal handler while other threads may
+// still allocate and free: only the heap's own pages are read (heap pages are
+// never unmapped, and a page's header and object are never deleted), each header
+// is bounded by its page, and the mapping must be live and name this object
+// back. A word that races a free or an allocation yields some live handle or
+// none: at worst one object kept a barrier longer. Async-signal-safe.
+static inline alaska::Mapping* raw_mapping(uintptr_t a) {
+  auto& rt = alaska::Runtime::get();
+  auto* ph = (alaska::HeapPageHeader*)(a & ~(uintptr_t)(alaska::page_size - 1));
+  if (!rt.heap.contains((void*)a) || !rt.heap.contains(ph)) return nullptr;
+  if (__atomic_load_n(&ph->magic, __ATOMIC_ACQUIRE) != alaska::HeapPageHeader::expected_magic)
+    return nullptr;
+  alaska::HeapPage* page = __atomic_load_n(&ph->owner, __ATOMIC_RELAXED);
+  if (page == nullptr) return nullptr;
+  alaska::ObjectHeader* h = page->scan_header_containing((void*)a);
+  if (h == nullptr) return nullptr;
+  uint64_t header_data;  // one load: the header is packed (its handle id, low half)
+  __builtin_memcpy(&header_data, (const void*)h, sizeof(header_data));
+  uint32_t id = (uint32_t)header_data;
+  if (id == 0) return nullptr;
+  alaska::Mapping* m = alaska::Mapping::from_handle_id(id);
+  if (!rt.handle_table.is_live_handle(m) || m->get_pointer() != h->data()) return nullptr;
+  return m;
+}
+
 // The bit of the heap page holding `a`, or SIZE_MAX outside the heap.
 static inline size_t page_hold_index(uintptr_t a) {
   if (a - g_heap_lo >= g_heap_size) return SIZE_MAX;
@@ -399,22 +425,33 @@ static inline bool present_scanning(void) { return false; }
 
 // One word of a stopped thread's stack or registers, or of the globals: a live
 // handle (or its mapping) it names is marked present, and held; a heap address
-// holds its page (see hold_page). Async-signal-safe.
-static inline void scan_word(void* word, bool present, bool hold) {
+// holds its page (see hold_page). A thread's (not the globals') heap address
+// also marks present the object it points into or one past the end of: a thread
+// may use an object through a raw pointer alone (compiled code past the handle's
+// last use, runtime code that kept the translation, alaska_inc_handles_in_range
+// scanning a copy), and the GC must not free it under that thread, whatever its
+// count. A page-header read and a few loads per heap address. Async-signal-safe.
+static inline void scan_word(void* word, bool present, bool hold, bool thread = true) {
   alaska::Mapping* m = word_mapping(word);
   if (m != nullptr) {
     if (present) alaska::gc::present_mark(m);
     if (hold) alaska::gc::held_mark(m);
-  } else if (hold) {
+    return;
+  }
+  if (present && thread) {
+    if (alaska::Mapping* r = raw_mapping((uintptr_t)word)) alaska::gc::present_mark(r);
+    if (alaska::Mapping* r = raw_mapping((uintptr_t)word - 1)) alaska::gc::present_mark(r);
+  }
+  if (hold) {
     hold_page((uintptr_t)word);
     hold_page((uintptr_t)word - 1);
   }
 }
 
-static void scan_range(void* lo, void* hi, bool present, bool hold) {
+static void scan_range(void* lo, void* hi, bool present, bool hold, bool thread = true) {
   if (!lo || !hi || lo >= hi) return;
   for (void** p = (void**)lo; p < (void**)hi; ++p)
-    scan_word(*p, present, hold);
+    scan_word(*p, present, hold, thread);
 }
 
 static void scan_registers(ucontext_t* uc, bool present, bool hold) {
@@ -522,7 +559,7 @@ static void scan_globals_present(void) {
   if (!g_present_scan) return;
   if (g_nglobals < 0) return globals_scan_cannot();
   for (int i = 0; i < g_nglobals; i++)
-    scan_range((void*)g_globals[i].lo, (void*)g_globals[i].hi, true, false);
+    scan_range((void*)g_globals[i].lo, (void*)g_globals[i].hi, true, false, false);
 }
 
 // Open a barrier's present scan, if the orchestrator armed one: a clean bitmap

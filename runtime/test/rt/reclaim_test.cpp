@@ -217,6 +217,56 @@ TEST(Reclaim, HandleOnAnUntrackedThreadsStackIsKeptUntilDropped) {
   t.join();
 }
 
+// Only a raw pointer into the object, at `offset` from its start, on another
+// thread's stack (its handle dead there, as in compiled code past the last use
+// of the handle, or runtime code that kept only the translation): the object is
+// still in use, so no barrier frees it at 0, until the thread lets go.
+template <typename Thread>
+static void raw_pointer_on_another_stack_keeps(size_t offset, uint64_t mark) {
+  std::atomic<uintptr_t> handoff{0};
+  std::atomic<int> step{0};
+  Thread t([&] {
+    while (handoff == 0) usleep(100);
+    volatile uintptr_t raw = (uintptr_t)alaska_translate(unhide(handoff.load())) + offset;
+    CLEAR_SAVED_REGS();
+    scrub();
+    step = 1;
+    while (step != 2) usleep(100);
+    raw = 0;
+    CLEAR_SAVED_REGS();
+    scrub();
+    step = 3;
+    while (step != 4) usleep(100);
+    (void)raw;
+  });
+  volatile uintptr_t h = counted_object(mark);
+  handoff = h;
+  while (step != 1) usleep(100);
+  drop(h);
+  for (int i = 0; i < 3; i++) reclaim();
+  EXPECT_FALSE(freed(h));
+  if (!freed(h)) {
+    EXPECT_TRUE(nullcount_has(unhide(h)));
+    EXPECT_EQ(mark_of(h), mark);
+  }
+  step = 2;
+  while (step != 3) usleep(100);
+  reclaim();
+  EXPECT_TRUE(freed(h));
+  step = 4;
+  t.join();
+}
+
+TEST(Reclaim, RawInteriorPointerOnAnotherThreadsStackKeepsItsObject) {
+  raw_pointer_on_another_stack_keeps<std::thread>(16, 0x4646);
+}
+
+// The same one past the object's end (a loop's end pointer), on a thread that
+// never registered: the orchestrator scans its stack.
+TEST(Reclaim, RawEndPointerOnAnUntrackedThreadsStackKeepsItsObject) {
+  raw_pointer_on_another_stack_keeps<LibcThread>(32, 0x4747);
+}
+
 // A registered thread on a stack of the program's own whose top is not 64-byte
 // aligned, beside threads libc made: the latter's stack tops are still found
 // within their stacks, so the GC still runs. (The odd stack once raised the

@@ -34,6 +34,7 @@ namespace alaska {
     void *object_base(void *ptr) override;
     size_t size_of(void *ptr) override;
     alaska::Mapping *mapping_of(void *ptr) override;
+    ObjectHeader *scan_header_containing(void *ptr) override;
 
     void set_size_class(int cls);
     int get_size_class(void) const { return size_class; }
@@ -163,6 +164,24 @@ namespace alaska {
     if (h == nullptr) return nullptr;
     auto *m = h->get_mapping();
     return (m != nullptr && m->get_pointer() == h->data()) ? m : nullptr;
+  }
+
+
+  // header_containing for a conservative scan, which may run while another
+  // thread allocates from or frees to the page, or sets it up for its class: each
+  // field read once, and the header kept within the page's own memory, whatever
+  // they say. Whether it is allocated, and to whom, the caller checks.
+  // Async-signal-safe: no lock, no write.
+  inline ObjectHeader *SizedPage::scan_header_containing(void *ptr) {
+    size_t osize = __atomic_load_n(&object_size, __ATOMIC_RELAXED);
+    uintptr_t start = (uintptr_t)__atomic_load_n(&objects_start, __ATOMIC_RELAXED);
+    uintptr_t bump = (uintptr_t)__atomic_load_n(&bump_next, __ATOMIC_RELAXED);
+    uintptr_t lo = (uintptr_t)memory, hi = lo + alaska::page_size, p = (uintptr_t)ptr;
+    if (osize == 0 || start < lo || bump > hi || p < start || p >= bump) return nullptr;
+    size_t real_size = osize + sizeof(ObjectHeader);
+    auto *h = (ObjectHeader *)(start + (p - start) / real_size * real_size);
+    if (p < (uintptr_t)h->data()) return nullptr;
+    return h;
   }
 
 

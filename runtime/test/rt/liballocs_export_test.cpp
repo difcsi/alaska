@@ -517,41 +517,42 @@ __attribute__((noinline)) static void scrub(void) {
 #define reclaim() ({ CLEAR_SAVED_REGS(); scrub(); alaska_refcount_reclaim(); })
 #define collect() ({ CLEAR_SAVED_REGS(); scrub(); alaska_collect_cycles(); })
 
-// An unreferenced object at refcount 0, on the zero-refcount set; its base out.
-__attribute__((noinline)) static uintptr_t dead_object(void *volatile *base) {
+// An unreferenced object at refcount 0, on the zero-refcount set; its base out,
+// hidden as the handle is (a raw pointer into an object on a stack keeps it).
+__attribute__((noinline)) static uintptr_t dead_object(volatile uintptr_t *base) {
   void *h = alaska_halloc(32);
   alaska_inc_refcount(h);
-  *base = alaska_translate(h);
+  *base = hide(alaska_translate(h));
   alaska_dec_refcount(h);
   return hide(h);
 }
 
 TEST_F(Liballocs, ReclaimNotifiesFree) {
-  void *volatile base = nullptr;
+  volatile uintptr_t base = 0;
   volatile uintptr_t h = dead_object(&base);
   reclaim();
   EXPECT_TRUE(freed(h));
-  EXPECT_EQ(count(FREE, base), 1u);
+  EXPECT_EQ(count(FREE, unhide(base)), 1u);
 }
 
 // The handle is unhidden in this frame only, so it leaves no copy in the test's.
 __attribute__((noinline)) static bool kept(volatile uintptr_t *h) { return !freed(*h); }
 
 TEST_F(Liballocs, ManuallyPinnedIsKeptByTheReclaim) {
-  void *volatile base = nullptr;
+  volatile uintptr_t base = 0;
   volatile uintptr_t h = dead_object(&base);
-  g_held_base = base;
+  g_held_base = unhide(base);
   reclaim();
   EXPECT_TRUE(kept(&h));
-  EXPECT_EQ(count(FREE, base), 0u);
+  EXPECT_EQ(count(FREE, unhide(base)), 0u);
   g_held_base = nullptr;  // detached: reclaimable on a later barrier
   reclaim();
   EXPECT_TRUE(freed(h));
-  EXPECT_EQ(count(FREE, base), 1u);
+  EXPECT_EQ(count(FREE, unhide(base)), 1u);
 }
 
-// a <-> b, unreferenced, both cycle candidates; the bases out.
-__attribute__((noinline)) static void dead_cycle(volatile uintptr_t c[2], void *volatile b[2]) {
+// a <-> b, unreferenced, both cycle candidates; the bases out, hidden.
+__attribute__((noinline)) static void dead_cycle(volatile uintptr_t c[2], volatile uintptr_t b[2]) {
   void *x = alaska_halloc(32), *y = alaska_halloc(32);
   ((void **)alaska_translate(x))[0] = y;
   alaska_inc_refcount(y);
@@ -559,17 +560,17 @@ __attribute__((noinline)) static void dead_cycle(volatile uintptr_t c[2], void *
   alaska_inc_refcount(x);
   alaska_inc_refcount(x), alaska_dec_refcount(x);
   alaska_inc_refcount(y), alaska_dec_refcount(y);
-  b[0] = alaska_translate(x);
-  b[1] = alaska_translate(y);
+  b[0] = hide(alaska_translate(x));
+  b[1] = hide(alaska_translate(y));
   c[0] = hide(x);
   c[1] = hide(y);
 }
 
 TEST_F(Liballocs, ManuallyPinnedCycleMemberIsARoot) {
   volatile uintptr_t c[2];
-  void *volatile b[2];
+  volatile uintptr_t b[2];
   dead_cycle(c, b);
-  g_held_base = b[0];
+  g_held_base = unhide(b[0]);
   collect();
   reclaim();
   EXPECT_TRUE(kept(&c[0]));
@@ -579,8 +580,8 @@ TEST_F(Liballocs, ManuallyPinnedCycleMemberIsARoot) {
   reclaim();
   EXPECT_TRUE(freed(c[0]));
   EXPECT_TRUE(freed(c[1]));
-  EXPECT_EQ(count(FREE, b[0]), 1u);
-  EXPECT_EQ(count(FREE, b[1]), 1u);
+  EXPECT_EQ(count(FREE, unhide(b[0])), 1u);
+  EXPECT_EQ(count(FREE, unhide(b[1])), 1u);
 }
 #endif
 
