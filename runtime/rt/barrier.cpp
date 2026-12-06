@@ -574,6 +574,12 @@ bool alaska::barrier::present_scan_complete(void) { return false; }
 //    changed since.
 // A slot is let go once its thread has left the process (tgkill finds no such
 // task); a tid that comes back under a new thread pointer is a new stack.
+// What it costs the program: every thread of the process, not only alaska's, now
+// takes SIGUSR2 at every barrier -- a library that uses SIGUSR2 itself has its
+// handler replaced (as before), and an interrupted call that is not restarted (a
+// sleep, a select with a timeout) returns early more often. The handler reads the
+// thread's TLS (initial-exec): a thread clone made without CLONE_SETTLS uses its
+// maker's, which is mapped; one made with a TLS that is not set up faults there.
 static constexpr int kMaxUntracked = 4096;
 static constexpr int kMaxTasks = 16384;
 #if defined(__amd64__)
@@ -582,8 +588,9 @@ static constexpr int kRegs = NGREG;
 static constexpr int kRegs = 1;
 #endif
 static constexpr long kRedZone = 128;  // see the handler
-// A stack's mapping larger than this is no thread's stack (a thread run on a heap
-// block): it is not scanned, and the GC and compaction stop.
+// A stack larger than this is no thread's stack: a thread run on a block of a large
+// heap mapping (an arena, the heap's own reservation) would have it all scanned.
+// It is not scanned, and the GC and compaction stop, saying why.
 static constexpr uintptr_t kMaxStackScan = 256UL << 20;
 
 struct Untracked {
