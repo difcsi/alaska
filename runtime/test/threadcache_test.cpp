@@ -214,6 +214,29 @@ TEST_F(ThreadCacheTest, RefusedHugeObjectFails) {
   EXPECT_EQ(((unsigned char *)huge)[alaska::huge_object_thresh + 4095], 0x5a);
   t1->hfree(huge);
 }
+
+
+// With every page of the heap taken, an object that needs a new page fails as
+// malloc's does, a failed hrealloc leaves the old object as it was, and an object
+// that fits a page the cache has is still allocated.
+TEST_F(ThreadCacheTest, FullHeapFails) {
+  void *h = t1->halloc(16);
+  memset(alaska::Mapping::from_handle_safe(h)->get_pointer(), 0x5a, 16);
+  void *huge = t1->halloc(alaska::huge_object_thresh + 4096);
+  ASSERT_NE(huge, nullptr);
+  memset(huge, 0x5a, alaska::huge_object_thresh + 4096);
+  while (rt.heap.pm.alloc_page() != nullptr) {
+  }
+
+  EXPECT_EQ(t1->halloc(2000), nullptr);
+  EXPECT_EQ(t1->hrealloc(h, 2000), nullptr);
+  ASSERT_NE(alaska::Mapping::from_handle_safe(h), nullptr);
+  EXPECT_EQ(((unsigned char *)alaska::Mapping::from_handle_safe(h)->get_pointer())[15], 0x5a);
+  EXPECT_EQ(t1->hrealloc(huge, 2000), nullptr);
+  EXPECT_EQ(((unsigned char *)huge)[alaska::huge_object_thresh + 4095], 0x5a);
+  EXPECT_NE(t1->halloc(16), nullptr);
+  t1->hfree(huge);
+}
 #if ALASKA_ENABLE_REFCOUNT
 // The backpressure drain runs outside a barrier, on the freeing thread. Another thread's
 // queue may hold a decrement recorded for one of the handles it frees, replayed only at the
