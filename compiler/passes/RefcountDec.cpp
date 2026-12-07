@@ -304,6 +304,24 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
     for (auto [storeInst, pointer] : toInstrument) {
       IRBuilder<> builder(storeInst);
 
+      // An atomic store becomes an exchange, and the value it returns is the one
+      // decremented: a separate load could read a value another thread's store
+      // replaces before ours, decrementing it twice and never the one we overwrite.
+      if (storeInst->isAtomic()) {
+        AtomicOrdering order = storeInst->getOrdering();
+        if (order == AtomicOrdering::Unordered) order = AtomicOrdering::Monotonic;
+        auto *xchg = builder.CreateAtomicRMW(AtomicRMWInst::Xchg, pointer,
+            storeInst->getValueOperand(), storeInst->getAlign(), order,
+            storeInst->getSyncScopeID());
+        xchg->setVolatile(storeInst->isVolatile());
+        builder.SetInsertPoint(xchg->getNextNode());
+        SmallVector<Value *, 4> words;
+        alaska::handleWords(builder, xchg, words);
+        for (auto *w : words) builder.CreateCall(decRefcountFunc, {w});
+        storeInst->eraseFromParent();
+        continue;
+      }
+
       // Load the old value from the pointer
       // (At the store's alignment: a vector's ABI alignment can be more than the slot's.)
       auto oldValue = builder.CreateAlignedLoad(storeInst->getValueOperand()->getType(), pointer,
