@@ -186,6 +186,8 @@ static void *barrier_thread_func(void *) {
       // barrier almost never discards a useful entry. World-stopped, all tc locks held.
       for (auto *tcx : rt.tcs)
         tcx->flush_reuse_cache();
+      // The caches of threads that have ended, once the drains above have left them nothing.
+      rt.reap_threadcaches();
 #endif
       // DIAGNOSTIC subsystem kill-switches (read once). Isolate which world-stopped GC subsystem
       // is the source of a premature free: turn each off independently and see which makes the

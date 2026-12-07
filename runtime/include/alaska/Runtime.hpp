@@ -84,6 +84,12 @@ namespace alaska {
     // Allocate and free thread caches.
     ThreadCache *new_threadcache(void);
     void del_threadcache(ThreadCache *);
+    // The cache of a thread that has ended: deleted now if it owes nothing, else
+    // kept until a barrier has drained it (reap_threadcaches).
+    void retire_threadcache(ThreadCache *);
+    // Delete the retired caches that owe nothing. Inside a barrier, with tcs_lock
+    // and every thread cache's lock held, after the drains.
+    void reap_threadcaches(void);
     void dump(FILE *stream);
 
 
