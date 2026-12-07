@@ -614,6 +614,35 @@ add_custom_target(refcount-huge-children
   COMMENT "Building and running the huge-object dec-on-free regression test"
 )
 
+# disable-tracking: alaska-transform refuses --disable-tracking on a refcount build
+# (without pin tracking and safepoints the collector frees objects in use), naming
+# the cause and the alternative; without refcounting the flag still works.
+add_custom_target(disable-tracking
+  COMMAND bash ${CMAKE_SOURCE_DIR}/test/disable_tracking.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/sanity.c ${CMAKE_BINARY_DIR}
+  COMMENT "Checking that --disable-tracking is refused on refcount builds"
+# barrier-quiet: a loop with long stretches between polls, which the barrier's signal mostly
+# interrupts away from a poll, runs for about 2 s; nothing may appear on the program's stdout.
+# Self-checks and exits non-zero otherwise.
+add_custom_target(barrier-quiet
+  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/barrier_quiet.c -o ${CMAKE_BINARY_DIR}/barrier_quiet
+  COMMAND ${CMAKE_BINARY_DIR}/barrier_quiet
+  COMMENT "Building and running the barrier-quiet test"
+# barrier-stderr: a thread that blocks the barrier's signal makes every barrier fail for about 3 s;
+# nothing may appear on the program's stdout, and stderr must say why exactly once. Self-checks and
+# exits non-zero otherwise.
+add_custom_target(barrier-stderr
+  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/barrier_stderr.c -o ${CMAKE_BINARY_DIR}/barrier_stderr
+  COMMAND ${CMAKE_BINARY_DIR}/barrier_stderr
+  COMMENT "Building and running the barrier-stderr test"
+# refcount-thread-exit: regression test for a thread that ends in pthread_exit
+# staying registered, after which every barrier failed and nothing was reclaimed.
+# Exits non-zero if dropped handles are not reclaimed in time.
+add_custom_target(refcount-thread-exit
+  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_thread_exit.c -o ${CMAKE_BINARY_DIR}/refcount_thread_exit
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_thread_exit
+  COMMENT "Building and running the pthread_exit thread-registry regression test"
+)
+
 # unit: run the compiler unit-test suite via tools/unittest.py
 add_custom_target(unit
   COMMAND ${CMAKE_SOURCE_DIR}/tools/unittest.py --prefix ${CMAKE_INSTALL_PREFIX} --llvm ${LLVM_TOOLS_BINARY_DIR}

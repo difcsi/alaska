@@ -101,12 +101,14 @@ namespace alaska {
     int cls = alaska::size_to_class(slot);
     SizedPage *page = size_classes[cls];
     if (unlikely(page == nullptr)) page = new_sized_page(cls);
+    if (unlikely(page == nullptr)) return nullptr;  // the heap is full
     void *ptr = page->alloc(m, slot);
     if (unlikely(ptr == nullptr)) {
-      // OOM?
+      // This page is full: take another, if the heap has one.
       page = new_sized_page(cls);
+      if (unlikely(page == nullptr)) return nullptr;
       ptr = page->alloc(m, slot);
-      ALASKA_ASSERT(ptr != nullptr, "OOM!");
+      ALASKA_ASSERT(ptr != nullptr, "a new page must have room");
     }
     return ptr;
   }
@@ -165,6 +167,7 @@ namespace alaska {
 #endif
     // Get a new heap
     auto *heap = runtime.heap.get_sizedpage(alaska::class_to_size(cls), this);
+    if (unlikely(heap == nullptr)) return nullptr;  // the heap is full: keep the current page
 
     // And set the owner
     heap->set_owner(this);
@@ -181,6 +184,7 @@ namespace alaska {
   LocalityPage *ThreadCache::new_locality_page(size_t required_size) {
     // Get a new heap
     auto *lp = runtime.heap.get_localitypage(required_size, this);
+    if (unlikely(lp == nullptr)) return nullptr;  // the heap is full: keep the current page
 
     // Swap the heaps in the thread cache
     if (this->locality_page != nullptr) runtime.heap.put_page(this->locality_page);
@@ -236,6 +240,7 @@ namespace alaska {
     // Allocate a new mapping
     Mapping *m = new_mapping();
     log_info("ThreadCache::halloc mapping=%p", m);
+    if (unlikely(m == nullptr)) return nullptr;  // the handle table is full
 
 #if ALASKA_ENABLE_REFCOUNT
     // Initialize the mapping with zero refcount for compiler's refcount tracking
@@ -243,6 +248,12 @@ namespace alaska {
 #endif
 
     void *ptr = allocate_backing_data(*m, size);
+    if (unlikely(ptr == nullptr)) {
+      // No room for it in the heap: give the slot back and fail, as malloc does.
+      m->set_pointer(nullptr);
+      this->runtime.handle_table.put(m, this);
+      return nullptr;
+    }
     if (zero) {
       memset(ptr, 0, size);
     }
@@ -252,11 +263,14 @@ namespace alaska {
   }
 
 
-  void *ThreadCache::hrealloc(void *handle, size_t new_size) {
+  void *ThreadCache::hrealloc(void *handle, size_t new_size, void (*leaving)(void *base)) {
     // TODO: There is a race here... I think its okay, as a realloc really should
     // be treated like a UAF, and ideally another thread would not access the handle
     // while it is being reallocated.
 
+
+    // A size no object can have fails here, with the old object untouched.
+    if (unlikely(!HugeObjectAllocator::fits(new_size))) return nullptr;
 
     alaska::Mapping *m = alaska::Mapping::from_handle_safe(handle);
     void *original_data = NULL;
@@ -292,7 +306,9 @@ namespace alaska {
     if (old_was_handle and new_data_is_huge) {
       // 1. handle -> huge - we need to free the original handle and return a new huge object
       new_data = this->runtime.heap.huge_allocator.allocate(new_size);  // Allocate
+      if (new_data == nullptr) return nullptr;                          // Old one untouched
       memcpy(new_data, original_data, copy_size);                       // Copy
+      if (leaving != nullptr) leaving(original_data);
       // Free the handle, but hold its slot for a barrier epoch: a parent queued for
       // deferred dec-on-free may have recorded it, and its replayed dec must not land
       // on a reused slot (see hfree_impl / quarantine_rotate).
@@ -301,11 +317,14 @@ namespace alaska {
     } else if (not old_was_handle and new_data_is_huge) {
       // 2. huge -> huge - we need to free the original huge object and return a new huge object
       new_data = this->runtime.heap.huge_allocator.allocate(new_size);  // Allocate
+      if (new_data == nullptr) return nullptr;                          // Old one untouched
       memcpy(new_data, original_data, copy_size);                       // Copy
+      this->runtime.heap.huge_allocator.free(original_data);            // Free the original
       return_value = new_data;
     } else if (old_was_handle and not new_data_is_huge) {
       // 3. handle -> handle - we need to copy the data and update the handle
       new_data = this->allocate_backing_data(*m, new_size);  // Allocate
+      if (new_data == nullptr) return nullptr;               // Old one untouched
       memcpy(new_data, original_data, copy_size);            // Copy
       // Relocate liballocs' trailing insert (the per-object lifetime-policy mask)
       // to its NEW trailing position. The size changed, so the front copy above
@@ -332,7 +351,13 @@ namespace alaska {
     } else if (not old_was_handle and not new_data_is_huge) {
       // 4. huge -> handle - allocate a new handle, copy the data, and free the original huge object
       Mapping *m = new_mapping();                             // Allocate a new handle
+      if (m == nullptr) return nullptr;                       // Old one untouched
       new_data = this->allocate_backing_data(*m, new_size);   // Allocate
+      if (new_data == nullptr) {                              // Old one untouched
+        m->set_pointer(nullptr);
+        this->runtime.handle_table.put(m, this);
+        return nullptr;
+      }
       memcpy(new_data, original_data, copy_size);             // Copy
       m->set_pointer(new_data);                               // Update the handle
       this->runtime.heap.huge_allocator.free(original_data);  // Free the original huge object
@@ -563,7 +588,7 @@ namespace alaska {
       // a recycled/free-listed slot (the HandleSlab::alloc free-list corruption). Draining here
       // empties the log (head->0) so no entry outlives the slot it targets. We hold this->lock.
       this->drain_inc();
-      this->drain_deferred();
+      this->drain_deferred(/*outside_barrier=*/true);
     }
   }
 
@@ -574,7 +599,7 @@ namespace alaska {
   // skipped (keeps the drain idempotent w.r.t. reclaim_dead_handles). CALLER MUST HOLD
   // this->lock -- the barrier holds all tc locks via lock_all_thread_caches(); the inline
   // overflow path above already holds it.
-  void ThreadCache::drain_deferred(void) {
+  void ThreadCache::drain_deferred(bool outside_barrier) {
     if (defer_record_enabled()) {
       // RECORD mode (B): replay the child decrements captured at enqueue -- no re-read of any
       // parent's memory, so a freed child's slot recycling can never turn a drain-time scan
@@ -589,15 +614,28 @@ namespace alaska {
       for (auto *h : deferred_frees) {
         alaska::Mapping *m = alaska::Mapping::from_handle_safe(h);
         if (m != nullptr && m->is_free()) continue;  // already reclaimed elsewhere; drop
-        // quarantine_slot=false: recycle the slot immediately. Nothing re-reads this parent's
-        // child words after enqueue, so there is no stale word left to alias the reused slot.
+        // In a barrier, recycle the slot immediately: every queue drains in it, so every
+        // decrement recorded for this handle is replayed before anything allocates again.
+        // Outside one, another thread's queue may still hold such a decrement (its parent
+        // was freed there first): the slot is quarantined (no longer live, so that decrement
+        // lands nowhere) until quarantine_rotate releases it, after barriers have drained every queue.
         // allow_reuse=false: this is a deferred drain -- the synchronous reuse-cache stash would
         // leave the backing in limbo for the compaction pass that runs later in this same barrier
         // (see hfree_impl), so free + put it for real instead.
-        this->hfree_impl(h, /*quarantine_slot=*/false, /*allow_reuse=*/false);
+        this->hfree_impl(h, /*quarantine_slot=*/outside_barrier, /*allow_reuse=*/false);
       }
       deferred_frees.clear_with_capacity();
       deferred_bytes = 0;
+      // Barriers that keep failing leave these slots in the quarantine: said once.
+      static constexpr size_t kQuarantineWarn = 1 << 20;
+      static int said = 0;
+      if ((size_t)quarantine_cur.size() >= kQuarantineWarn &&
+          !__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+        fprintf(stderr,
+            "alaska: over %zu freed handle slots wait for a barrier to reuse them, and none has "
+            "drained the free queues: they are memory the program cannot have back. Fix: find "
+            "what keeps barriers from completing (a thread that does not stop for one)\n",
+            kQuarantineWarn);
       return;
     }
 
@@ -684,11 +722,13 @@ namespace alaska {
   }
 
   Mapping *ThreadCache::new_mapping(void) {
-    auto m = handle_slab->alloc();
+    // No slab if the table was full when this thread cache was made.
+    auto m = handle_slab != nullptr ? handle_slab->alloc() : nullptr;
 
     if (unlikely(m == NULL)) {
       auto new_handle_slab = runtime.handle_table.new_slab(this);
-      this->handle_slab->set_owner(NULL);
+      if (unlikely(new_handle_slab == nullptr)) return nullptr;  // the table is full: keep this slab
+      if (this->handle_slab != nullptr) this->handle_slab->set_owner(NULL);
       this->handle_slab = new_handle_slab;
       // This BETTER work!
       m = handle_slab->alloc();
@@ -731,7 +771,9 @@ namespace alaska {
     if (size > 512) return false;
 
     if (locality_page == nullptr or locality_page->available() < size * 2) {
-      locality_page = new_locality_page(size + 32);
+      auto *lp = new_locality_page(size + 32);
+      if (lp == nullptr) return false;  // the heap is full: the object stays
+      locality_page = lp;
     }
 
     // If we are moving an object within the locality page, don't.
