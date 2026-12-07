@@ -347,10 +347,6 @@ void alaska_nullcount_add(void *ptr) {
   nullcount_update(ptr, /*add=*/true);
 }
 
-inline int alaska_is_handle(void *ptr){
-  return alaska::Mapping::is_handle(ptr);
-}
-
 #if ALASKA_ENABLE_CYCLE_COLLECTION
 /**
  * alaska_collect_cycles - Run one cycle collection inside Anchorage.
@@ -367,7 +363,10 @@ unsigned long alaska_collect_cycles(void) {
   // creating one needs locks the barrier already holds.
   auto *tc = get_tc_r();
   unsigned long reclaimed = 0;
-  rt.with_barrier([&]() { reclaimed = rt.cycle_collector.collect(*tc); });
+  rt.with_barrier([&]() {
+    rt.cycle_collector.recheck_roots();
+    reclaimed = rt.cycle_collector.collect(*tc);
+  });
   return reclaimed;
 }
 
@@ -393,6 +392,8 @@ unsigned long alaska_cycles_collected(void) {
 // contrib/liballocs/src/allocators/alaska.c.
 extern "C" int  __liballocs_alaska_manual_pinned(void *base) __attribute__((weak));
 extern "C" void __liballocs_notify_alaska_free(void *base)   __attribute__((weak));
+// Set around the reclaim's hfree calls (rt/halloc.cpp, see alaska_hfree_now).
+extern thread_local bool alaska_hfree_in_barrier;
 
 namespace alaska {
 
@@ -468,7 +469,11 @@ namespace alaska {
       if (&__liballocs_notify_alaska_free) {
         auto *m = alaska::Mapping::from_handle_safe(h);
         if (m) __liballocs_notify_alaska_free(m->get_pointer());
+        // liballocs with lifetime policies interposes hfree; ours (or a call liballocs
+        // makes back into alaska_hfree_now) frees on the raw tc, as the barrier holds its lock.
+        alaska_hfree_in_barrier = true;
         hfree(h); // we might hijack this from liballocs
+        alaska_hfree_in_barrier = false;
       } else {
         // hfree(h);
         ::alaska_hfree_dec_children(h);

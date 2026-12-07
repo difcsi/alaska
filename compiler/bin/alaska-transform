@@ -2,9 +2,11 @@
 
 import os
 import sys
+import atexit
 import argparse
 import tempfile
 import shutil
+import subprocess
 from pathlib import Path
 
 local = Path(os.path.realpath(os.path.dirname(__file__))).parent
@@ -12,6 +14,7 @@ llvm_local = local.parent / "llvm"
 opt_bin = llvm_local / "bin" / "opt"
 llvm_link_bin = llvm_local / "bin" / "llvm-link"
 llvm_dis_bin = llvm_local / "bin" / "llvm-dis"
+llvm_nm_bin = llvm_local / "bin" / "llvm-nm"
 os.environ["PATH"] = f"{local}/bin:{os.environ['PATH']}"
 os.environ["LD_LIBRARY_PATH"] = f"{local}/lib:{os.environ.get('LD_LIBRARY_PATH', '')}"
 
@@ -52,6 +55,16 @@ parser.add_argument('--no-keep-raw', dest='no_keep_raw', action='store_true',
 
 args = parser.parse_args()
 
+# Pin tracking and the safepoints (alaska-tracking) are what keep an object a
+# translation still points into from being freed by the refcount collector, or
+# moved: without them, a refcount build frees objects in use.
+if args.disable_tracking and @ALASKA_ENABLE_REFCOUNT_PY@ and not args.baseline:
+  sys.stderr.write(
+    "alaska-transform: --disable-tracking is refused on this refcount build: without pin "
+    "tracking and safepoints the collector can free an object compiled code still uses. "
+    "Drop the flag, or use a build without ALASKA_ENABLE_REFCOUNT (the noservice preset).\n")
+  sys.exit(1)
+
 # The stack-promote pass reads these from the environment (inherited by opt).
 if args.heap_hints is not None:
   os.environ['ALASKA_HEAP_HINTS'] = os.path.realpath(args.heap_hints)
@@ -75,12 +88,31 @@ def exec(cmd):
   # print('exec |', cmd)
   res = os.system(cmd)
   if res != 0:
-    exit()
+    sys.exit(1)
 
 tempdir = tempfile.mkdtemp(prefix='alaska_')
+atexit.register(shutil.rmtree, tempdir, True)
 
 
 exec(f'{opt_bin} --strip-debug {local}/lib/alaska_stub.bc -o {tempdir}/stub.bc')
+
+def defined(bc):
+  out = subprocess.run([str(llvm_nm_bin), '--defined-only', '--extern-only', '-j', bc], capture_output=True, text=True)
+  if out.returncode != 0:
+    sys.stderr.write(out.stderr)
+    sys.exit(1)
+  return set(out.stdout.split())
+
+# The program may define a libc function the stub defines too (gcc's
+# pr15698-6.c has its own strchr). Its own wins; the stub's copy goes internal,
+# so the stub's callers keep it, as libc binds its own calls. The runtime's
+# alaska names stay reserved: llvm-link refuses a second definition of those.
+if not args.baseline:
+  stub_defs = defined(f'{tempdir}/stub.bc')
+  own = {n for n in stub_defs & defined(args.input) if 'alaska' not in n}
+  if own:
+    keep = ','.join(sorted(stub_defs - own))
+    exec(f'{opt_bin} --passes=internalize --internalize-public-api-list={keep} {tempdir}/stub.bc -o {tempdir}/stub.bc')
 exec(f'{opt_bin} --strip-debug {local}/lib/alaska_translate.bc -o {tempdir}/translate.bc')
 
 if not args.baseline:
@@ -148,8 +180,10 @@ if not args.baseline:
   # even if earlier passes introduced new alaska.* markers.
   passes.append('alaska-lower')
 
-  # Inlining messes up reference counting (for now), so skip it
-  if not args.disable_inlining and False:
+  # Inline the translate/refcount fast paths last: the refcount passes look
+  # through alaska_translate() calls to tell stack and sret slots from heap ones,
+  # and an inlined translation hides them.
+  if not args.disable_inlining:
     passes.append('alaska-inline')
 
 

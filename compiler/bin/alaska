@@ -21,6 +21,7 @@ export LD_LIBRARY_PATH=$PFX/lib:$LD_LIBRARY_PATH:/lib64:/lib
 OUTFILE="a.out"
 KEEP="false"
 BASELINE="false"
+PLAIN="false"
 COLLECT_CLANG_ARGS=() INPUTS=() OPT_ARGS=()
 LINK_FLAGS=()
 OBJECT_TARGET=
@@ -44,6 +45,40 @@ phase="link"
 
 GCLANG="${ALASKA_GCLANG:=gclang}"
 CLANG="${ALASKA_CLANG:=${LLVM_PFX}/bin/clang}"
+
+# What of an archive the FINAL link may take. get-bc has already put the bitcode
+# of every member that carries some into the program, so such a member linked
+# again as an object would define its symbols twice (certain under
+# --whole-archive); members without bitcode (gcc-built) must be linked, like
+# bitcode-less objects. Sets LINK_ARCHIVE to the archive itself when no member
+# has bitcode, to nothing when all have, else to a copy holding only the members
+# without, in a temporary directory removed at exit. Must not run in a subshell
+# (the directory has to outlive it).
+ARCHIVE_TMP=
+archive_for_link() {
+	local a="$1" m abs d
+	local -a all with without
+	mapfile -t all < <(ar t "$a" 2>/dev/null)
+	mapfile -t with < <(readelf -S "$a" 2>/dev/null | awk '
+		/^File: / { m = $0; sub(/^File: .*\(/, "", m); sub(/\)$/, "", m) }
+		/\.llvm_bc/ { print m }')
+	for m in "${all[@]}"; do
+		[[ " ${with[*]} " == *" $m "* ]] || without+=("$m")
+	done
+	LINK_ARCHIVE=
+	if [ ${#with[@]} -eq 0 ]; then
+		LINK_ARCHIVE="$a"
+	elif [ ${#without[@]} -gt 0 ]; then
+		if [ -z "$ARCHIVE_TMP" ]; then
+			ARCHIVE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/alaska-ar.XXXXXX")
+			trap 'rm -rf "$ARCHIVE_TMP"' EXIT
+		fi
+		d=$(mktemp -d "$ARCHIVE_TMP/a.XXXXXX")
+		abs=$(realpath "$a")
+		(cd "$d" && ar x "$abs" "${without[@]}" && ar rcs objects.a "${without[@]}")
+		LINK_ARCHIVE="$d/objects.a"
+	fi
+}
 
 # Some tools (CIL's cilly, autoconf, libtool) run the compiler only to query it
 # -- `-dumpversion`, `--version`, `-print-*` -- never to build anything. These
@@ -69,9 +104,12 @@ do
 			-dump*)
 				exec "$CLANG" "$1"
 				;;
-			# Preprocess-only (-E). Must NOT run the bitcode/link pipeline.
-			-E)
-				phase="preprocess"
+			# Preprocess-only (-E), and the other outputs that are no object or
+			# program: assembly (-S), a dependency list (-M, -MM), nothing
+			# (-fsyntax-only). Must NOT run the bitcode/link pipeline; plain clang
+			# makes them, whatever else (-c) is asked and in whichever order.
+			-E|-S|-M|-MM|-fsyntax-only)
+				PLAIN="true"
 				COLLECT_CLANG_ARGS+=("$1")
 				shift
 				;;
@@ -160,17 +198,10 @@ do
 				OUTFILE="$2"
 				shift
 				shift
-				COLLECT_CLANG_ARGS+=("-o $OUTFILE")
+				COLLECT_CLANG_ARGS+=("-o" "$OUTFILE")
 				;;
 			-c)
 				phase="compile"
-				shift
-				;;
-			-E)
-				# Preprocess-only. Keep the flag so clang emits preprocessed
-				# text; the dispatch below skips the bitcode pipeline for it.
-				phase="preprocess"
-				COLLECT_CLANG_ARGS+=("$1")
 				shift
 				;;
 
@@ -187,8 +218,20 @@ do
 				# Linker flags (e.g. -Wl,--dynamic-linker,<allocsld>, -rpath) must
 				# reach the FINAL link, not just the first gclang link, otherwise
 				# things like the allocsld interpreter get dropped from the output.
+				# An archive inside the flag (-Wl,--whole-archive,x.a,...) goes as
+				# one given on its own does (archive_for_link).
 				COLLECT_CLANG_ARGS+=("$1")
-				LINK_FLAGS+=("$1")
+				IFS=, read -ra wl <<< "${1#-Wl,}"
+				flag=-Wl
+				for w in "${wl[@]}"; do
+					if [[ "$w" == *.a && -f "$w" ]]; then
+						archive_for_link "$w"
+						w="$LINK_ARCHIVE"
+						[ -n "$w" ] || continue
+					fi
+					flag+=",$w"
+				done
+				[ "$flag" == -Wl ] || LINK_FLAGS+=("$flag")
 				shift
 				;;
 			*.o|*.os)
@@ -204,6 +247,34 @@ do
 				fi
 				shift
 				;;
+			# Linker options given with -Xlinker go to the FINAL link too, each
+			# with its argument.
+			-Xlinker)
+				if [ $# -lt 2 ]; then
+					echo "alaska: error: argument to '-Xlinker' is missing (expected 1 value)" >&2
+					exit 1
+				fi
+				COLLECT_CLANG_ARGS+=("$1" "$2")
+				LINK_FLAGS+=("$1" "$2")
+				shift
+				shift
+				;;
+			# An archive given by path is searched by the FINAL link as one given
+			# with -l is, for the members it may take (archive_for_link).
+			*.a)
+				COLLECT_CLANG_ARGS+=("$1")
+				archive_for_link "$1"
+				[ -n "$LINK_ARCHIVE" ] && LINK_FLAGS+=("$LINK_ARCHIVE")
+				shift
+				;;
+			# A shared library given by path is needed by the FINAL link as one
+			# given with -l is. (Only a real version suffix: allocscc's
+			# x.so.linked.o is an object, handled above.)
+			*.so|*.so.[0-9]*)
+				COLLECT_CLANG_ARGS+=("$1")
+				LINK_FLAGS+=("$1")
+				shift
+				;;
 			*)
 				COLLECT_CLANG_ARGS+=("$1")
 				shift
@@ -211,8 +282,10 @@ do
     esac
 done
 
-COLLECT_CLANG_ARGS+=("-Xclang -disable-O0-optnone -fno-slp-vectorize -fno-discard-value-names")
-COLLECT_CLANG_ARGS+=("-gdwarf-4 ")
+[ "$PLAIN" == "true" ] && phase="plain"
+# Only for the bitcode the pipeline below transforms.
+BC_FLAGS=(-Xclang -disable-O0-optnone -fno-slp-vectorize -fno-discard-value-names)
+COLLECT_CLANG_ARGS+=(-gdwarf-4)
 # COLLECT_CLANG_ARGS+=("$OPT ")
 
 
@@ -230,34 +303,39 @@ while IFS= read -r flag; do
 	ALASKA_CFG_FLAGS+=("$flag")
 done < <(alaska-config --cflags --ldflags)
 
-if [ "$phase" = "preprocess" ]; then
-	# Preprocess only: plain clang -E with alaska's cflags (no ldflags / no
-	# bitcode pipeline). Used when a driver-wrapper (cilly/allocscc) drives us.
-	$CLANG -Wno-unused-command-line-argument -I${PFX}/include ${COLLECT_CLANG_ARGS[@]} $(alaska-config --cflags)
+if [ "$phase" = "plain" ]; then
+	# Plain clang with alaska's cflags (no ldflags / no bitcode pipeline): -E
+	# (cilly/allocscc ask for it), -S, -M, -MM, -fsyntax-only.
+	$CLANG -Wno-unused-command-line-argument "-I${PFX}/include" "${COLLECT_CLANG_ARGS[@]}" $(alaska-config --cflags)
 	exit $?
 elif [ "$phase" = "reloc" ]; then
 	# Relocatable/partial link: forward to clang as-is. No alaska ldscript,
 	# runtime libs, or bitcode pipeline; the embedded bitcode sections are
 	# preserved through ld -r and consumed at the final link. -no-pie because
 	# clang defaults to -pie, which the linker rejects together with -r.
-	$CLANG -no-pie -Wno-unused-command-line-argument ${COLLECT_CLANG_ARGS[@]} ${LDFLAGS}
+	$CLANG -no-pie -Wno-unused-command-line-argument "${COLLECT_CLANG_ARGS[@]}" ${LDFLAGS}
 	exit $?
 elif [ "$phase" = "compile" ]; then
-	$GCLANG -O1 -Xclang -disable-llvm-passes -Wno-unused-command-line-argument -I${PFX}/include -c ${COLLECT_CLANG_ARGS[@]} ${ALASKA_CFG_FLAGS[@]}
+	$GCLANG -O1 -Xclang -disable-llvm-passes -Wno-unused-command-line-argument "-I${PFX}/include" -c "${COLLECT_CLANG_ARGS[@]}" "${BC_FLAGS[@]}" "${ALASKA_CFG_FLAGS[@]}"
 	exit
 else
 
+	# A failed step below stops the driver (set -e) and drops what it made: the
+	# first link leaves an untransformed program at the output path, which make
+	# would take as up to date.
+	trap 'rm -f "$OUTFILE" "$OUTFILE.bc" "$OUTFILE.bc.o" "$OUTFILE.ll" "$OUTFILE.base" "$OUTFILE.base_input" "$OUTFILE.base.bc" "$OUTFILE.base.bc.o" "$OUTFILE.base.ll"' ERR
+
 	# If the program is being linked, link it as the user requests, then
 	# use get-bc to run our pass on it behind the scenes :)
-	$GCLANG -O1 -Xclang -disable-llvm-passes -Wno-unused-command-line-argument -I${PFX}/include ${COLLECT_CLANG_ARGS[@]} ${ALASKA_CFG_FLAGS[@]} ${LDFLAGS}
+	$GCLANG -O1 -Xclang -disable-llvm-passes -Wno-unused-command-line-argument "-I${PFX}/include" "${COLLECT_CLANG_ARGS[@]}" "${BC_FLAGS[@]}" "${ALASKA_CFG_FLAGS[@]}" ${LDFLAGS}
 
-	get-bc $OUTFILE >/dev/null
-	TMPFILE=${OUTFILE}.bc
+	get-bc "$OUTFILE" >/dev/null
+	TMPFILE="${OUTFILE}.bc"
 
 	# gclang compiled each source given here into a hidden object and its bitcode
 	# in the current directory (.x.c.o, .x.c.o.bc); get-bc has read them into
 	# ${TMPFILE}, and the program below is linked from that, so nothing needs them.
-	for arg in ${COLLECT_CLANG_ARGS[@]}; do
+	for arg in "${COLLECT_CLANG_ARGS[@]}"; do
 		if [[ "$arg" =~ \.(c|cc|cpp|C|cxx|i|s|S|bc)$ && -f "$arg" ]]; then
 			rm -f ".${arg##*/}.o"
 			[[ "$arg" == *.bc ]] || rm -f ".${arg##*/}.o.bc"
@@ -265,30 +343,30 @@ else
 	done
 
 
-  alaska-type-infer ${TMPFILE}
+  alaska-type-infer "${TMPFILE}"
 	"${OPT_BIN}" $OPT "${TMPFILE}" -o "${TMPFILE}"
 
 	if [ "$BASELINE" == "true" ]; then
 
-		mv $OUTFILE $OUTFILE.base_input
-		cp ${OUTFILE}.bc ${OUTFILE}.base.bc
-		BASETMPFILE=${OUTFILE}.base.bc
-		$PFX/bin/alaska-transform --baseline ${BASETMPFILE} ${OPT_ARGS[@]}
+		mv "$OUTFILE" "$OUTFILE.base_input"
+		cp "${OUTFILE}.bc" "${OUTFILE}.base.bc"
+		BASETMPFILE="${OUTFILE}.base.bc"
+		"$PFX/bin/alaska-transform" --baseline "${BASETMPFILE}" "${OPT_ARGS[@]}"
 
-    llc -O3 "${LLC_FLAGS[@]}" ${BASETMPFILE} --relocation-model=pic --filetype=obj -o ${BASETMPFILE}.o
-	$CLANG -gdwarf-4 ${BASETMPFILE}.o -o $OUTFILE.base ${LINK_FLAGS[@]} -ldl ${ALASKA_CFG_FLAGS[@]} ${LDFLAGS}
-	rm -f $OUTFILE.base_input ${BASETMPFILE} ${BASETMPFILE}.o ${OUTFILE}.base.ll
+    llc -O3 "${LLC_FLAGS[@]}" "${BASETMPFILE}" --relocation-model=pic --filetype=obj -o "${BASETMPFILE}.o"
+	$CLANG -gdwarf-4 "${BASETMPFILE}.o" -o "$OUTFILE.base" "${LINK_FLAGS[@]}" -ldl "${ALASKA_CFG_FLAGS[@]}" ${LDFLAGS}
+	rm -f "$OUTFILE.base_input" "${BASETMPFILE}" "${BASETMPFILE}.o" "${OUTFILE}.base.ll"
 	fi
 
 	[ "$KEEP" == "true" ] && "${LLVMDIS_BIN}" "${TMPFILE}" -o "${OUTFILE}.in.ll"
-	$PFX/bin/alaska-transform ${TMPFILE} ${OPT_ARGS[@]}
+	"$PFX/bin/alaska-transform" "${TMPFILE}" "${OPT_ARGS[@]}"
 	"${OPT_BIN}" --load-pass-plugin="${PFX}/lib/Alaska.so" --passes=alaska-lower "${TMPFILE}" -o "${TMPFILE}"
 	[ "$KEEP" == "true" ] && "${LLVMDIS_BIN}" "${TMPFILE}" -o "${OUTFILE}.out.ll"
 
 	# Compile the bitcode to object code
 	"${LLC_BIN}" -O3 "${LLC_FLAGS[@]}" "${TMPFILE}" --relocation-model=pic --filetype=obj -o "${TMPFILE}.o"
-	$CLANG -gdwarf-4 ${TMPFILE}.o -o $OUTFILE ${LINK_FLAGS[@]} -ldl ${ALASKA_CFG_FLAGS[@]} ${LDFLAGS}
+	$CLANG -gdwarf-4 "${TMPFILE}.o" -o "$OUTFILE" "${LINK_FLAGS[@]}" -ldl "${ALASKA_CFG_FLAGS[@]}" ${LDFLAGS}
 	# alaska-transform leaves a disassembly of its output (${OUTFILE}.ll) beside it.
-	rm -f ${TMPFILE} ${TMPFILE}.o ${OUTFILE}.ll
+	rm -f "${TMPFILE}" "${TMPFILE}.o" "${OUTFILE}.ll"
 fi
 
