@@ -128,6 +128,21 @@ TEST_F(ThreadCacheTest, HallocHuge) {
 }
 
 
+// A size no object can have fails, as malloc's does; it is not handed out as the
+// page-sized object its wrapped mapping size would give. A failed hrealloc leaves
+// the old object as it was.
+TEST_F(ThreadCacheTest, SizeThatWrapsFails) {
+  void *h = t1->halloc(16);
+  ASSERT_NE(h, nullptr);
+  memset(alaska::Mapping::from_handle_safe(h)->get_pointer(), 0x5a, 16);
+  for (size_t i = 0; i < 8; i++) {
+    size_t size = SIZE_MAX - i * 512;
+    EXPECT_EQ(t1->halloc(size), nullptr) << "halloc(SIZE_MAX - " << i * 512 << ")";
+    EXPECT_EQ(t1->hrealloc(h, size), nullptr) << "hrealloc(h, SIZE_MAX - " << i * 512 << ")";
+  }
+  ASSERT_NE(alaska::Mapping::from_handle_safe(h), nullptr);
+  EXPECT_EQ(((unsigned char *)alaska::Mapping::from_handle_safe(h)->get_pointer())[15], 0x5a);
+}
 
 // A few tests that validate that threadcache hrealloc works correctly and produces objects of the
 // right size
@@ -199,3 +214,27 @@ TEST_F(ThreadCacheTest, RefusedHugeObjectFails) {
   EXPECT_EQ(((unsigned char *)huge)[alaska::huge_object_thresh + 4095], 0x5a);
   t1->hfree(huge);
 }
+#if ALASKA_ENABLE_REFCOUNT
+// The backpressure drain runs outside a barrier, on the freeing thread. Another thread's
+// queue may hold a decrement recorded for one of the handles it frees, replayed only at the
+// next barrier; so the drained slots are not live and not handed out again until the
+// barrier's quarantine rotation, and come back after it.
+TEST_F(ThreadCacheTest, BackpressureDrainHoldsSlotsUntilABarrier) {
+  void *c = t1->halloc(16);
+  auto *m = alaska::Mapping::from_handle_safe(c);
+  ASSERT_NE(m, nullptr);
+  t1->defer_free(c);
+  // Enough queued frees to pass the count cap: the queue drains here.
+  for (int i = 0; i < 8192; i++)
+    t1->defer_free(t1->halloc(16));
+  EXPECT_FALSE(rt.handle_table.is_live_handle(m));
+  for (int i = 0; i < 4 * 8192; i++)
+    ASSERT_NE(t1->halloc(16), c) << "the slot came back after " << i << " allocations";
+  t1->quarantine_rotate();
+  t1->quarantine_rotate();
+  bool back = false;
+  for (int i = 0; i < 4 * 8192 && !back; i++)
+    back = t1->halloc(16) == c;
+  EXPECT_TRUE(back);
+}
+#endif
