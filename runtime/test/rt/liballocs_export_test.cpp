@@ -1,13 +1,17 @@
 #include <gtest/gtest.h>
 #include <alaska.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <atomic>
+#include <chrono>
 #include <string>
+#include <thread>
 
 // What liballocs sees of alaska: the metadata queries in rt/liballocs_export.cpp
 // and the notifications rt/halloc.cpp and the GC send it. The hooks liballocs
@@ -31,7 +35,7 @@ struct Event {
   void *base, *new_base;
   unsigned long size;
 };
-// The free hook can run on the barrier thread with the world stopped: no locks.
+// The free hook can run on the barrier thread: no locks.
 static constexpr size_t kMaxEvents = 1 << 16;
 static Event g_events[kMaxEvents];
 static std::atomic<size_t> g_nevents{0};
@@ -54,7 +58,17 @@ extern "C" void __liballocs_notify_alaska_alloc(void *base, unsigned long size) 
 // must still lead to it.
 // Frees told of an object that was already gone (its address may be another's).
 static std::atomic<int> g_late_frees{0};
+// liballocs' free notice takes its locks, which a thread stopped by a barrier may
+// hold: with g_notice_locks, this one takes g_liballocs_lock.
+static bool g_notice_locks = false;
+static pthread_mutex_t g_liballocs_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::atomic<int> g_notified_stopped{0};  // notices given with the world stopped
 extern "C" void __liballocs_notify_alaska_free(void *base) {
+  if (g_notice_locks) {
+    pthread_mutex_lock(&g_liballocs_lock);
+    pthread_mutex_unlock(&g_liballocs_lock);
+  }
+  if (alaska_world_stopped_by_me()) g_notified_stopped++;
   if (alaska_object_base(base) != base) g_late_frees++;
   record(FREE, base, (void *)~(uintptr_t)alaska_handle_for(base), 0);
 }
@@ -533,6 +547,60 @@ TEST_F(Liballocs, ReclaimNotifiesFree) {
   reclaim();
   EXPECT_TRUE(freed(h));
   EXPECT_EQ(count(FREE, unhide(base)), 1u);
+}
+
+// liballocs' free notice takes its locks, and a thread holds one of them while
+// the barrier stops it: the GC tells liballocs of its free once the world runs
+// again, while the handle still leads to its record, and only then frees it. A
+// hang ends the process.
+static void notice_hung(int) {
+  static const char msg[] = "a barrier hung: the GC waited on liballocs' lock, held by a stopped thread\n";
+  (void)!write(STDERR_FILENO, msg, sizeof(msg) - 1);
+  _exit(1);
+}
+// A thread takes the lock and keeps it for half a second of its own running time.
+static std::thread g_holder;
+static struct sigaction g_old_alarm;
+__attribute__((noinline)) static void hold_liballocs_lock(void) {
+  std::atomic<bool> held{false};
+  g_holder = std::thread([&held] {
+    pthread_mutex_lock(&g_liballocs_lock);
+    held = true;
+    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (std::chrono::steady_clock::now() < end) {
+    }
+    pthread_mutex_unlock(&g_liballocs_lock);
+  });
+  while (!held) {
+  }
+  struct sigaction sa = {};
+  sa.sa_handler = notice_hung;
+  sigaction(SIGALRM, &sa, &g_old_alarm);
+  alarm(10);
+}
+__attribute__((noinline)) static void let_go_of_liballocs_lock(void) {
+  alarm(0);
+  sigaction(SIGALRM, &g_old_alarm, nullptr);
+  g_holder.join();
+}
+
+TEST_F(Liballocs, ReclaimTellsOfTheFreeOnceTheWorldRuns) {
+  volatile uintptr_t base = 0;
+  volatile uintptr_t h = dead_object(&base);
+  g_notified_stopped = 0;
+  g_late_frees = 0;
+  g_notice_locks = true;
+  hold_liballocs_lock();
+  reclaim();
+  let_go_of_liballocs_lock();
+  g_notice_locks = false;
+  EXPECT_TRUE(freed(h));
+  const Event *e = find(FREE, unhide(base));
+  ASSERT_NE(e, nullptr);
+  EXPECT_EQ(count(FREE, unhide(base)), 1u);
+  EXPECT_EQ(freed_handle(e), unhide(h));
+  EXPECT_EQ(g_notified_stopped.load(), 0);
+  EXPECT_EQ(g_late_frees.load(), 0);
 }
 
 // The handle is unhidden in this frame only, so it leaves no copy in the test's.

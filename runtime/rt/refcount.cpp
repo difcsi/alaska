@@ -102,8 +102,8 @@ namespace alaska {
   // GC releases it, only if it is the last one, and liballocs then forgets the
   // object and hands it back for the free (gc_free_released, in the same call).
   // Returns false if another policy holds it: it stays on the zero-refcount set
-  // and is asked about again at the next barrier. An older liballocs is told of
-  // the free and asked only about its manual policy.
+  // and is asked about again at the next barrier. An older liballocs is asked
+  // only about its manual policy, and told of the free after the barrier.
   static alaska::ThreadCache *let_go_tc;
 
   static bool gc_let_go(alaska::ThreadCache &tc, alaska::Mapping *m, bool dec_children) {
@@ -120,7 +120,16 @@ namespace alaska {
     } else if (&__liballocs_notify_alaska_free) {
       if (&__liballocs_alaska_manual_pinned && __liballocs_alaska_manual_pinned(m->get_pointer()))
         return false;
-      __liballocs_notify_alaska_free(m->get_pointer());
+      // The notice takes liballocs' locks, which a stopped thread may hold: given
+      // once the world runs again, and the handle freed then (gc_after_barrier).
+      // Till then it is live, so the notice still leads to its record; off the GC's
+      // sets, so no pass or barrier lets go of it again; pinned, so not moved.
+      if (dec_children) ::alaska_hfree_dec_children(h);
+      alaska::Runtime::get().cycle_collector.forget(m);
+      nullcount_update(h, false);
+      m->set_pinned(true);
+      tc.notify_after_barrier.push(m);
+      return true;
     }
     if (dec_children) ::alaska_hfree_dec_children(h);
     tc.hfree(h, /*allow_reuse=*/false);
@@ -198,6 +207,18 @@ namespace alaska {
     return freed;
   }
 #endif
+
+  void gc_after_barrier(alaska::ThreadCache &tc) {
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    for (auto *m : tc.notify_after_barrier) {
+      __liballocs_notify_alaska_free(m->get_pointer());
+      tc.hfree(m->to_handle(), /*allow_reuse=*/false);
+    }
+    tc.notify_after_barrier.clear_with_capacity();
+#else
+    (void)tc;
+#endif
+  }
 
   // What every stop-the-world does for the refcount runtime, in this order, on the
   // orchestrator inside with_barrier (the world stopped, every thread cache's lock
@@ -282,10 +303,12 @@ static size_t run_gc(const char *who, bool collect, size_t *proven) {
 #if ALASKA_ENABLE_CYCLE_COLLECTION
   alaska::barrier::present_scan_arm(true);  // only the GC reads the marks
 #endif
-  rt.with_barrier([&]() {
-    ran = true;
-    freed = alaska::gc_in_barrier(*tc, collect, proven);
-  });
+  rt.with_barrier(
+      [&]() {
+        ran = true;
+        freed = alaska::gc_in_barrier(*tc, collect, proven);
+      },
+      [&]() { alaska::gc_after_barrier(*tc); });
 #if ALASKA_ENABLE_CYCLE_COLLECTION
   alaska::barrier::present_scan_arm(false);
 #endif

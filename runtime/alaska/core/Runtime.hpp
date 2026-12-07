@@ -135,6 +135,13 @@ namespace alaska {
     // last barrier, or if a thread did not stop.
     template <typename Fn>
     bool with_barrier(Fn &&cb) {
+      return with_barrier(cb, [] {});
+    }
+
+    // The same, then `after` once the world runs again, still holding every thread
+    // cache's lock: no other barrier comes between the two.
+    template <typename Fn, typename After>
+    bool with_barrier(Fn &&cb, After &&after) {
       auto now = alaska_timestamp();
       if (now - last_barrier_time < min_barrier_interval) {
         return false;
@@ -163,6 +170,7 @@ namespace alaska {
 
         in_barrier = false;
         barrier_manager->end();
+        after();
         unlock_all_thread_caches();
         return true;
       }

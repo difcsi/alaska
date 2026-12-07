@@ -166,6 +166,12 @@ namespace alaska {
     void take_held_slots(ck::vec<alaska::Mapping *> &into);
     // Put a slot a drain kept on its slab's free list (the world stopped).
     void free_slot(alaska::Mapping *m);
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    // Handles the GC let go of in a barrier this cache's thread ran, whose free
+    // liballocs is told of only once the world runs again (rt/refcount.cpp,
+    // gc_after_barrier). Only this thread touches it.
+    ck::vec<alaska::Mapping *> notify_after_barrier;
+#endif
 #endif
 
 #if ALASKA_ENABLE_REUSE_CACHE

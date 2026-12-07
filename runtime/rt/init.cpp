@@ -105,18 +105,24 @@ static bool barrier_tick(alaska::Runtime &rt, alaska::ThreadCache &tc, unsigned 
   // frees only zero-refcount handles not marked, and the collector roots them.
   alaska::barrier::present_scan_arm(true);
 #endif
-  bool ran = rt.with_barrier([&]() {
+  bool ran = rt.with_barrier(
+      [&]() {
 #if ALASKA_ENABLE_REFCOUNT
-    // Drain every thread's deferred frees, and -- less often, as tracing is more
-    // expensive and only pays once candidates have accumulated -- collect cycles
-    // and free them, then reclaim zero-refcount handles.
-    alaska::gc_in_barrier(tc, /*collect=*/tick % 20 == 0, nullptr);
+        // Drain every thread's deferred frees, and -- less often, as tracing is
+        // more expensive and only pays once candidates have accumulated -- collect
+        // cycles and free them, then reclaim zero-refcount handles.
+        alaska::gc_in_barrier(tc, /*collect=*/tick % 20 == 0, nullptr);
 #endif
 #if ALASKA_ENABLE_ANCHORAGE
-    // Then Anchorage compacts what is left, in the same stop-the-world.
-    compact_in_barrier(rt, tc);
+        // Then Anchorage compacts what is left, in the same stop-the-world.
+        compact_in_barrier(rt, tc);
 #endif
-  });
+      },
+      [&]() {
+#if ALASKA_ENABLE_REFCOUNT
+        alaska::gc_after_barrier(tc);
+#endif
+      });
 #if ALASKA_ENABLE_CYCLE_COLLECTION
   alaska::barrier::present_scan_arm(false);
 #endif

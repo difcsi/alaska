@@ -24,6 +24,11 @@ namespace alaska {
   // collector proved garbage goes to `*proven`.
   size_t gc_in_barrier(alaska::ThreadCache &tc, bool collect, size_t *proven);
 
+  // As with_barrier's `after`, on the same cache, the world running and every
+  // thread cache's lock still held: what gc_in_barrier left for then (an older
+  // liballocs' free notices, and those frees).
+  void gc_after_barrier(alaska::ThreadCache &tc);
+
   // The free of a handle the GC let go of, which liballocs hands back to
   // alaska_liballocs_free (ALASKA_REL_BARRIER) from within gc_let_go. False when
   // no let-go is in progress.
