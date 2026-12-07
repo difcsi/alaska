@@ -623,6 +623,127 @@ add_custom_target(barrier-keeps-pin
   COMMENT "Building and running the barrier-keeps-pin test"
 )
 
+# driver-leftovers: a driver build that succeeds leaves the program and what was
+# asked for, not its intermediates.
+add_custom_target(driver-leftovers
+  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" bash ${CMAKE_SOURCE_DIR}/test/driver_leftovers.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/sanity.c ${CMAKE_BINARY_DIR}
+  COMMENT "Running the driver leftovers test"
+)
+
+# main-exit: a program whose main calls pthread_exit ends when its last worker
+# does, as glibc ends it, though the runtime's barrier thread lives on.
+add_custom_target(main-exit
+  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/main_exit.c -o ${CMAKE_BINARY_DIR}/main_exit
+  COMMAND timeout -s KILL 20 ${CMAKE_BINARY_DIR}/main_exit
+  COMMENT "Building and running the main-calls-pthread_exit test"
+)
+
+# pinned-cycle: a garbage cycle a stack slot held while the collector traced it is collected once
+# the slot is gone, though no count changes then. Self-checks.
+add_custom_target(pinned-cycle
+  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/pinned_cycle.c -o ${CMAKE_BINARY_DIR}/pinned_cycle
+  COMMAND ${CMAKE_BINARY_DIR}/pinned_cycle
+  COMMENT "Building and running the pinned cycle test"
+)
+
+# refcount-reclaim-notify: regression test for the stackscan reclaim with liballocs' free
+# hook defined but hfree not interposed (liballocs without lifetime policies). The reclaim
+# used to call the public hfree inside the barrier and deadlock on its own thread-cache
+# lock. Exits non-zero (SIGALRM) if the barrier hangs.
+add_custom_target(refcount-reclaim-notify
+  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_reclaim_notify.c -o ${CMAKE_BINARY_DIR}/refcount_reclaim_notify
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_reclaim_notify
+  COMMENT "Building and running the reclaim-with-liballocs-hook regression test"
+)
+
+# computed-goto: a loop whose latch is an indirectbr (computed goto), whose
+# backedge place-safepoints cannot split. It must build and run (at -O3 and
+# -O0), and its latch must still poll.
+add_custom_target(computed-goto
+  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/computed_goto.c -o ${CMAKE_BINARY_DIR}/computed_goto
+  COMMAND ${CMAKE_BINARY_DIR}/computed_goto
+  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O0 ${CMAKE_SOURCE_DIR}/test/computed_goto.c -o ${CMAKE_BINARY_DIR}/computed_goto
+  COMMAND ${CMAKE_BINARY_DIR}/computed_goto
+  COMMAND bash ${CMAKE_SOURCE_DIR}/test/computed_goto.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/computed_goto.c ${CMAKE_BINARY_DIR}
+  COMMENT "Building and running the computed-goto loop test"
+)
+
+# own-libc: a program may define a libc function the stub links in (strchr,
+# strlen). Its own must win, the stub's strdup must keep the stub's strlen, and
+# the program must build and run.
+add_custom_target(own-libc
+  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 -fno-builtin ${CMAKE_SOURCE_DIR}/test/own_libc.c -o ${CMAKE_BINARY_DIR}/own_libc
+  COMMAND ${CMAKE_BINARY_DIR}/own_libc
+  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O0 -fno-builtin ${CMAKE_SOURCE_DIR}/test/own_libc.c -o ${CMAKE_BINARY_DIR}/own_libc
+  COMMAND ${CMAKE_BINARY_DIR}/own_libc
+  COMMENT "Building and running the own-libc-function test"
+)
+
+# transform-status: alaska-transform and the alaska driver must fail when a
+# step fails (a non-bitcode input, a program defining a runtime name), not
+# leave the untransformed bitcode behind and exit 0.
+add_custom_target(transform-status
+  COMMAND bash ${CMAKE_SOURCE_DIR}/test/transform_status.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_BINARY_DIR}
+  COMMENT "Checking that a failed alaska-transform step fails"
+)
+
+# transform-tempdir: alaska-transform must remove its temporary directory
+# (a copy of the bitcode per pass), on success and on failure.
+add_custom_target(transform-tempdir
+  COMMAND bash ${CMAKE_SOURCE_DIR}/test/transform_tempdir.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/computed_goto.c ${CMAKE_BINARY_DIR}
+  COMMENT "Checking that alaska-transform removes its temporary directory"
+)
+
+# barrier-restart: a thread blocked in read() while the periodic barrier
+# signals it must not see EINTR; the barrier's signal restarts the call.
+add_custom_target(barrier-restart
+  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/barrier_restart.c -o ${CMAKE_BINARY_DIR}/barrier_restart
+  COMMAND ${CMAKE_BINARY_DIR}/barrier_restart
+  COMMENT "Building and running the barrier system-call restart test"
+)
+
+# driver-status: a failed step of the driver (llc, the final link) fails it and
+# leaves no untransformed program at the output path.
+add_custom_target(driver-status
+  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" bash ${CMAKE_SOURCE_DIR}/test/driver_status.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/sanity.c ${CMAKE_BINARY_DIR}
+  COMMENT "Running the driver exit-status test"
+)
+
+# disable-tracking: alaska-transform refuses --disable-tracking on a refcount build
+# (without pin tracking and safepoints the collector frees objects in use), naming
+# the cause and the alternative; without refcounting the flag still works.
+add_custom_target(disable-tracking
+  COMMAND bash ${CMAKE_SOURCE_DIR}/test/disable_tracking.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/sanity.c ${CMAKE_BINARY_DIR}
+  COMMENT "Checking that --disable-tracking is refused on refcount builds"
+)
+
+# barrier-quiet: a loop with long stretches between polls, which the barrier's signal mostly
+# interrupts away from a poll, runs for about 2 s; nothing may appear on the program's stdout.
+# Self-checks and exits non-zero otherwise.
+add_custom_target(barrier-quiet
+  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/barrier_quiet.c -o ${CMAKE_BINARY_DIR}/barrier_quiet
+  COMMAND ${CMAKE_BINARY_DIR}/barrier_quiet
+  COMMENT "Building and running the barrier-quiet test"
+)
+
+# barrier-stderr: a thread that blocks the barrier's signal makes every barrier fail for about 3 s;
+# nothing may appear on the program's stdout, and stderr must say why exactly once. Self-checks and
+# exits non-zero otherwise.
+add_custom_target(barrier-stderr
+  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/barrier_stderr.c -o ${CMAKE_BINARY_DIR}/barrier_stderr
+  COMMAND ${CMAKE_BINARY_DIR}/barrier_stderr
+  COMMENT "Building and running the barrier-stderr test"
+)
+
+# refcount-thread-exit: regression test for a thread that ends in pthread_exit
+# staying registered, after which every barrier failed and nothing was reclaimed.
+# Exits non-zero if dropped handles are not reclaimed in time.
+add_custom_target(refcount-thread-exit
+  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_thread_exit.c -o ${CMAKE_BINARY_DIR}/refcount_thread_exit
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_thread_exit
+  COMMENT "Building and running the pthread_exit thread-registry regression test"
+)
+
 # unit: run the compiler unit-test suite via tools/unittest.py
 add_custom_target(unit
   COMMAND ${CMAKE_SOURCE_DIR}/tools/unittest.py --prefix ${CMAKE_INSTALL_PREFIX} --llvm ${LLVM_TOOLS_BINARY_DIR}

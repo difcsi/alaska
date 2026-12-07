@@ -19,7 +19,9 @@
 #include <alaska/Logger.hpp>
 #include <alaska/HeapPage.hpp>
 #include <ck/lock.h>
+#include <errno.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 
@@ -90,22 +92,33 @@ namespace alaska {
   }
 
 
-  void HandleTable::grow() {
+  bool HandleTable::grow() {
     auto new_cap = m_capacity * HandleTable::growth_factor;
     // Scale the capacity of the handle table
     log_debug("Growing handle table. New capacity: %lu, old: %lu", new_cap, m_capacity);
 
-    // Grow the mmap region
-    m_table = (alaska::Mapping *)mremap(
+    // Grow the mmap region, in place: handles name its slots by address. The kernel
+    // may refuse (a limit on address space or committed memory, or something mapped
+    // just past it); then there is no new slot to give, and the allocation that
+    // wanted one fails, as malloc fails.
+    void *t = mremap(
         m_table, m_capacity * HandleTable::slab_size, new_cap * HandleTable::slab_size, 0, m_table);
+    if (t == MAP_FAILED) {
+      static int said = 0;
+      if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+        fprintf(stderr,
+            "alaska: the handle table cannot grow from %lu to %lu MiB (%s), so allocations of "
+            "objects under %zu bytes fail. Fix: raise the process's address-space limit "
+            "(ulimit -v) or the system's commit limit, or keep %p onwards unmapped\n",
+            (unsigned long)(m_capacity * HandleTable::slab_size) >> 20,
+            (unsigned long)(new_cap * HandleTable::slab_size) >> 20, strerror(errno),
+            (size_t)alaska::huge_object_thresh,
+            (void *)((uintptr_t)m_table + m_capacity * HandleTable::slab_size));
+      return false;
+    }
 
     m_capacity = new_cap;
-
-    if (m_table == MAP_FAILED) {
-      perror("failed to grow handle table.\n");
-    }
-    // Validate that the table was reallocated
-    ALASKA_ASSERT(m_table != MAP_FAILED, "failed to reallocate handle table during growth");
+    return true;
   }
 
   HandleSlab *HandleTable::fresh_slab(ThreadCache *new_owner) {
@@ -116,8 +129,7 @@ namespace alaska {
 
     if (idx >= this->capacity()) {
       log_debug("New slab requires more capacity in the table");
-      grow();
-      ALASKA_ASSERT(idx < this->capacity(), "failed to grow handle table");
+      if (not grow()) return nullptr;
     }
 
     // Allocate a new slab using the system allocator.

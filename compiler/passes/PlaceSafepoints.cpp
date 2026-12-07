@@ -307,7 +307,10 @@ bool PlaceSafepointsPass::runImpl(Function &F, const TargetLibraryInfo &TLI) {
       // We are inserting a poll, the function is modified
       Modified = true;
 
-      if (SplitBackedge) {
+      // An edge out of an indirectbr (computed goto) cannot be split: the
+      // blockaddresses it jumps through still name the header.  Poll in the
+      // latch instead, right before the terminator.
+      if (SplitBackedge && !isa<IndirectBrInst>(Term)) {
         // Split the backedge of the loop and insert the poll within that new
         // basic block.  This creates a loop with two latches per original
         // latch (which is non-ideal), but this appears to be easier to

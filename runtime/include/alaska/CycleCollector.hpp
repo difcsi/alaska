@@ -42,6 +42,34 @@ namespace alaska {
   // and a "buffered" flag. The `Mapping` is a fully packed 8 bytes with no room
   // to spare, so we keep that state in side tables here instead of stealing
   // more bits from the handle.
+  // A set of handles in one open-addressed array (linear probing, tombstones on
+  // remove), with the add/contains/remove/clear/size of the ck::set it replaces.
+  // ck::set chains a node per entry, so every insert -- and every entry again on
+  // each rehash -- was an internal allocation, whose first-fit search slows as
+  // such nodes pile up: buffering N candidates cost O(N^2). This allocates only
+  // when it grows.
+  class CandidateSet {
+   public:
+    CandidateSet() = default;
+    ~CandidateSet() { clear(); }
+    CandidateSet(const CandidateSet &) = delete;
+    CandidateSet &operator=(const CandidateSet &) = delete;
+
+    bool add(alaska::Mapping *m);  // false if already present
+    bool contains(alaska::Mapping *m) const;
+    bool remove(alaska::Mapping *m);  // false if absent
+    void clear(void);
+    size_t size(void) const { return live; }
+
+   private:
+    size_t probe(alaska::Mapping *m) const;
+    void grow(void);
+    alaska::Mapping **slots = nullptr;  // nullptr: empty; kTombstone: removed
+    size_t cap = 0;                     // a power of two
+    size_t used = 0;                    // live + tombstones; < cap, so probes end
+    size_t live = 0;
+  };
+
   class CycleCollector {
    public:
     enum class Color : uint8_t {
@@ -73,6 +101,13 @@ namespace alaska {
     // already holds every thread cache lock on this thread, pass the *raw*
     // ThreadCache (do not wrap it in a LockedThreadCache).
     size_t collect(alaska::ThreadCache &tc);
+
+    // A node that only a root the count does not see (a pin) kept live in a
+    // collection is watched, not traced again at every collection. Each barrier
+    // calls this with the world stopped and this barrier's pins set: a watched
+    // node that is no longer a root becomes a candidate.
+    void recheck_roots(void);
+    size_t watched_count(void) const { return watched_roots.size(); }
 
     size_t candidate_count(void) const {
       return __atomic_load_n(&total_buffered, __ATOMIC_RELAXED);
@@ -106,6 +141,9 @@ namespace alaska {
     void scan(alaska::ThreadCache &tc, alaska::Mapping *root);
     void scan_black(alaska::ThreadCache &tc, alaska::Mapping *root);
     void collect_white(alaska::ThreadCache &tc, alaska::Mapping *root, ck::vec<alaska::Mapping *> &out);
+    // Is `m` kept live by a reference the count does not see (a pin)?
+    bool is_root(alaska::Mapping *m);
+    bool try_register_candidate(alaska::Mapping *m);
 
     // Sparse color map: a handle not present is Black (the common case).
     Color color_of(alaska::Mapping *m) const;
@@ -126,7 +164,7 @@ namespace alaska {
     struct CandidateShard {
       ck::mutex lock;
       ck::vec<alaska::Mapping *> roots;     // buffered candidates, insertion order
-      ck::set<alaska::Mapping *> buffered;  // live membership: dedup on add, drop on forget
+      CandidateSet buffered;                // live membership: dedup on add, drop on forget
     };
     CandidateShard candidate_shards[kCandidateShards];
     CandidateShard &shard_for(alaska::Mapping *m);
@@ -140,7 +178,7 @@ namespace alaska {
     // at the top of collect(); `colors` holds the transient trial-deletion coloring
     // (empty between collections).
     ck::vec<alaska::Mapping *> roots;       // drained candidate roots
-    ck::set<alaska::Mapping *> buffered;    // membership test for `roots`
+    CandidateSet buffered;                  // membership test for `roots`
     ck::map<alaska::Mapping *, Color> colors;  // only ever holds non-Black entries
 
     // Scratch buffers reused by every collect() traversal so trial deletion
@@ -154,6 +192,8 @@ namespace alaska {
     ck::vec<alaska::Mapping *> sb_children;
 
     size_t num_collected = 0;
+    ck::vec<alaska::Mapping *> uncounted_roots;  // kept live by is_root alone
+    ck::set<alaska::Mapping *> watched_roots;    // see recheck_roots
   };
 
 }  // namespace alaska
