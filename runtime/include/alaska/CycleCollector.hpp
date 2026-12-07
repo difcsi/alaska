@@ -42,6 +42,34 @@ namespace alaska {
   // and a "buffered" flag. The `Mapping` is a fully packed 8 bytes with no room
   // to spare, so we keep that state in side tables here instead of stealing
   // more bits from the handle.
+  // A set of handles in one open-addressed array (linear probing, tombstones on
+  // remove), with the add/contains/remove/clear/size of the ck::set it replaces.
+  // ck::set chains a node per entry, so every insert -- and every entry again on
+  // each rehash -- was an internal allocation, whose first-fit search slows as
+  // such nodes pile up: buffering N candidates cost O(N^2). This allocates only
+  // when it grows.
+  class CandidateSet {
+   public:
+    CandidateSet() = default;
+    ~CandidateSet() { clear(); }
+    CandidateSet(const CandidateSet &) = delete;
+    CandidateSet &operator=(const CandidateSet &) = delete;
+
+    bool add(alaska::Mapping *m);  // false if already present
+    bool contains(alaska::Mapping *m) const;
+    bool remove(alaska::Mapping *m);  // false if absent
+    void clear(void);
+    size_t size(void) const { return live; }
+
+   private:
+    size_t probe(alaska::Mapping *m) const;
+    void grow(void);
+    alaska::Mapping **slots = nullptr;  // nullptr: empty; kTombstone: removed
+    size_t cap = 0;                     // a power of two
+    size_t used = 0;                    // live + tombstones; < cap, so probes end
+    size_t live = 0;
+  };
+
   class CycleCollector {
    public:
     enum class Color : uint8_t {
@@ -126,7 +154,7 @@ namespace alaska {
     struct CandidateShard {
       ck::mutex lock;
       ck::vec<alaska::Mapping *> roots;     // buffered candidates, insertion order
-      ck::set<alaska::Mapping *> buffered;  // live membership: dedup on add, drop on forget
+      CandidateSet buffered;                // live membership: dedup on add, drop on forget
     };
     CandidateShard candidate_shards[kCandidateShards];
     CandidateShard &shard_for(alaska::Mapping *m);
@@ -140,7 +168,7 @@ namespace alaska {
     // at the top of collect(); `colors` holds the transient trial-deletion coloring
     // (empty between collections).
     ck::vec<alaska::Mapping *> roots;       // drained candidate roots
-    ck::set<alaska::Mapping *> buffered;    // membership test for `roots`
+    CandidateSet buffered;                  // membership test for `roots`
     ck::map<alaska::Mapping *, Color> colors;  // only ever holds non-Black entries
 
     // Scratch buffers reused by every collect() traversal so trial deletion
