@@ -268,6 +268,9 @@ namespace alaska {
     // while it is being reallocated.
 
 
+    // A size no object can have fails here, with the old object untouched.
+    if (unlikely(!HugeObjectAllocator::fits(new_size))) return nullptr;
+
     alaska::Mapping *m = alaska::Mapping::from_handle_safe(handle);
     void *original_data = NULL;
     size_t original_size = 0;
@@ -579,7 +582,7 @@ namespace alaska {
       // a recycled/free-listed slot (the HandleSlab::alloc free-list corruption). Draining here
       // empties the log (head->0) so no entry outlives the slot it targets. We hold this->lock.
       this->drain_inc();
-      this->drain_deferred();
+      this->drain_deferred(/*outside_barrier=*/true);
     }
   }
 
@@ -590,7 +593,7 @@ namespace alaska {
   // skipped (keeps the drain idempotent w.r.t. reclaim_dead_handles). CALLER MUST HOLD
   // this->lock -- the barrier holds all tc locks via lock_all_thread_caches(); the inline
   // overflow path above already holds it.
-  void ThreadCache::drain_deferred(void) {
+  void ThreadCache::drain_deferred(bool outside_barrier) {
     if (defer_record_enabled()) {
       // RECORD mode (B): replay the child decrements captured at enqueue -- no re-read of any
       // parent's memory, so a freed child's slot recycling can never turn a drain-time scan
@@ -605,15 +608,28 @@ namespace alaska {
       for (auto *h : deferred_frees) {
         alaska::Mapping *m = alaska::Mapping::from_handle_safe(h);
         if (m != nullptr && m->is_free()) continue;  // already reclaimed elsewhere; drop
-        // quarantine_slot=false: recycle the slot immediately. Nothing re-reads this parent's
-        // child words after enqueue, so there is no stale word left to alias the reused slot.
+        // In a barrier, recycle the slot immediately: every queue drains in it, so every
+        // decrement recorded for this handle is replayed before anything allocates again.
+        // Outside one, another thread's queue may still hold such a decrement (its parent
+        // was freed there first): the slot is quarantined (no longer live, so that decrement
+        // lands nowhere) until quarantine_rotate releases it, after barriers have drained every queue.
         // allow_reuse=false: this is a deferred drain -- the synchronous reuse-cache stash would
         // leave the backing in limbo for the compaction pass that runs later in this same barrier
         // (see hfree_impl), so free + put it for real instead.
-        this->hfree_impl(h, /*quarantine_slot=*/false, /*allow_reuse=*/false);
+        this->hfree_impl(h, /*quarantine_slot=*/outside_barrier, /*allow_reuse=*/false);
       }
       deferred_frees.clear_with_capacity();
       deferred_bytes = 0;
+      // Barriers that keep failing leave these slots in the quarantine: said once.
+      static constexpr size_t kQuarantineWarn = 1 << 20;
+      static int said = 0;
+      if ((size_t)quarantine_cur.size() >= kQuarantineWarn &&
+          !__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+        fprintf(stderr,
+            "alaska: over %zu freed handle slots wait for a barrier to reuse them, and none has "
+            "drained the free queues: they are memory the program cannot have back. Fix: find "
+            "what keeps barriers from completing (a thread that does not stop for one)\n",
+            kQuarantineWarn);
       return;
     }
 
