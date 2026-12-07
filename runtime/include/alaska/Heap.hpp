@@ -208,6 +208,7 @@ namespace alaska {
 
     // Allocate a new sized page
     void *memory = this->pm.alloc_page();
+    if (unlikely(memory == nullptr)) return nullptr;  // the heap is full
     T *p = new T(memory);
     // Map it in the page table for fast lookup
     pt.set(memory, p);

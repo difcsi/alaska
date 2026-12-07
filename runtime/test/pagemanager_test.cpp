@@ -113,3 +113,17 @@ TEST_F(PageManagerTest, PageManagerFreeInvalidPage) {
   // Check that the page manager reports the correct number of allocated pages
   ASSERT_EQ(pm.get_allocated_page_count(), 0);
 }
+
+// Past the end of the heap there is no page: alloc_page fails, and a freed page
+// can be had again.
+TEST_F(PageManagerTest, FullHeapFails) {
+  void *last = nullptr;
+  for (size_t i = 0; i < alaska::heap_size / alaska::page_size; i++) {
+    last = pm.alloc_page();
+    ASSERT_NE(last, nullptr);
+  }
+  EXPECT_EQ(pm.alloc_page(), nullptr);
+  pm.free_page(last);
+  EXPECT_EQ(pm.alloc_page(), last);
+  EXPECT_EQ(pm.alloc_page(), nullptr);
+}
