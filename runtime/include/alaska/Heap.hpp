@@ -93,7 +93,7 @@ namespace alaska {
 
 
 
-  // allocate pages to fit `bytes` bytes from the kernel.
+  // allocate pages to fit `bytes` bytes from the kernel; null if it refuses.
   void *mmap_alloc(size_t bytes);
   // free pages allocated by mmap_alloc
   void mmap_free(void *ptr, size_t bytes);
@@ -208,6 +208,7 @@ namespace alaska {
 
     // Allocate a new sized page
     void *memory = this->pm.alloc_page();
+    if (unlikely(memory == nullptr)) return nullptr;  // the heap is full
     T *p = new T(memory);
     // Map it in the page table for fast lookup
     pt.set(memory, p);
