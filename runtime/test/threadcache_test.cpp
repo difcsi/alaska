@@ -8,6 +8,7 @@
 
 #include <alaska/ThreadCache.hpp>
 #include <alaska/Runtime.hpp>
+#include <sys/mman.h>
 
 class ThreadCacheTest : public ::testing::Test {
  public:
@@ -128,6 +129,21 @@ TEST_F(ThreadCacheTest, HallocHuge) {
 }
 
 
+// A size no object can have fails, as malloc's does; it is not handed out as the
+// page-sized object its wrapped mapping size would give. A failed hrealloc leaves
+// the old object as it was.
+TEST_F(ThreadCacheTest, SizeThatWrapsFails) {
+  void *h = t1->halloc(16);
+  ASSERT_NE(h, nullptr);
+  memset(alaska::Mapping::from_handle_safe(h)->get_pointer(), 0x5a, 16);
+  for (size_t i = 0; i < 8; i++) {
+    size_t size = SIZE_MAX - i * 512;
+    EXPECT_EQ(t1->halloc(size), nullptr) << "halloc(SIZE_MAX - " << i * 512 << ")";
+    EXPECT_EQ(t1->hrealloc(h, size), nullptr) << "hrealloc(h, SIZE_MAX - " << i * 512 << ")";
+  }
+  ASSERT_NE(alaska::Mapping::from_handle_safe(h), nullptr);
+  EXPECT_EQ(((unsigned char *)alaska::Mapping::from_handle_safe(h)->get_pointer())[15], 0x5a);
+}
 
 // A few tests that validate that threadcache hrealloc works correctly and produces objects of the
 // right size
@@ -166,6 +182,8 @@ TEST_F(ThreadCacheTest, HreallocHugeToHuge) {
   ASSERT_NE(h, h2);
   // The new object should be a huge object (not a handle)
   ASSERT_EQ(nullptr, alaska::Mapping::from_handle_safe(h2));
+  // And the old one should have been freed
+  ASSERT_FALSE(rt.heap.huge_allocator.owns(h));
 }
 
 TEST_F(ThreadCacheTest, HreallocHugeToHandle) {
@@ -179,3 +197,102 @@ TEST_F(ThreadCacheTest, HreallocHugeToHandle) {
   // The new object should be a handle
   ASSERT_NE(nullptr, alaska::Mapping::from_handle_safe(h2));
 }
+
+
+// A huge object the kernel will not map fails as malloc's does, and a failed
+// hrealloc, from a handle or from a huge object, leaves the old object as it was.
+TEST_F(ThreadCacheTest, RefusedHugeObjectFails) {
+  EXPECT_EQ(t1->halloc(SIZE_MAX / 2), nullptr);
+
+  void *h = t1->halloc(16);
+  memset(alaska::Mapping::from_handle_safe(h)->get_pointer(), 0x5a, 16);
+  EXPECT_EQ(t1->hrealloc(h, SIZE_MAX / 2), nullptr);
+  ASSERT_NE(alaska::Mapping::from_handle_safe(h), nullptr);
+  EXPECT_EQ(((unsigned char *)alaska::Mapping::from_handle_safe(h)->get_pointer())[15], 0x5a);
+
+  void *huge = t1->halloc(alaska::huge_object_thresh + 4096);
+  ASSERT_NE(huge, nullptr);
+  memset(huge, 0x5a, alaska::huge_object_thresh + 4096);
+  EXPECT_EQ(t1->hrealloc(huge, SIZE_MAX / 2), nullptr);
+  EXPECT_EQ(((unsigned char *)huge)[alaska::huge_object_thresh + 4095], 0x5a);
+  t1->hfree(huge);
+}
+
+
+// With every page of the heap taken, an object that needs a new page fails as
+// malloc's does, a failed hrealloc leaves the old object as it was, and an object
+// that fits a page the cache has is still allocated.
+TEST_F(ThreadCacheTest, FullHeapFails) {
+  void *h = t1->halloc(16);
+  memset(alaska::Mapping::from_handle_safe(h)->get_pointer(), 0x5a, 16);
+  void *huge = t1->halloc(alaska::huge_object_thresh + 4096);
+  ASSERT_NE(huge, nullptr);
+  memset(huge, 0x5a, alaska::huge_object_thresh + 4096);
+  while (rt.heap.pm.alloc_page() != nullptr) {
+  }
+
+  EXPECT_EQ(t1->halloc(2000), nullptr);
+  EXPECT_EQ(t1->hrealloc(h, 2000), nullptr);
+  ASSERT_NE(alaska::Mapping::from_handle_safe(h), nullptr);
+  EXPECT_EQ(((unsigned char *)alaska::Mapping::from_handle_safe(h)->get_pointer())[15], 0x5a);
+  EXPECT_EQ(t1->hrealloc(huge, 2000), nullptr);
+  EXPECT_EQ(((unsigned char *)huge)[alaska::huge_object_thresh + 4095], 0x5a);
+  EXPECT_NE(t1->halloc(16), nullptr);
+  t1->hfree(huge);
+}
+
+// With every slot of a table that cannot grow in use, an allocation fails and leaves what it was
+// given as it was, instead of aborting; a freed slot can be used again.
+TEST_F(ThreadCacheTest, FullHandleTableFails) {
+  size_t big = alaska::huge_object_thresh + 4096;
+  void *huge = t1->halloc(big);
+  ASSERT_NE(huge, nullptr);
+  memset(huge, 0x5a, big);
+  auto &ht = rt.handle_table;
+  void *past = (char *)ht.get_base() + ht.capacity() * alaska::HandleTable::slab_size;
+  void *block = mmap(past, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  ASSERT_EQ(block, past);
+
+  std::vector<void *> hs;
+  void *h;
+  while ((h = t1->halloc(16)) != nullptr) {
+    hs.push_back(h);
+    ASSERT_LE(hs.size(), ht.capacity() * alaska::HandleTable::slab_capacity);
+  }
+  EXPECT_EQ(t1->halloc(16, true), nullptr);
+  EXPECT_EQ(t1->hrealloc(huge, 16), nullptr);
+  EXPECT_EQ(((unsigned char *)huge)[big - 1], 0x5a);
+
+  t1->hfree(hs.back());
+  hs.pop_back();
+  EXPECT_NE((h = t1->halloc(16)), nullptr);
+  hs.push_back(h);
+
+  munmap(block, 4096);
+  for (void *x : hs) t1->hfree(x);
+  t1->hfree(huge);
+}
+#if ALASKA_ENABLE_REFCOUNT
+// The backpressure drain runs outside a barrier, on the freeing thread. Another thread's
+// queue may hold a decrement recorded for one of the handles it frees, replayed only at the
+// next barrier; so the drained slots are not live and not handed out again until the
+// barrier's quarantine rotation, and come back after it.
+TEST_F(ThreadCacheTest, BackpressureDrainHoldsSlotsUntilABarrier) {
+  void *c = t1->halloc(16);
+  auto *m = alaska::Mapping::from_handle_safe(c);
+  ASSERT_NE(m, nullptr);
+  t1->defer_free(c);
+  // Enough queued frees to pass the count cap: the queue drains here.
+  for (int i = 0; i < 8192; i++)
+    t1->defer_free(t1->halloc(16));
+  EXPECT_FALSE(rt.handle_table.is_live_handle(m));
+  for (int i = 0; i < 4 * 8192; i++)
+    ASSERT_NE(t1->halloc(16), c) << "the slot came back after " << i << " allocations";
+  t1->quarantine_rotate();
+  t1->quarantine_rotate();
+  bool back = false;
+  for (int i = 0; i < 4 * 8192 && !back; i++)
+    back = t1->halloc(16) == c;
+  EXPECT_TRUE(back);
+}
+#endif
