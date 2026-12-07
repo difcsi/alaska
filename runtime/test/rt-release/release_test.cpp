@@ -1,13 +1,17 @@
 #include <gtest/gtest.h>
 #include <alaska.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <atomic>
+#include <chrono>
 #include <string>
+#include <thread>
 
 // alaska with a liballocs that has the release hand-off: alaska's hold on an
 // object is one lifetime policy (A) among others, alaska lets go of it on the
@@ -65,7 +69,19 @@ static bool nullcount_has(void *h);
 extern "C" void __liballocs_notify_alaska_alloc(void *base, unsigned long) {
   entry(base, true)->mask = kA;
 }
-extern "C" void __liballocs_notify_alaska_free(void *) { g_notified++; }
+// liballocs' free notice takes its locks, which a thread stopped by a barrier may
+// hold: with g_notice_locks, this one takes g_liballocs_lock.
+static bool g_notice_locks = false;
+static pthread_mutex_t g_liballocs_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::atomic<int> g_notified_stopped{0};  // notices given with the world stopped
+extern "C" void __liballocs_notify_alaska_free(void *) {
+  if (g_notice_locks) {
+    pthread_mutex_lock(&g_liballocs_lock);
+    pthread_mutex_unlock(&g_liballocs_lock);
+  }
+  if (alaska_world_stopped_by_me()) g_notified_stopped++;
+  g_notified++;
+}
 extern "C" void __liballocs_notify_alaska_realloc(void *, void *, unsigned long) {}
 
 static int hand_over(Entry *e, void *base, unsigned long how) {
@@ -78,8 +94,16 @@ static int hand_over(Entry *e, void *base, unsigned long how) {
   return 0;
 }
 
+// With g_forget, liballocs has forgotten every object: "not ours to say".
+static bool g_forget = false;
+static std::atomic<unsigned long> g_forget_how{0};
+
 extern "C" int __liballocs_alaska_release(void *base, unsigned long how) {
   g_released++;
+  if (g_forget) {
+    g_forget_how = how;
+    return -1;
+  }
   if (how & ALASKA_REL_PROGRAM) {
     void *h = alaska_handle_for(base);
     if (h != nullptr && nullcount_has(h)) g_on_set_at_release++;
@@ -140,6 +164,7 @@ class Release : public ::testing::Test {
     g_notified = 0;
     g_released = 0;
     g_on_set_at_release = 0;
+    g_notified_stopped = 0;
   }
 };
 
@@ -363,6 +388,59 @@ TEST_F(Release, TheGCsReleaseFreesOnceInTheBarrier) {
   reclaim();
   EXPECT_EQ(g_frees.load(), 1);
   EXPECT_EQ(g_notified.load(), 0);
+}
+
+// liballocs answers that it has forgotten a dead handle (it took no lock to: the
+// release says the world is stopped): the GC frees it and tells liballocs nothing
+// more, as its free notice takes locks. A thread holds one of them while the
+// barrier stops it; a hang ends the process.
+static void notice_hung(int) {
+  static const char msg[] = "a barrier hung: the GC waited on liballocs' lock, held by a stopped thread\n";
+  (void)!write(STDERR_FILENO, msg, sizeof(msg) - 1);
+  _exit(1);
+}
+// A thread takes the lock and keeps it for half a second of its own running time.
+static std::thread g_holder;
+static struct sigaction g_old_alarm;
+__attribute__((noinline)) static void hold_liballocs_lock(void) {
+  std::atomic<bool> held{false};
+  g_holder = std::thread([&held] {
+    pthread_mutex_lock(&g_liballocs_lock);
+    held = true;
+    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (std::chrono::steady_clock::now() < end) {
+    }
+    pthread_mutex_unlock(&g_liballocs_lock);
+  });
+  while (!held) {
+  }
+  struct sigaction sa = {};
+  sa.sa_handler = notice_hung;
+  sigaction(SIGALRM, &sa, &g_old_alarm);
+  alarm(10);
+}
+__attribute__((noinline)) static void let_go_of_liballocs_lock(void) {
+  alarm(0);
+  sigaction(SIGALRM, &g_old_alarm, nullptr);
+  g_holder.join();
+}
+
+TEST_F(Release, AForgottenHandleIsFreedWithoutLiballocsLocks) {
+  volatile uintptr_t base = 0;
+  volatile uintptr_t h = dead_object(&base);
+  g_notice_locks = true;
+  g_forget = true;
+  hold_liballocs_lock();
+  release_pin(&h);
+  reclaim();
+  let_go_of_liballocs_lock();
+  g_forget = false;
+  g_notice_locks = false;
+  EXPECT_TRUE(freed(h));
+  EXPECT_EQ(g_frees.load(), 0);
+  EXPECT_EQ(g_notified.load(), 0);
+  EXPECT_EQ(g_notified_stopped.load(), 0);
+  EXPECT_NE(g_forget_how.load() & ALASKA_REL_BARRIER, 0ul);
 }
 
 // Another policy holds a dead handle: the GC keeps it, on the zero-refcount set,
