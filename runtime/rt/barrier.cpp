@@ -270,10 +270,11 @@ static void record_handle(void* possible_handle, bool marked) {
 
   // is_live_handle (not just valid_handle + !is_free): a stack word can decode to a slot currently
   // on the allocator's free list, whose word is a raw next-link with the invl bit clear --
-  // is_free() would pass it and set_pinned() below would CAS bit 61 into that link, corrupting the
+  // is_free() would pass it and a pin (hold's fallback) would CAS bit 61 into that link, corrupting the
   // free list. See HandleTable::is_live_handle. (Alignment above is necessary, not sufficient.)
-  if (not alaska::Runtime::get().handle_table.is_live_handle(m)) return;
-  m->set_pinned(marked);
+  auto& ht = alaska::Runtime::get().handle_table;
+  if (not ht.is_live_handle(m)) return;
+  ht.hold(m, marked);  // not the pin bit: that is the program's (alaska_pin)
 }
 
 

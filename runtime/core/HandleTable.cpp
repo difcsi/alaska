@@ -27,6 +27,17 @@
 
 namespace alaska {
 
+  uint64_t *barrier_holds = nullptr;
+  uintptr_t barrier_holds_base = 0;
+  size_t barrier_holds_slots = 0;
+
+  // Every slot a handle can name, as far as 2^31 of them (256 MiB of bits,
+  // reserved, touched only where holds are set).
+  static size_t holds_reach(uintptr_t table_start) {
+    size_t slots = table_start / sizeof(alaska::Mapping);
+    return slots < (1UL << 31) ? slots : (1UL << 31);
+  }
+
 
   //////////////////////
   // Handle Table
@@ -50,9 +61,19 @@ namespace alaska {
 
     log_debug("handle table successfully allocated to %p with initial capacity of %lu", m_table,
         m_capacity);
+
+    size_t slots = holds_reach(table_start);
+    void *bm = mmap(NULL, slots / 8, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    ALASKA_ASSERT(bm != MAP_FAILED, "failed to reserve the barrier's holds");
+    barrier_holds_base = (uintptr_t)m_table;
+    barrier_holds_slots = slots;
+    __atomic_store_n(&barrier_holds, (uint64_t *)bm, __ATOMIC_RELEASE);
   }
 
   HandleTable::~HandleTable() {
+    uint64_t *bm = __atomic_exchange_n(&barrier_holds, nullptr, __ATOMIC_ACQ_REL);
+    if (bm != nullptr) munmap(bm, barrier_holds_slots / 8);
     // Release the handle table back to the OS
     int r = munmap(m_table, m_capacity * HandleTable::slab_size);
     if (r < 0) {
@@ -202,11 +223,25 @@ namespace alaska {
     return census;
   }
 
+  void HandleTable::hold(Mapping *m, bool to) {
+    size_t i = ((uintptr_t)m - barrier_holds_base) / sizeof(Mapping);
+    // Past the reservation, the pin bit has to do, as it once did for all.
+    if (barrier_holds == nullptr || i >= barrier_holds_slots) return (void)m->set_pinned(to);
+    uint64_t bit = 1UL << (i % 64);
+    if (to)
+      __atomic_fetch_or(&barrier_holds[i / 64], bit, __ATOMIC_ACQ_REL);
+    else
+      __atomic_fetch_and(&barrier_holds[i / 64], ~bit, __ATOMIC_ACQ_REL);
+  }
+
   void HandleTable::put(Mapping *m, alaska::ThreadCache *owner) {
     log_trace("Putting handle %p", m);
     // Validate that the handle is in this table
     ALASKA_ASSERT(mapping_slab_idx(m) < (slabidx_t)m_slabs.size(),
         "attempted to put a handle into the wrong table")
+    // A handle freed while held (a barrier's own frees) is skipped by the unpin,
+    // which only sees live handles: the next one in this slot starts unheld.
+    if (m->is_held()) hold(m, false);
 
     // Get the slab that the handle is in
     auto *slab = m_slabs[mapping_slab_idx(m)];

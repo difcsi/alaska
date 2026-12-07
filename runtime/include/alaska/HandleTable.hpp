@@ -155,6 +155,11 @@ namespace alaska {
     HandleCensus census_handles();
 
 
+    // Hold (or let go of) a live handle a stopped thread has, so nothing moves or
+    // frees its object during the barrier. Only an atomic bit set or clear, for the
+    // barrier's signal handler; the program's pin bit is left as it is.
+    void hold(alaska::Mapping *m, bool to);
+
     // Free/release *some* mapping
     void put(alaska::Mapping *m, alaska::ThreadCache *owner = (alaska::ThreadCache *)0x1000UL);
 
