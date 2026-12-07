@@ -54,5 +54,12 @@ namespace alaska {
 
     void get_pinned_handles(ck::set<void *> &out);
 
+    // fork(): the barrier's lock and the registry's, after every thread cache's (as
+    // a barrier takes them), held across it. In the child the calling thread is the
+    // only one, registered if it was, and no barrier is open.
+    void fork_prepare(void);
+    void fork_parent(void);
+    void fork_child(void);
+
   }  // namespace barrier
 }  // namespace alaska

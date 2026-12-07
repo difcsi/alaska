@@ -141,6 +141,33 @@ namespace alaska {
   }
 
 
+  extern "C" void alaska_internal_fork_lock(void);
+  extern "C" void alaska_internal_fork_unlock(void);
+
+  // In the order code nests them: the handle table and the heap are reached from a
+  // thread cache, a candidate shard from a refcount barrier, and the internal
+  // allocator, which every structure grows into, takes no other lock.
+  void Runtime::fork_lock_allocators(void) {
+    handle_table.fork_lock();
+    heap.fork_lock();
+    heap.huge_allocator.fork_lock();
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    cycle_collector.fork_lock();
+#endif
+    alaska_internal_fork_lock();
+  }
+
+  void Runtime::fork_unlock_allocators(void) {
+    alaska_internal_fork_unlock();
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    cycle_collector.fork_unlock();
+#endif
+    heap.huge_allocator.fork_unlock();
+    heap.fork_unlock();
+    handle_table.fork_unlock();
+  }
+
+
   void Runtime::lock_all_thread_caches(void) {
     tcs_lock.lock();
 

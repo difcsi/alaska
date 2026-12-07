@@ -262,6 +262,44 @@ static void alaska_stop_barrier_thread(void) {
 }
 #endif  // ALASKA_BARRIER_THREAD_ENABLED
 
+#if ALASKA_BARRIER_THREAD_ENABLED
+static bool barrier_thread_started = false;  // fork_child makes it again
+#endif
+
+// fork(): every lock of the runtime is taken before the fork, in the order code
+// nests them (a barrier's order first, so a fork waits for a barrier to end and
+// none starts across it), and released after it, in the parent and the child
+// alike, so the child finds every structure whole and no lock held by a thread it
+// does not have. The child's other threads are gone: the registry keeps the
+// calling thread alone, and the barrier thread, if the parent had one, is made
+// again. Their caches stay, as a stopped thread's do: the child's barriers drain
+// their queues. glibc runs no handler for vfork or posix_spawn, whose child shares
+// the parent's memory till it execs.
+static void fork_prepare(void) {
+  auto &rt = alaska::Runtime::get();
+  rt.fork_lock_thread_caches();
+  alaska::barrier::fork_prepare();
+  rt.fork_lock_allocators();
+}
+
+static void fork_parent(void) {
+  auto &rt = alaska::Runtime::get();
+  rt.fork_unlock_allocators();
+  alaska::barrier::fork_parent();
+  rt.fork_unlock_thread_caches();
+}
+
+static void fork_child(void) {
+  auto &rt = alaska::Runtime::get();
+  rt.fork_unlock_allocators();
+  alaska::barrier::fork_child();
+  rt.fork_unlock_thread_caches();
+#if ALASKA_BARRIER_THREAD_ENABLED
+  if (barrier_thread_started && !barrier_thread_should_stop)
+    pthread_create(&barrier_thread, NULL, barrier_thread_func, NULL);
+#endif
+}
+
 void __attribute__((constructor(102))) alaska_init(void) {
   // Allocate the runtime simply by creating a new instance of it. Everywhere
   // we use it, we will use alaska::Runtime::get() to get the singleton instance.
@@ -286,8 +324,10 @@ void __attribute__((constructor(102))) alaska_init(void) {
   // running, unpinned main thread's objects -- the intermittent startup binarytrees crash.
   alaska_barrier_register_self();
   pthread_create(&barrier_thread, NULL, barrier_thread_func, NULL);
+  barrier_thread_started = true;
   atexit(alaska_stop_barrier_thread);
 #endif
+  pthread_atfork(fork_prepare, fork_parent, fork_child);
 }
 
 void __attribute__((destructor)) alaska_deinit(void) {}

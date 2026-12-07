@@ -92,6 +92,15 @@ namespace alaska {
     int handle_fault(uint64_t handle);
 
 
+    // fork(): every thread cache's lock, as a barrier takes them, so a fork waits
+    // for a barrier to end and none starts across it.
+    void fork_lock_thread_caches(void) { lock_all_thread_caches(); }
+    void fork_unlock_thread_caches(void) { unlock_all_thread_caches(); }
+    // fork(): the allocators' locks, after the thread caches' and the barrier's,
+    // held across it so the child finds them whole; released in both processes.
+    void fork_lock_allocators(void);
+    void fork_unlock_allocators(void);
+
     template <typename Fn>
     bool with_barrier(Fn &&cb) {
       auto now = alaska_timestamp();

@@ -671,6 +671,27 @@ bool alaska::barrier::begin(void) {
 
 
 
+void alaska::barrier::fork_prepare(void) {
+  pthread_mutex_lock(&barrier_lock);
+  alaska::thread_tracking::threads().lock_thread_creation();
+}
+
+void alaska::barrier::fork_parent(void) {
+  alaska::thread_tracking::threads().unlock_thread_creation();
+  pthread_mutex_unlock(&barrier_lock);
+}
+
+// The other threads are gone, and their registry entries with them. No barrier is
+// open (fork_prepare waited for any to end).
+void alaska::barrier::fork_child(void) {
+  alaska::thread_tracking::threads().forget_all_but_self_locked();
+  alaska::thread_tracking::threads().unlock_thread_creation();
+  rv_parked = 0;
+  rv_released = true;
+  pthread_mutex_unlock(&barrier_lock);
+}
+
+
 void alaska::barrier::end(void) {
   patchNop();
 

@@ -94,6 +94,10 @@ static int liballoc_unlock() {
   return 0;
 }
 
+// fork(): held across it, so the child finds the allocator whole.
+void alaska_internal_fork_lock(void) { liballoc_lock(); }
+void alaska_internal_fork_unlock(void) { liballoc_unlock(); }
+
 /** This is the hook into the local system which allocates pages. It
  * accepts an integer parameter which is the number of pages
  * required.  The page size was set up in the liballoc_init function.
