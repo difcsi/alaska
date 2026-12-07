@@ -138,8 +138,8 @@ namespace alaska {
       return with_barrier(cb, [] {});
     }
 
-    // The same, then `after` once the world runs again, still holding every thread
-    // cache's lock: no other barrier comes between the two.
+    // The same, then, if `cb` ran, `after` once the world runs again, still holding
+    // every thread cache's lock: no other barrier comes between the two.
     template <typename Fn, typename After>
     bool with_barrier(Fn &&cb, After &&after) {
       auto now = alaska_timestamp();

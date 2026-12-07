@@ -9,7 +9,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <atomic>
-#include <chrono>
 #include <string>
 #include <thread>
 
@@ -35,7 +34,7 @@ struct Event {
   void *base, *new_base;
   unsigned long size;
 };
-// The free hook can run on the barrier thread: no locks.
+// The free hook can run on the barrier thread: it records without a lock.
 static constexpr size_t kMaxEvents = 1 << 16;
 static Event g_events[kMaxEvents];
 static std::atomic<size_t> g_nevents{0};
@@ -59,12 +58,16 @@ extern "C" void __liballocs_notify_alaska_alloc(void *base, unsigned long size) 
 // Frees told of an object that was already gone (its address may be another's).
 static std::atomic<int> g_late_frees{0};
 // liballocs' free notice takes its locks, which a thread stopped by a barrier may
-// hold: with g_notice_locks, this one takes g_liballocs_lock.
+// hold: with g_notice_locks, this one takes g_liballocs_lock. Its holder lets go
+// once g_lock_wanted: a notice given with the world running, or the test's
+// reclaim returned. One given with the world stopped waits for good.
 static bool g_notice_locks = false;
 static pthread_mutex_t g_liballocs_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::atomic<bool> g_lock_wanted{false};
 static std::atomic<int> g_notified_stopped{0};  // notices given with the world stopped
 extern "C" void __liballocs_notify_alaska_free(void *base) {
   if (g_notice_locks) {
+    if (!alaska_world_stopped_by_me()) g_lock_wanted = true;
     pthread_mutex_lock(&g_liballocs_lock);
     pthread_mutex_unlock(&g_liballocs_lock);
   }
@@ -558,16 +561,16 @@ static void notice_hung(int) {
   (void)!write(STDERR_FILENO, msg, sizeof(msg) - 1);
   _exit(1);
 }
-// A thread takes the lock and keeps it for half a second of its own running time.
+// A thread takes the lock and keeps it till it is wanted (g_lock_wanted).
 static std::thread g_holder;
 static struct sigaction g_old_alarm;
 __attribute__((noinline)) static void hold_liballocs_lock(void) {
   std::atomic<bool> held{false};
+  g_lock_wanted = false;
   g_holder = std::thread([&held] {
     pthread_mutex_lock(&g_liballocs_lock);
     held = true;
-    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-    while (std::chrono::steady_clock::now() < end) {
+    while (!g_lock_wanted) {
     }
     pthread_mutex_unlock(&g_liballocs_lock);
   });
@@ -579,6 +582,7 @@ __attribute__((noinline)) static void hold_liballocs_lock(void) {
   alarm(10);
 }
 __attribute__((noinline)) static void let_go_of_liballocs_lock(void) {
+  g_lock_wanted = true;
   alarm(0);
   sigaction(SIGALRM, &g_old_alarm, nullptr);
   g_holder.join();
