@@ -164,6 +164,54 @@ TEST_F(CycleTest, PinnedCycleIsPreserved) {
 }
 
 
+// The same cycle once the pin goes: no count changes, so nothing buffers a
+// member again, but the collector watched a and makes it a candidate itself.
+TEST_F(CycleTest, UnpinnedCycleIsCollected) {
+  auto *a = node();
+  auto *b = node();
+  link(a, b);
+  link(b, a);
+  a->set_pinned(true);
+  coll->register_candidate(a);
+  coll->register_candidate(b);
+
+  ASSERT_EQ(coll->collect(*tc), 0u);
+  ASSERT_EQ(coll->candidate_count(), 0u);
+  ASSERT_EQ(coll->watched_count(), 1u);
+  // Still pinned: still watched, not a candidate.
+  coll->recheck_roots();
+  ASSERT_EQ(coll->candidate_count(), 0u);
+  ASSERT_EQ(coll->watched_count(), 1u);
+
+  a->set_pinned(false);
+  coll->recheck_roots();
+  ASSERT_EQ(coll->candidate_count(), 1u);
+  ASSERT_EQ(coll->watched_count(), 0u);
+  ASSERT_EQ(coll->collect(*tc), 2u);
+  ASSERT_TRUE(is_freed(a));
+  ASSERT_TRUE(is_freed(b));
+}
+
+
+// A watched node that is freed meanwhile just leaves the watch set.
+TEST_F(CycleTest, FreedWatchedRootIsDropped) {
+  auto *a = node();
+  auto *b = node();
+  link(a, b);
+  link(b, a);
+  a->set_pinned(true);
+  coll->register_candidate(a);
+  ASSERT_EQ(coll->collect(*tc), 0u);
+  ASSERT_EQ(coll->watched_count(), 1u);
+
+  a->set_pinned(false);
+  coll->freed.insert(a);
+  coll->recheck_roots();
+  ASSERT_EQ(coll->watched_count(), 0u);
+  ASSERT_EQ(coll->candidate_count(), 0u);
+}
+
+
 // A self-referential handle (a -> a) is the smallest possible garbage cycle.
 TEST_F(CycleTest, SelfLoopIsCollected) {
   auto *a = node();
