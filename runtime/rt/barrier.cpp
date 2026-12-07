@@ -766,8 +766,11 @@ static void alaska_barrier_signal_handler_impl(int sig, siginfo_t* info, void* p
         __builtin___clear_cache((char*)start, (char*)end);
       }
 
-      printf(
-          "ManagedUntracked: pc:0x%zx sig:%d invl:%d!\n", return_address, sig, invalid_state_abort);
+      // Nothing is printed: the signal often lands between polls (the patched poll
+      // usually stops the thread first, but not in a long stretch without one), so
+      // this is expected, and stdio is no business of a signal handler -- the thread
+      // may have stopped holding stdout's lock. A barrier given up on here is
+      // reported by the orchestrator.
       if (sig == SIGILL) {
         alaska::thread_tracking::my_state.join_status = ALASKA_JOIN_REASON_ABORT;
         break;
