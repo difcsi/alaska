@@ -141,6 +141,41 @@ namespace alaska {
   }
 
 
+  void Runtime::retire_threadcache(ThreadCache *tc) {
+    // tcs_lock keeps out the barrier, the only other user of a thread's cache.
+    tcs_lock.lock();
+#if ALASKA_ENABLE_REFCOUNT
+    // Its own logged increments it applies now, as a free that bypasses the queue does.
+    tc->drain_inc();
+    tc->flush_reuse_cache();
+    // Its deferred frees, recorded decrements and quarantined slots are still owed, and only
+    // a barrier drains them safely: the cache stays in tcs, as any thread's does, until a
+    // barrier has.
+    if (tc->has_pending()) {
+      tc->retired = true;
+      tcs_lock.unlock();
+      return;
+    }
+#endif
+    tcs.remove(tc);
+    delete tc;
+    tcs_lock.unlock();
+  }
+
+  void Runtime::reap_threadcaches(void) {
+#if ALASKA_ENABLE_REFCOUNT
+    ck::vec<ThreadCache *> done;
+    for (auto *tc : tcs)
+      if (tc->retired and not tc->has_pending()) done.push(tc);
+    for (auto *tc : done) {
+      tcs.remove(tc);
+      tc->lock.unlock();
+      delete tc;
+    }
+#endif
+  }
+
+
   void Runtime::lock_all_thread_caches(void) {
     tcs_lock.lock();
 

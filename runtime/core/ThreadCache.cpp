@@ -81,15 +81,20 @@ namespace alaska {
 #endif
   }
 
-#if ALASKA_ENABLE_REFCOUNT
-  // Free the deferred-RC log. Reached only at thread-cache teardown (del_threadcache), which
-  // for application threads never runs (the __thread tc pointer has no destructor) and
-  // otherwise happens at process/GC-thread shutdown -- past the point any reclaim could act
-  // on a count -- so dropping the at-most-one-epoch of un-drained entries here is harmless.
+  // A cache is deleted once nothing is owed by it (see Runtime::retire_threadcache), or at
+  // teardown. Its pages and handle slab go back unowned, for other caches to take; left
+  // owned, nobody takes them, and a cache made later at this address would think them its own.
   ThreadCache::~ThreadCache(void) {
+#if ALASKA_ENABLE_REFCOUNT
     if (inc_log != nullptr) alaska_internal_free(inc_log);
-  }
 #endif
+    for (auto *&page : size_classes) {
+      if (page != nullptr) runtime.heap.put_page(page);
+      page = nullptr;
+    }
+    if (locality_page != nullptr) runtime.heap.put_page(locality_page);
+    handle_slab->set_owner(nullptr);
+  }
 
 
   void *ThreadCache::allocate_backing_data(const alaska::Mapping &m, size_t size) {

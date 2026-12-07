@@ -24,6 +24,7 @@
 #include <alaska/EventCounters.hpp>
 #include <alaska.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdlib.h>
 
 
@@ -86,9 +87,23 @@ static inline void alaska_liballocs_notify_free(void *handle) {
 
 
 
+// A thread's cache is retired when the thread ends, from this key's destructor,
+// which runs however it ends. A key destructor that runs after it on the thread
+// and allocates or frees gets a fresh cache, which sets the key again, so it is
+// retired in the next round of destructors.
+static pthread_key_t tc_exit_key;
+static pthread_once_t tc_exit_once = PTHREAD_ONCE_INIT;
+static void tc_thread_exit(void *tc) {
+  alaska::Runtime::get().retire_threadcache((alaska::ThreadCache *)tc);
+  g_tc = nullptr;
+}
+static void tc_exit_key_init(void) { pthread_key_create(&tc_exit_key, tc_thread_exit); }
+
 alaska::ThreadCache *get_tc_r(void) {
   if (unlikely(g_tc == nullptr)) {
     g_tc = alaska::Runtime::get().new_threadcache();
+    pthread_once(&tc_exit_once, tc_exit_key_init);
+    pthread_setspecific(tc_exit_key, g_tc);
   }
   return g_tc;
 }

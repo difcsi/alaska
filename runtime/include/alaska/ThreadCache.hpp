@@ -95,8 +95,17 @@ namespace alaska {
       return true;
     }
     void drain_inc(void);
-    ~ThreadCache(void);
+    // Work still owed by this cache: deferred frees, recorded decrements, logged
+    // increments, quarantined slots. Caller holds this->lock or tcs_lock.
+    bool has_pending(void) const {
+      return !deferred_frees.is_empty() || !deferred_child_decs.is_empty() || inc_log_head != 0 ||
+             !quarantine_cur.is_empty() || !quarantine_prev.is_empty();
+    }
 #endif
+    ~ThreadCache(void);
+    // Its thread has ended and it waits for a barrier to drain what it owes (see
+    // Runtime::retire_threadcache). Guarded by the runtime's tcs_lock.
+    bool retired = false;
 
     int get_id(void) const { return this->id; }
     size_t get_size(void *handle);
