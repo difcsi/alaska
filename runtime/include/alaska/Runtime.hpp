@@ -118,6 +118,7 @@ namespace alaska {
         barrier_manager->end();
       } else {
         // The barrier manager says why, on stderr, once.
+        barrier_manager->failed_count++;
         barrier_manager->end();
       }
       unlock_all_thread_caches();

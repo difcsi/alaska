@@ -24,5 +24,6 @@ namespace alaska {
     virtual void end(void){};
 
     unsigned long barrier_count = 0;
+    unsigned long failed_count = 0;  // barriers begin() abandoned
   };
 }  // namespace alaska
