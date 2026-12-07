@@ -296,6 +296,8 @@ llvm::PreservedAnalyses RefcountDecPass::run(llvm::Module &M, llvm::ModuleAnalys
     if (section.starts_with("$__ALASKA__")) {
       continue;
     }
+    // A copy function's calls are counted where they are made (see RefcountInc).
+    if (alaska::copyCallArgs(F.getName())) continue;
 
     // Per-function analyses for the first-store-into-fresh-allocation elision.
     llvm::DominatorTree DT(F);

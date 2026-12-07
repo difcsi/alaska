@@ -9,6 +9,7 @@
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InlineAsm.h>
+#include <llvm/IR/Statepoint.h>
 
 using namespace llvm;
 using alaska::underlyingThroughTranslate;
@@ -61,6 +62,7 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
   struct Copy {
     Instruction *inst;
     Value *dst, *src, *len;
+    bool translate;  // the operands may be handles: translate them for the scans
   };
   std::vector<Copy> copiesToInstrument;
 
@@ -69,13 +71,13 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
   // Record a byte copy for instrumentation unless its destination is a stack
   // slot / sret temporary -- mirroring the heap-only rule for stores, since the
   // matching dec only ever runs on heap objects (alaska_hfree_dec_children).
-  void recordCopy(Instruction &I, Value *dest, Value *src, Value *len) {
+  void recordCopy(Instruction &I, Value *dest, Value *src, Value *len, bool translate = false) {
     auto *underlying = underlyingThroughTranslate(dest);
     if (isa<AllocaInst>(underlying)) return;
     if (auto *arg = dyn_cast<Argument>(underlying)) {
       if (arg->hasStructRetAttr()) return;
     }
-    copiesToInstrument.push_back({&I, dest, src, len});
+    copiesToInstrument.push_back({&I, dest, src, len, translate});
   }
 
   // llvm.memcpy / llvm.memmove intrinsics (what clang emits for most struct and
@@ -84,14 +86,26 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     recordCopy(I, I.getRawDest(), I.getRawSource(), I.getLength());
   }
 
-  // Explicit calls to the libc memcpy / memmove symbols.
+  // Calls to the libc copy functions (alaska::copyCallArgs). PinTracking has
+  // already wrapped every call in a gc.statepoint, so the callee and the arguments
+  // are the statepoint's. The stub's memcpy, or the program's own, is defined in the
+  // module and takes handles: the operands are translated for the scans (a raw
+  // pointer translates to itself).
   void visitCallInst(llvm::CallInst &I) {
-    auto *callee = I.getCalledFunction();
-    if (callee == nullptr) return;
-    auto name = callee->getName();
-    if ((name == "memcpy" || name == "memmove") && I.arg_size() >= 3) {
-      recordCopy(I, I.getArgOperand(0), I.getArgOperand(1), I.getArgOperand(2));
+    Function *callee = I.getCalledFunction();
+    SmallVector<Value *, 4> args(I.args());
+    if (auto *sp = dyn_cast<GCStatepointInst>(&I)) {
+      callee = sp->getActualCalledFunction();
+      args.assign(sp->actual_arg_begin(), sp->actual_arg_end());
     }
+    if (callee == nullptr) return;
+    auto a = alaska::copyCallArgs(callee->getName());
+    if (!a || args.size() <= std::max({a->dst, a->src, a->len})) return;
+    // A program may declare its own `memcpy` with other types (gcc's builtins-69.c).
+    if (!args[a->dst]->getType()->isPointerTy() || !args[a->src]->getType()->isPointerTy() ||
+        !args[a->len]->getType()->isIntegerTy())
+      return;
+    recordCopy(I, args[a->dst], args[a->src], args[a->len], /*translate=*/true);
   }
 
   void visitStoreInst(llvm::StoreInst &I) {
@@ -176,10 +190,22 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
 
       for (auto &c : copiesToInstrument) {
         IRBuilder<> builder(c.inst);
+        // A call into a defined function needs a location where the caller has debug
+        // info; a statepoint may have none.
+        if (!c.inst->getDebugLoc())
+          if (auto *sp = c.inst->getFunction()->getSubprogram())
+            builder.SetCurrentDebugLocation(DILocation::get(M->getContext(), 0, 0, sp));
         Value *len = c.len;
         if (len->getType() != i64Ty) len = builder.CreateZExtOrTrunc(len, i64Ty);
-        builder.CreateCall(incRangeFunc, {c.src, len});
-        builder.CreateCall(decRangeFunc, {c.dst, len});
+        Value *src = c.src, *dst = c.dst;
+        if (c.translate) {
+          auto translate =
+              M->getOrInsertFunction("alaska_translate", FunctionType::get(ptrTy, {ptrTy}, false));
+          src = builder.CreateCall(translate, {src});
+          dst = builder.CreateCall(translate, {dst});
+        }
+        builder.CreateCall(incRangeFunc, {src, len});
+        builder.CreateCall(decRangeFunc, {dst, len});
         // Keep both ends' handles live past the copy.
         builder.SetInsertPoint(c.inst->getNextNode());
         for (Value *end : {c.dst, c.src}) {
@@ -252,6 +278,9 @@ llvm::PreservedAnalyses RefcountIncPass::run(llvm::Module &M, llvm::ModuleAnalys
     if (section.starts_with("$__ALASKA__")) {
       continue;
     }
+    // A copy function's calls are counted where they are made (visitCallInst); its
+    // own stores would count the copy again.
+    if (alaska::copyCallArgs(F.getName())) continue;
 
     RefcountIncVisitor visitor(&M);
     visitor.visit(F);
