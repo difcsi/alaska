@@ -347,10 +347,6 @@ void alaska_nullcount_add(void *ptr) {
   nullcount_update(ptr, /*add=*/true);
 }
 
-inline int alaska_is_handle(void *ptr){
-  return alaska::Mapping::is_handle(ptr);
-}
-
 #if ALASKA_ENABLE_CYCLE_COLLECTION
 /**
  * alaska_collect_cycles - Run one cycle collection inside Anchorage.
