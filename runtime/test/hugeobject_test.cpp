@@ -31,6 +31,11 @@ TEST_F(HugeObjectTest, AllocateAndDeallocate) {
   ASSERT_TRUE(true);
 }
 
+// A mapping the kernel refuses (here, more than the address space) fails the
+// allocation; it does not end the program.
+TEST_F(HugeObjectTest, RefusedMappingFails) {
+  EXPECT_EQ(allocator.allocate(SIZE_MAX / 2), nullptr);
+}
 // A size whose mapping (header, reserve, rounding to a page) would wrap fails;
 // it does not get the small mapping the wrapped size asks for.
 TEST_F(HugeObjectTest, SizeThatWrapsFails) {

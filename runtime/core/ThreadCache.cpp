@@ -252,7 +252,7 @@ namespace alaska {
   }
 
 
-  void *ThreadCache::hrealloc(void *handle, size_t new_size) {
+  void *ThreadCache::hrealloc(void *handle, size_t new_size, void (*leaving)(void *base)) {
     // TODO: There is a race here... I think its okay, as a realloc really should
     // be treated like a UAF, and ideally another thread would not access the handle
     // while it is being reallocated.
@@ -295,12 +295,15 @@ namespace alaska {
     if (old_was_handle and new_data_is_huge) {
       // 1. handle -> huge - we need to free the original handle and return a new huge object
       new_data = this->runtime.heap.huge_allocator.allocate(new_size);  // Allocate
+      if (new_data == nullptr) return nullptr;                          // Old one untouched
       memcpy(new_data, original_data, copy_size);                       // Copy
+      if (leaving != nullptr) leaving(original_data);
       hfree(handle);                       // ThreadCache::hfree (member) -- not interposed
       return_value = new_data;
     } else if (not old_was_handle and new_data_is_huge) {
       // 2. huge -> huge - we need to free the original huge object and return a new huge object
       new_data = this->runtime.heap.huge_allocator.allocate(new_size);  // Allocate
+      if (new_data == nullptr) return nullptr;                          // Old one untouched
       memcpy(new_data, original_data, copy_size);                       // Copy
       return_value = new_data;
     } else if (old_was_handle and not new_data_is_huge) {
