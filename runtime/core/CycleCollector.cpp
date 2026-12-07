@@ -29,6 +29,7 @@
 
 #include <assert.h>  // ck/func.h uses assert() but does not include it
 #include <alaska/CycleCollector.hpp>
+#include <alaska/NoStop.h>
 #include <alaska/Runtime.hpp>
 #include <alaska/ThreadCache.hpp>
 
@@ -41,6 +42,67 @@ extern "C" void alaska_nullcount_add(void *handle) __attribute__((weak));
 namespace alaska {
 
   using Color = CycleCollector::Color;
+
+  static alaska::Mapping *const kTombstone = (alaska::Mapping *)1;
+
+  // Index of m's slot, else of the first reusable slot on its probe path.
+  size_t CandidateSet::probe(alaska::Mapping *m) const {
+    size_t mask = cap - 1;
+    size_t i = (size_t)((((uintptr_t)m >> 3) * 0x9E3779B97F4A7C15ULL) >> 32) & mask;
+    size_t reuse = cap;
+    while (true) {
+      auto *s = slots[i];
+      if (s == m) return i;
+      if (s == nullptr) return reuse != cap ? reuse : i;
+      if (s == kTombstone && reuse == cap) reuse = i;
+      i = (i + 1) & mask;
+    }
+  }
+
+  // Rehash the live entries into a table at most half full (dropping tombstones).
+  void CandidateSet::grow(void) {
+    size_t n = 16;
+    while (n < (live + 1) * 2) n *= 2;
+    auto **old = slots;
+    size_t old_cap = cap;
+    slots = (alaska::Mapping **)alaska_internal_calloc(n, sizeof(alaska::Mapping *));
+    cap = n;
+    used = live;
+    for (size_t j = 0; j < old_cap; j++) {
+      auto *s = old[j];
+      if (s == nullptr || s == kTombstone) continue;
+      size_t i = probe(s);
+      slots[i] = s;
+    }
+    if (old) alaska_internal_free(old);
+  }
+
+  bool CandidateSet::add(alaska::Mapping *m) {
+    if ((used + 1) * 4 > cap * 3) grow();
+    size_t i = probe(m);
+    if (slots[i] == m) return false;
+    if (slots[i] == nullptr) used++;
+    slots[i] = m;
+    live++;
+    return true;
+  }
+
+  bool CandidateSet::contains(alaska::Mapping *m) const { return cap != 0 && slots[probe(m)] == m; }
+
+  bool CandidateSet::remove(alaska::Mapping *m) {
+    if (cap == 0) return false;
+    size_t i = probe(m);
+    if (slots[i] != m) return false;
+    slots[i] = kTombstone;
+    live--;
+    return true;
+  }
+
+  void CandidateSet::clear(void) {
+    if (slots) alaska_internal_free(slots);
+    slots = nullptr;
+    cap = used = live = 0;
+  }
 
   static inline alaska::Mapping *pop_back(ck::vec<alaska::Mapping *> &v) {
     auto *x = v.last();
@@ -123,9 +185,10 @@ namespace alaska {
   void CycleCollector::register_candidate(alaska::Mapping *m) {
     if (m == nullptr) return;
     auto &sh = shard_for(m);
+    // collect() takes shard locks too, and allocates (see NoStop.h).
+    alaska::NoStopRegion ns;
     ck::scoped_lock l(sh.lock);
-    if (sh.buffered.contains(m)) return;  // already buffered (dedup within the shard)
-    sh.buffered.add(m);
+    if (not sh.buffered.add(m)) return;  // already buffered (dedup within the shard)
     sh.roots.push(m);
     __atomic_fetch_add(&total_buffered, 1, __ATOMIC_RELAXED);
   }
@@ -151,9 +214,9 @@ namespace alaska {
     // the common hfree path off the shard locks entirely.
     if (__atomic_load_n(&total_buffered, __ATOMIC_RELAXED) == 0) return;
     auto &sh = shard_for(m);
+    alaska::NoStopRegion ns;
     ck::scoped_lock l(sh.lock);
-    if (sh.buffered.contains(m)) {
-      sh.buffered.remove(m);
+    if (sh.buffered.remove(m)) {
       // The (now stale) entry is left in sh.roots; the collect() drain skips any
       // root no longer present in sh.buffered, so it never gets traced.
       __atomic_fetch_sub(&total_buffered, 1, __ATOMIC_RELAXED);

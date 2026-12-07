@@ -83,6 +83,16 @@ struct alaska_pthread_trampoline_arg {
 };
 
 
+// A thread that ends in pthread_exit never returns to the trampoline, so it
+// leaves from this key's destructor instead, which runs however the thread ends.
+// Otherwise it stays registered, and every barrier signals a dead thread until
+// it gives up.
+static pthread_key_t alaska_leave_key;
+static pthread_once_t alaska_leave_once = PTHREAD_ONCE_INIT;
+static void alaska_leave_at_exit(void*) { alaska::thread_tracking::leave(); }
+static void alaska_leave_key_init(void) { pthread_key_create(&alaska_leave_key, alaska_leave_at_exit); }
+
+
 static void* alaska_pthread_trampoline(void* varg) {
   void* (*start)(void*);
   auto* arg = (struct alaska_pthread_trampoline_arg*)varg;
@@ -90,8 +100,11 @@ static void* alaska_pthread_trampoline(void* varg) {
   start = arg->start;
   free(arg);
 
+  pthread_once(&alaska_leave_once, alaska_leave_key_init);
   alaska::thread_tracking::join();
+  pthread_setspecific(alaska_leave_key, (void*)1);
   void* ret = start(thread_arg);
+  pthread_setspecific(alaska_leave_key, NULL);
   alaska::thread_tracking::leave();
 
   return ret;

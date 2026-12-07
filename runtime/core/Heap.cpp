@@ -62,14 +62,25 @@ namespace alaska {
     }
 
     // If we don't have a free page, we need to allocate a new one with the bump allocator.
+    // The heap is a reservation of heap_size: past its end there is no page to give,
+    // and the allocation that wanted one fails, as malloc fails.
+    if (unlikely(this->bump >= this->end)) {
+      static int said = 0;
+      if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+        fprintf(stderr,
+            "alaska: the heap of objects under %zu bytes is full (%zu MiB), so allocations of "
+            "them fail. Fix: build the runtime with a larger heap: -DHEAP_SIZE_SHIFT_FACTOR=<odd "
+            "n> in CMAKE_C_FLAGS and CMAKE_CXX_FLAGS (now %lu)\n",
+            (size_t)alaska::huge_object_thresh, alaska::heap_size >> 20,
+            (unsigned long)alaska::heap_size_shift_factor);
+      return nullptr;
+    }
     void *page = this->bump;
     log_trace("PageManager: bumping to %p", this->bump);
     this->bump = (void *)((uintptr_t)this->bump + alaska::page_size);
 
     log_trace("PageManager: end = %p", this->end);
 
-    // TODO: this is *so unlikely* to happen. This check is likely expensive and not needed.
-    ALASKA_ASSERT(page < this->end, "Out of memory in the page manager.");
     alloc_count++;
 
     return page;
@@ -343,7 +354,9 @@ namespace alaska {
     // round bytes up to 4096
     bytes = (bytes + 4095) & ~4095;
     void *ptr = mmap(NULL, bytes, prot, flags, -1, 0);
-    ALASKA_ASSERT(ptr != MAP_FAILED, "Failed to allocate memory with mmap.");
+    // A request the kernel refuses (more than the address space, an rlimit) is
+    // the caller's to fail, as malloc fails it.
+    if (ptr == MAP_FAILED) return nullptr;
     return ptr;
   }
 

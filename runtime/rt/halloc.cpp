@@ -129,7 +129,13 @@ void *hcalloc(size_t nmemb, size_t size) {
 #ifdef MALLOC_BYPASS
   return ::calloc(nmemb, size);
 #endif
-  return _halloc(nmemb * size, 1);
+  size_t sz;
+  // nmemb * size must not wrap into a small object, as calloc would not.
+  if (__builtin_mul_overflow(nmemb, size, &sz)) {
+    errno = ENOMEM;
+    return NULL;
+  }
+  return _halloc(sz, 1);
 }
 
 // Reallocate a handle
@@ -157,6 +163,13 @@ void *hrealloc(void *handle, size_t new_size) {
     return NULL;
   }
 
+  // A size no object can have fails before liballocs is told anything; the old
+  // object stays as it was.
+  if (unlikely(!alaska::HugeObjectAllocator::fits(new_size))) {
+    errno = ENOMEM;
+    return NULL;
+  }
+
   // Capture the old backing base BEFORE the realloc moves/frees the object, so we
   // can drop its liballocs metadata afterward.
   bool old_was_handle = alaska::Mapping::is_handle(handle);
@@ -165,13 +178,16 @@ void *hrealloc(void *handle, size_t new_size) {
   // A handle grown into a huge object loses its handle: the realloc frees it and
   // returns the huge object's own address. liballocs keys its record of an object
   // by handle, and finds the handle through the backing base, which stops leading
-  // to it once the slot is free. So the record is dropped here, before the realloc,
-  // and not after it with the other cases. (That realloc cannot fail half-way: it
-  // allocates, copies, then frees.)
+  // to it once the slot is free. So the record is dropped inside the realloc, once
+  // the huge object exists and before the handle is freed, and not after it with
+  // the other cases. A realloc that fails leaves the record with the old object.
   bool leaves_handle = old_was_handle && alaska::should_be_huge_object(new_size);
-  if (leaves_handle) alaska_liballocs_notify_free_base(old_base);
 
-  handle = get_tc()->hrealloc(handle, new_size);
+  handle = get_tc()->hrealloc(handle, new_size, alaska_liballocs_notify_free_base);
+  if (handle == NULL) {
+    errno = ENOMEM;
+    return NULL;
+  }
 
   // Seed liballocs metadata for any realloc that touches a HUGE object on either
   // side. ThreadCache::hrealloc only relocates/seeds the trailing insert for the
@@ -200,6 +216,9 @@ void *hrealloc(void *handle, size_t new_size) {
 
 
 
+// Set by the in-barrier reclaim around its hfree calls (see alaska_hfree_now).
+thread_local bool alaska_hfree_in_barrier = false;
+
 // The genuine backing free. liballocs does NOT interpose this symbol, so the
 // lifetime-policy machinery (and internal runtime callers like hrealloc and the
 // in-barrier reclaim's passthrough) use it to actually reclaim a handle.
@@ -209,6 +228,16 @@ void alaska_hfree_now(void *ptr) {
 #endif
   // no-op if NULL is passed
   if (unlikely(ptr == NULL)) return;
+
+  // Called back by the in-barrier reclaim (rt/refcount.cpp), which has already told
+  // liballocs. This thread holds every tc lock, so free inline on the raw tc.
+  if (unlikely(alaska_hfree_in_barrier)) {
+#if ALASKA_ENABLE_REFCOUNT
+    alaska_hfree_dec_children(ptr);
+#endif
+    get_tc_r()->hfree(ptr);
+    return;
+  }
 
 #if ALASKA_ENABLE_EVENT_COUNTERS
   // Program-initiated free. The GC reclaim path frees via tc.hfree directly (not
@@ -277,6 +306,8 @@ size_t alaska_usable_size(void *ptr) {
 #endif
   return get_tc()->get_size(ptr);
 }
+
+int alaska_is_handle(void *ptr) { return alaska::Mapping::is_handle(ptr); }
 
 
 
