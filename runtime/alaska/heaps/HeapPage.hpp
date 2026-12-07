@@ -37,6 +37,7 @@ namespace alaska {
   class MagazineBase;
   class ThreadCache;
   class HeapPage;
+  struct ObjectHeader;
 
 
   // A super simple type-level indicator tat a size is aligned to the heap's alignment
@@ -88,6 +89,16 @@ namespace alaska {
     virtual bool release_local(const Mapping& m, void* ptr) = 0;
     virtual bool release_remote(const Mapping& m, void* ptr) { return release_local(m, ptr); }
     virtual bool should_localize_from(uint64_t current_epoch) const { return true; }
+    // For liballocs (rt/liballocs_export.cpp), given a pointer into this page,
+    // interior ones allowed: the start of the allocated object whose bytes hold
+    // it, that object's size, and the handle-table slot naming it. Null (or 0)
+    // if no object holds it, or this page type cannot tell.
+    virtual void* object_base(void* ptr) { return nullptr; }
+    virtual size_t size_of(void* ptr) { return 0; }
+    virtual Mapping* mapping_of(void* ptr) { return nullptr; }
+    // The header of the object whose bytes hold `ptr`, for a conservative scan
+    // (scan_header_containing in SizedPage), or null.
+    virtual ObjectHeader* scan_header_containing(void* ptr) { return nullptr; }
     inline bool contains(void* ptr) const;
     virtual float fragmentation(void) { return 0.0f; /*placeholder*/ }
     virtual size_t committed_bytes(void) { return header()->end - header()->start; }

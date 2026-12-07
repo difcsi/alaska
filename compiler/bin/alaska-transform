@@ -3,13 +3,19 @@
 import os
 import sys
 import argparse
+import atexit
 import tempfile
 import shutil
+import subprocess
 from pathlib import Path
 
 local = Path(os.path.realpath(os.path.dirname(__file__))).parent
+# The LLVM tools/build_deps.sh put next to this install (opt/llvm), if any,
+# goes before whatever opt/llvm-link is on PATH: the passes are built against it.
+if (local.parent / "llvm" / "bin").is_dir():
+    os.environ["PATH"] = f"{(local.parent / 'llvm' / 'bin').resolve()}:{os.environ['PATH']}"
 os.environ["PATH"] = f"{local}/bin:{os.environ['PATH']}"
-os.environ["LD_LIBRARY_PATH"] = f"{local}/lib:{os.environ['LD_LIBRARY_PATH']}"
+os.environ["LD_LIBRARY_PATH"] = f"{local}/lib:{os.environ.get('LD_LIBRARY_PATH', '')}"
 
 
 parser = argparse.ArgumentParser(
@@ -34,8 +40,78 @@ parser.add_argument(
 parser.add_argument("--disable-tracking", action="store_true")
 parser.add_argument("--disable-hoisting", action="store_true")
 parser.add_argument("--disable-inlining", action="store_true")
+parser.add_argument(
+    "--hoist-induction",
+    action="store_true",
+    help="Strength-reduce translations of loop pointer-induction variables into "
+    "translated space (removes per-iteration alaska_translate on streaming "
+    "pointer walks, e.g. CSR adjacency scans). Opt-in.",
+)
+
+# "Yukon" stack-to-heap promotion: rewrite address-taken stack objects into
+# alaska_halloc handles so a pycallocs/Python proxy can be built for them.
+parser.add_argument(
+    "--stack-promote",
+    action="store_true",
+    help="Promote address-taken stack objects to the heap (Yukon).",
+)
+parser.add_argument(
+    "--heap-hints",
+    dest="heap_hints",
+    default=None,
+    metavar="FILE",
+    help="File listing functions whose pointer arguments force heap promotion of "
+    "address-taken stack objects (implies --stack-promote). LinkPy emits this.",
+)
+promote_free = parser.add_mutually_exclusive_group()
+promote_free.add_argument(
+    "--promote-free",
+    dest="promote_free",
+    action="store_true",
+    default=None,
+    help="Force alaska_hfree of promoted objects at function return.",
+)
+promote_free.add_argument(
+    "--no-promote-free",
+    dest="promote_free",
+    action="store_false",
+    default=None,
+    help="Suppress alaska_hfree of promoted objects (for Python-escaped "
+    "objects that outlive their C frame).",
+)
+
+# Keep-raw (non-escaping malloc/calloc kept on the libc allocator) is ON by
+# default; --no-keep-raw disables it for this build (read by AlaskaReplacementPass).
+parser.add_argument(
+    "--no-keep-raw",
+    dest="no_keep_raw",
+    action="store_true",
+    help="Disable the keep-raw optimization (promote every malloc/calloc to a handle).",
+)
 
 args = parser.parse_args()
+
+# Pin tracking and the safepoints (alaska-tracking) are what keep an object a
+# translation still points into from being freed by the refcount collector, or
+# moved: without them, a refcount build frees objects in use.
+if args.disable_tracking and @ALASKA_ENABLE_REFCOUNT_PY@ and not args.baseline:
+    sys.stderr.write(
+        "alaska-transform: --disable-tracking is refused on this refcount build: without pin "
+        "tracking and safepoints the collector can free an object compiled code still uses. "
+        "Drop the flag, or use a build without ALASKA_ENABLE_REFCOUNT (the noservice preset).\n"
+    )
+    sys.exit(1)
+
+# The stack-promote pass reads these from the environment (inherited by opt).
+if args.heap_hints is not None:
+    os.environ["ALASKA_HEAP_HINTS"] = os.path.realpath(args.heap_hints)
+    args.stack_promote = True
+if os.environ.get("ALASKA_HEAP_HINTS") or os.environ.get("ALASKA_STACK_PROMOTE"):
+    args.stack_promote = True
+if args.promote_free is not None:
+    os.environ["ALASKA_STACK_PROMOTE_FREE"] = "1" if args.promote_free else "0"
+if args.no_keep_raw:
+    os.environ["ALASKA_NO_KEEP_RAW"] = "1"
 
 # print(args)
 
@@ -56,7 +132,39 @@ def exec(cmd):
 tempdir = tempfile.mkdtemp(prefix="alaska_")
 
 
+# Remove the scratch directory however we exit (exec's failure path included),
+# unless ALASKA_KEEP_TMP=1 asks to keep it for debugging.
+def remove_tempdir():
+    if os.environ.get("ALASKA_KEEP_TMP") == "1":
+        print(f"alaska-transform: kept {tempdir}", file=sys.stderr)
+    else:
+        shutil.rmtree(tempdir, ignore_errors=True)
+
+
+atexit.register(remove_tempdir)
+
+
 exec(f"opt -strip-debug {local}/lib/alaska_stub.bc -o {tempdir}/stub.bc")
+
+
+def defined(bc):
+    out = subprocess.run(["llvm-nm", "--defined-only", "--extern-only", "-j", bc], capture_output=True, text=True)
+    if out.returncode != 0:
+        sys.stderr.write(out.stderr)
+        sys.exit(1)
+    return set(out.stdout.split())
+
+
+# The program may define a libc function the stub defines too (gcc's
+# pr15698-6.c has its own strchr). Its own wins; the stub's copy goes internal,
+# so the stub's callers keep it, as libc binds its own calls. The runtime's
+# alaska names stay reserved: llvm-link refuses a second definition of those.
+if not args.baseline:
+    stub_defs = defined(f"{tempdir}/stub.bc")
+    own = {n for n in stub_defs & defined(args.input) if "alaska" not in n}
+    if own:
+        keep = ",".join(sorted(stub_defs - own))
+        exec(f"opt -passes=internalize -internalize-public-api-list={keep} {tempdir}/stub.bc -o {tempdir}/stub.bc")
 exec(f"opt {local}/lib/alaska_translate.bc -o {tempdir}/translate.bc")
 
 if not args.baseline:
@@ -89,10 +197,19 @@ run_passes(["alaska-prepare"])
 
 # Now add the passes in the order they need to be (if we aren't compiling for baseline)
 if not args.baseline:
+    # Yukon stack-to-heap promotion must run after malloc replacement and before
+    # translation: the alaska_halloc calls it introduces are picked up as
+    # translation roots, whereas the allocas they replace would never be translated.
+    promote = ["alaska-stack-promote"] if args.stack_promote else []
+    # Optional induction-translate strength reduction runs right after translation
+    # (while alaska.root/alaska.translate markers are still present) and before
+    # tracking, so PinTracking pins the hoisted translation across the back-edge
+    # safepoint PlaceSafepoints later inserts.
+    induction = ["alaska-hoist-induction"] if args.hoist_induction else []
     if not args.disable_hoisting:
-        run_passes(["alaska-replace", "alaska-translate"])
+        run_passes(["alaska-replace"] + promote + ["alaska-translate"] + induction)
     else:
-        run_passes(["alaska-replace", "alaska-translate-nohoist"])
+        run_passes(["alaska-replace"] + promote + ["alaska-translate-nohoist"] + induction)
 
     # run_passes(['alaska-translate'])
     exec(f"llvm-link {bitcode} --internalize {tempdir}/translate.bc -o {bitcode}")
@@ -102,6 +219,21 @@ if not args.baseline:
         passes.append("alaska-tracking")
 
     passes.append("alaska-lower")
+
+    # The refcount barriers go in after lowering, on the alaska_translate calls.
+    # Whether reference counting is compiled in is decided at configure time
+    # (ALASKA_ENABLE_REFCOUNT, substituted by CMake); when it is off the passes
+    # are not registered in the plugin, so they must not be requested here.
+    ALASKA_ENABLE_REFCOUNT = @ALASKA_ENABLE_REFCOUNT_PY@
+    if ALASKA_ENABLE_REFCOUNT:
+        passes.append("alaska-refcount-inc")
+        passes.append("alaska-refcount-dec")
+        # Lower again, for any alaska.* marker a late pass introduced.
+        passes.append("alaska-lower")
+
+    # Inline the translate fast path (and the refcount barriers). Only now: the
+    # refcount passes recognise alaska_translate calls to see the stack slot or
+    # fresh allocation under a translated pointer, which an inlined body hides.
     if not args.disable_inlining:
         passes.append("alaska-inline")
 

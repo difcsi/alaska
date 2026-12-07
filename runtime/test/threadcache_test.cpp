@@ -5,7 +5,10 @@
 #include "gtest/gtest.h"
 #include <vector>
 #include <malloc.h>
+#include <errno.h>
+#include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 #include <alaska/heaps/Heap.hpp>
 
 #include <alaska/core/ThreadCache.hpp>
@@ -48,9 +51,13 @@ TEST_F(ThreadCacheTest, Halloc) {
 }
 
 
-TEST_F(ThreadCacheTest, HallocZeroIsNull) {
-  void *h = t1->halloc(0);
-  ASSERT_EQ(h, nullptr);
+// As malloc(0) from glibc: an object, and not the same one twice.
+TEST_F(ThreadCacheTest, HallocZeroIsAnObject) {
+  void *h1 = t1->halloc(0);
+  void *h2 = t1->halloc(0);
+  ASSERT_NE(h1, nullptr);
+  ASSERT_NE(h2, nullptr);
+  ASSERT_NE(h1, h2);
 }
 
 TEST_F(ThreadCacheTest, HallocUnique) {
@@ -155,6 +162,26 @@ TEST_F(ThreadCacheTest, HallocAligned) {
   }
 }
 
+// A size the insert reserve would wrap fails with ENOMEM, as any size too big
+// does; it is not handed out as the wrapped small one.
+TEST_F(ThreadCacheTest, SizeTheReserveWrapsFails) {
+  void *h = t1->halloc(16);
+  ASSERT_NE(h, nullptr);
+  for (size_t i = 0; i < 8; i++) {
+    size_t size = SIZE_MAX - i;
+    errno = 0;
+    EXPECT_EQ(t1->halloc(size), nullptr) << "halloc(SIZE_MAX - " << i << ")";
+    EXPECT_EQ(errno, ENOMEM);
+    errno = 0;
+    EXPECT_EQ(t1->halloc_aligned(64, size), nullptr) << "halloc_aligned(64, SIZE_MAX - " << i << ")";
+    EXPECT_EQ(errno, ENOMEM);
+    errno = 0;
+    EXPECT_EQ(t1->hrealloc(h, size), nullptr) << "hrealloc(h, SIZE_MAX - " << i << ")";
+    EXPECT_EQ(errno, ENOMEM);
+  }
+  t1->hfree(h);
+}
+
 TEST_F(ThreadCacheTest, MallocAligned) {
   for (size_t align : {8, 16, 64, 4096, 1 << 21}) {
     void *p = t1->malloc_aligned(align, 100);
@@ -178,7 +205,8 @@ TEST_F(ThreadCacheTest, Hrealloc) {
 TEST_F(ThreadCacheTest, HreallocSize) {
   void *h = t1->halloc(16);
   void *h2 = t1->hrealloc(h, 32);
-  ASSERT_EQ(t1->get_size(h2), 32);
+  // with room for liballocs' insert, if the build reserves one
+  ASSERT_EQ(t1->get_size(h2), alaska::round_up_size(32 + alaska::insert_reserve));
 }
 
 TEST_F(ThreadCacheTest, HreallocHandleToHandle) {
@@ -218,6 +246,36 @@ TEST_F(ThreadCacheTest, HreallocHugeToHandle) {
   ASSERT_NE(nullptr, alaska::Mapping::from_handle_safe(h2));
 }
 
+TEST_F(ThreadCacheTest, HreallocKeepsHandle) {
+  char *h = (char *)t1->halloc(16);
+  memcpy(alaska::Mapping::translate(h), "abcdefghijklmno", 16);
+  void *h2 = t1->hrealloc(h, 2000);
+  EXPECT_EQ(h2, (void *)h);
+  EXPECT_EQ(memcmp(alaska::Mapping::translate(h2), "abcdefghijklmno", 16), 0);
+  EXPECT_EQ(t1->hrealloc(h2, 24), h2);
+}
+
+TEST_F(ThreadCacheTest, HreallocAcrossHugeBoundary) {
+  char *h = (char *)t1->halloc(64);
+  memset(alaska::Mapping::translate(h), 0x5a, 64);
+  char *big = (char *)t1->hrealloc(h, 8192);
+  EXPECT_EQ(alaska::Mapping::from_handle_safe(big), nullptr);  // raw now
+  EXPECT_EQ(big[63], 0x5a);
+  char *big2 = (char *)t1->hrealloc(big, 100000);
+  EXPECT_EQ(big2[63], 0x5a);
+  char *small = (char *)t1->hrealloc(big2, 32);
+  EXPECT_NE(alaska::Mapping::from_handle_safe(small), nullptr);  // handle again
+  EXPECT_EQ(((char *)alaska::Mapping::translate(small))[31], 0x5a);
+}
+
+TEST_F(ThreadCacheTest, HreallocOverAlignedStaysUsable) {
+  char *p = (char *)t1->halloc_aligned(64, 128);  // raw: align > 8
+  memset(p, 7, 128);
+  char *q = (char *)t1->hrealloc(p, 256);
+  EXPECT_EQ(((char *)alaska::Mapping::translate(q))[127], 7);
+  t1->hfree(q);
+}
+
 
 
 TEST_F(ThreadCacheTest, MallocWorks) {
@@ -254,6 +312,7 @@ TEST_F(ThreadCacheTest, ReallocWorks) {
 }
 
 
+#ifdef ALASKA_SWAP_SUPPORT  // dev-rc: no fault-pending bit in the mapping word
 TEST_F(ThreadCacheTest, HandleFaultAppliesOffset) {
   // A faulting translation of an interior handle must return base + offset, like the fast path.
   void *h = t1->halloc(64);
@@ -264,4 +323,22 @@ TEST_F(ThreadCacheTest, HandleFaultAppliesOffset) {
   EXPECT_EQ(p, (void *)((uint64_t)base + 24));
   EXPECT_FALSE(m->fault_pending());
   t1->hfree(h);
+}
+#endif
+
+// alaska::hcalloc's own check (rt's alaska_hcalloc has another): nmemb * size
+// wraps to a small size or to a raw one; neither is handed out.
+static void hcalloc_overflow_in_child(void) {
+  errno = 0;
+  bool ok = alaska::hcalloc(SIZE_MAX / 16 + 2, 16) == nullptr && errno == ENOMEM;
+  errno = 0;
+  ok = ok && alaska::hcalloc(SIZE_MAX / 4096 + 3, 4096) == nullptr && errno == ENOMEM;
+  void *h = alaska::hcalloc(4, 8);  // boots the process-wide runtime
+  ok = ok && h != nullptr;
+  alaska::hfree(h);
+  _exit(ok ? 0 : 1);
+}
+
+TEST(ThreadCacheHcalloc, OverflowFails) {
+  EXPECT_EXIT(hcalloc_overflow_in_child(), ::testing::ExitedWithCode(0), "");
 }

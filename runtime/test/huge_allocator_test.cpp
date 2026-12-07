@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 #include <alaska/heaps/HugeAllocator.hpp>
 #include <string.h>
+#include <atomic>
+#include <chrono>
 #include <thread>
 #include <vector>
 
@@ -191,4 +193,89 @@ TEST_F(HugeAllocatorTest, ThreadedAllocFree) {
   for (auto &t : threads) {
     t.join();
   }
+}
+
+// A freed run must read as zero and keep its new owner's writes: no reuse before the madvise.
+TEST_F(HugeAllocatorTest, FreedRunIsZeroedBeforeReuse) {
+  constexpr int num_threads = 4;
+  constexpr size_t size = 128 * 1024;
+  std::atomic<bool> bad{false};
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+
+  auto worker = [&](int id) {
+    uint8_t pat = 0x10 + id;
+    while (std::chrono::steady_clock::now() < deadline && !bad) {
+      uint8_t *p = (uint8_t *)allocator.alloc(size);
+      if (p == nullptr) { bad = true; return; }
+      for (size_t i = 0; i < size; i += 64) {
+        if (p[i] != 0) { bad = true; break; }
+      }
+      memset(p, pat, size);
+      std::this_thread::yield();
+      for (size_t i = 0; i < size; i += 64) {
+        if (p[i] != pat) { bad = true; break; }
+      }
+      allocator.free(p);
+    }
+  };
+
+  std::vector<std::thread> threads;
+  for (int i = 0; i < num_threads; i++) threads.emplace_back(worker, i);
+  for (auto &t : threads) t.join();
+  EXPECT_FALSE(bad);
+}
+
+
+// The object an interior pointer is in, for each placement: page runs with each
+// data offset, direct mappings, aligned direct mappings.
+TEST_F(HugeAllocatorTest, ObjectBaseOfInteriorPointers) {
+  size_t aligns[] = {16, 32, 64, 256, 4096, 8192, 1 << 16};
+  size_t sizes[] = {1, 100, 5000, 300 * 1024};
+  for (size_t align : aligns) {
+    for (size_t size : sizes) {
+      char *p = (char *)allocator.alloc_aligned(size, align);
+      ASSERT_NE(p, nullptr);
+      size_t n = allocator.usable_size(p);
+      EXPECT_EQ(allocator.object_base(p), p) << "align " << align << " size " << size;
+      EXPECT_EQ(allocator.object_base(p + n / 2), p) << "align " << align << " size " << size;
+      EXPECT_EQ(allocator.object_base(p + n - 1), p) << "align " << align << " size " << size;
+      // the end of the run or mapping: the next one starts with its header, if any
+      EXPECT_EQ(allocator.object_base(p + n), nullptr) << "align " << align << " size " << size;
+      EXPECT_EQ(allocator.object_base(p - 1), nullptr) << "align " << align << " size " << size;
+
+      void *base = nullptr;
+      size_t total = 0;
+      EXPECT_TRUE(allocator.extent_of(p + n - 1, &base, &total));
+      EXPECT_LE((char *)base, p - sizeof(alaska::HugeHeader));
+      EXPECT_EQ((char *)base + total, p + n);
+
+      EXPECT_TRUE(allocator.free(p));
+      EXPECT_EQ(allocator.object_base(p), nullptr) << "align " << align << " size " << size;
+      EXPECT_FALSE(allocator.extent_of(p, &base, &total));
+    }
+  }
+}
+
+// One past the end of a run is the next run's header (or a free page): no object.
+TEST_F(HugeAllocatorTest, ObjectBaseOfNeighbours) {
+  char *a = (char *)allocator.alloc(5000);
+  char *b = (char *)allocator.alloc(5000);
+  ASSERT_NE(a, nullptr);
+  ASSERT_NE(b, nullptr);
+  char *end = a + allocator.usable_size(a);
+  EXPECT_EQ(allocator.object_base(end), nullptr);
+  EXPECT_EQ(allocator.object_base(b), b);
+  EXPECT_TRUE(allocator.free(a));
+  EXPECT_EQ(allocator.object_base(b + 1), b);
+  EXPECT_TRUE(allocator.free(b));
+}
+
+TEST_F(HugeAllocatorTest, ObjectBaseOfForeignPointer) {
+  char *s = strdup("foreign");
+  void *base = nullptr;
+  size_t total = 0;
+  EXPECT_EQ(allocator.object_base(s), nullptr);
+  EXPECT_EQ(allocator.object_base(nullptr), nullptr);
+  EXPECT_FALSE(allocator.extent_of(s, &base, &total));
+  ::free(s);
 }

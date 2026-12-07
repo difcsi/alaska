@@ -31,14 +31,18 @@ namespace alaska {
     bool release_local(const alaska::Mapping &m, void *ptr) override;
     bool release_remote(const alaska::Mapping &m, void *ptr) override;
     size_t committed_bytes(void) override { return committed(); }
+    void *object_base(void *ptr) override;
+    size_t size_of(void *ptr) override;
+    alaska::Mapping *mapping_of(void *ptr) override;
+    ObjectHeader *scan_header_containing(void *ptr) override;
 
     void set_size_class(int cls);
     int get_size_class(void) const { return size_class; }
     size_t get_object_size(void) const { return object_size; }
 
 
-    // Compact the page.
-    long compact(void);
+    // Compact the page, moving no object `held` holds. Returns how many moved.
+    long compact(bool (*held)(alaska::Mapping *) = nullptr);
     // Run through the page and validate as much info as possible w/ asserts.
     void validate(void);
 
@@ -102,6 +106,16 @@ namespace alaska {
 
     inline bool is_allocated(ObjectHeader *h) { return h->handle_id != 0; }
 
+    // The header of the allocated object whose bytes (not its header) hold `ptr`.
+    inline ObjectHeader *header_containing(void *ptr) {
+      size_t real_size = object_size + sizeof(ObjectHeader);
+      uintptr_t p = (uintptr_t)ptr, start = (uintptr_t)objects_start;
+      if (p < start || p >= (uintptr_t)bump_next) return nullptr;
+      auto *h = (ObjectHeader *)(start + (p - start) / real_size * real_size);
+      if (p < (uintptr_t)h->data() || !is_allocated(h)) return nullptr;
+      return h;
+    }
+
     // An internal-ish number which represents the extent of objects
     // which have been bump allocated in this allocator so far.
     inline long object_extent(void) {
@@ -131,6 +145,44 @@ namespace alaska {
       return ((char *)h - (char *)this->memory) / real_size;
     }
   };
+
+
+  inline void *SizedPage::object_base(void *ptr) {
+    auto *h = header_containing(ptr);
+    return h ? h->data() : nullptr;
+  }
+
+  inline size_t SizedPage::size_of(void *ptr) {
+    auto *h = header_containing(ptr);
+    return h ? h->object_size() : 0;
+  }
+
+  // Null unless the slot names this object back: a stub_malloc object has a
+  // placeholder mapping.
+  inline alaska::Mapping *SizedPage::mapping_of(void *ptr) {
+    auto *h = header_containing(ptr);
+    if (h == nullptr) return nullptr;
+    auto *m = h->get_mapping();
+    return (m != nullptr && m->get_pointer() == h->data()) ? m : nullptr;
+  }
+
+
+  // header_containing for a conservative scan, which may run while another
+  // thread allocates from or frees to the page, or sets it up for its class: each
+  // field read once, and the header kept within the page's own memory, whatever
+  // they say. Whether it is allocated, and to whom, the caller checks.
+  // Async-signal-safe: no lock, no write.
+  inline ObjectHeader *SizedPage::scan_header_containing(void *ptr) {
+    size_t osize = __atomic_load_n(&object_size, __ATOMIC_RELAXED);
+    uintptr_t start = (uintptr_t)__atomic_load_n(&objects_start, __ATOMIC_RELAXED);
+    uintptr_t bump = (uintptr_t)__atomic_load_n(&bump_next, __ATOMIC_RELAXED);
+    uintptr_t lo = (uintptr_t)memory, hi = lo + alaska::page_size, p = (uintptr_t)ptr;
+    if (osize == 0 || start < lo || bump > hi || p < start || p >= bump) return nullptr;
+    size_t real_size = osize + sizeof(ObjectHeader);
+    auto *h = (ObjectHeader *)(start + (p - start) / real_size * real_size);
+    if (p < (uintptr_t)h->data()) return nullptr;
+    return h;
+  }
 
 
   inline bool SizedPage::release_local(const alaska::Mapping &m, void *ptr) {

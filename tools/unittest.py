@@ -25,7 +25,13 @@ parser.add_argument('-v', '--verbose',
 
 parser.add_argument('-s', '--slowest',
                     action='store_true')  # on/off flag
+
+parser.add_argument('--prefix', default='local')  # where alaska is installed
+parser.add_argument('--llvm')  # clang and llvm-dis (default: the prefix's bin)
 args, remain = parser.parse_known_args()
+
+bindir = f'{args.prefix}/bin'
+llvmdir = args.llvm or bindir
 
 parallelism = 1
 
@@ -42,18 +48,19 @@ def run_test(path):
 
     odir = f'artifacts/unit/{name}'
     os.system(f'mkdir -p {odir}')
-    out = subprocess.run(f'local/bin/clang -O0 -emit-llvm -c -o {odir}/in.bc {path}', shell=True, capture_output=True)
+    # gcc's tests are old gnu c, which clang 16+ made errors of
+    out = subprocess.run(f'{llvmdir}/clang -O0 -w -Wno-error=implicit-int -Wno-error=implicit-function-declaration -Wno-error=incompatible-function-pointer-types -Wno-error=parentheses -emit-llvm -c -o {odir}/in.bc {path}', shell=True, capture_output=True)
     # print(out)
     if out.returncode != 0:
-        return (path, False)
+        return (path, False, time.time_ns() - start)
     os.system(f'cp {odir}/in.bc {odir}/out.bc')
-    os.system(f'local/bin/llvm-dis {odir}/in.bc')
+    os.system(f'{llvmdir}/llvm-dis {odir}/in.bc')
 
-    out = subprocess.run(f'local/bin/alaska-transform {odir}/out.bc', shell=True, capture_output=True)
+    out = subprocess.run(f'{bindir}/alaska-transform {odir}/out.bc', shell=True, capture_output=True)
     if args.verbose:
         print(out.stderr.decode())
     if out.returncode == 0:
-        os.system(f'local/bin/llvm-dis {odir}/out.bc')
+        os.system(f'{llvmdir}/llvm-dis {odir}/out.bc')
     return (path, out.returncode == 0, time.time_ns() - start)
 
 
@@ -100,5 +107,8 @@ try:
             print("Slowest 10 tests:")
             for test, time in times[0:10]:
                 print(f'{time:5}ms: {test}')
-except:
-    pass
+except KeyboardInterrupt:
+    sys.exit(1)
+
+if fails > 0:
+    sys.exit(1)

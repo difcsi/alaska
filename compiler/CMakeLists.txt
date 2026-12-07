@@ -8,6 +8,14 @@ include_directories(
 )
 # add_definitions(${LLVM_DEFINITIONS})
 
+if(ALASKA_ENABLE_REFCOUNT)
+  set(ALASKA_REFCOUNT_PASS_SOURCES
+    passes/RefcountInc.cpp
+    passes/RefcountDec.cpp)
+else()
+  set(ALASKA_REFCOUNT_PASS_SOURCES "")
+endif()
+
 install(DIRECTORY ldscripts DESTINATION share/alaska)
 # set(LLVM_LINK_COMPONENTS Linker)
 
@@ -16,6 +24,7 @@ add_llvm_library(Alaska MODULE
 	passes/Alaska.cpp
 
 	lib/PointerFlowGraph.cpp
+	lib/EscapeAnalysis.cpp
 	lib/Utils.cpp
 	lib/TranslationForest.cpp
 	lib/Translations.cpp
@@ -67,12 +76,15 @@ add_llvm_library(Alaska MODULE
 	passes/ArgPinElision.cpp
 	passes/Normalize.cpp
 	passes/Escape.cpp
+	passes/StackPromote.cpp
+	passes/HoistInductionTranslate.cpp
 	passes/TranslatePass.cpp
 	passes/Replacement.cpp
 	passes/Lower.cpp
 	passes/PlaceSafepoints.cpp
   passes/ArgumentTrace.cpp
   passes/IntentPass.cpp
+	${ALASKA_REFCOUNT_PASS_SOURCES}
 
 	PLUGIN_TOOL
 	opt

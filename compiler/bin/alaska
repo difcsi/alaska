@@ -5,12 +5,19 @@
 
 PFX=$(realpath "$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )/../")
 
+# The LLVM tools/build_deps.sh put next to this install (opt/llvm), if any,
+# goes before whatever clang/opt is on PATH: the passes are built against it.
+[ -d "$PFX/../llvm/bin" ] && PATH=$(realpath "$PFX/../llvm/bin"):$PATH
+# So does its gllvm (opt/gllvm): gclang and get-bc.
+[ -d "$PFX/../gllvm/bin" ] && PATH=$(realpath "$PFX/../gllvm/bin"):$PATH
 export PATH=$PFX/bin:$PATH
 export LD_LIBRARY_PATH=$PFX/lib:$LD_LIBRARY_PATH:/lib64:/lib
 
 OUTFILE="a.out"
 KEEP="false"
 BASELINE="false"
+SHARED="false"
+PLAIN="false"
 COLLECT_CLANG_ARGS=() INPUTS=() OPT_ARGS=()
 LINK_FLAGS=()
 OBJECT_TARGET=
@@ -23,7 +30,64 @@ fi
 
 OPT="-O3"
 
+# Extra flags for llc, from the environment. A build whose metadata is keyed on
+# call sites wants --enable-tail-merge=false here: liballocs types a heap object
+# by the address of the call that allocated it, and at -O3 llc folds, say, the
+# three `malloc(sizeof ...)` arms of a switch into one call, after which all
+# three objects have the type of one arm.
+LLC_FLAGS=(${ALASKA_LLC_FLAGS:-})
+# Likewise for the opt -O3 run before alaska-transform (not the transform's own
+# opt runs); split at whitespace, no quoting. LLVM 21's SimplifyCFG (not 16's)
+# sinks calls that differ only in an argument into one
+# (-simplifycfg-sink-common=false keeps them).
+OPT_FLAGS=(${ALASKA_OPT_FLAGS:-})
+
 phase="link"
+
+# What of an archive the final link may take: get-bc has put the bitcode of
+# every member that has some into the program already, so such a member linked
+# again as an object defines its symbols twice -- certain under --whole-archive.
+# Sets LINK_ARCHIVE to the archive itself if no member has bitcode, to nothing
+# if all have, and otherwise to a copy holding only the members without (in a
+# directory removed at exit). Not in a subshell: the directory must outlive it.
+ARCHIVE_TMP=
+archive_for_link() {
+	local a="$1" m abs
+	local -a all with without
+	mapfile -t all < <(ar t "$a" 2>/dev/null)
+	mapfile -t with < <(readelf -S "$a" 2>/dev/null | awk '
+		/^File: / { m = $0; sub(/^File: .*\(/, "", m); sub(/\)$/, "", m) }
+		/\.llvm_bc/ { print m }')
+	for m in "${all[@]}"; do
+		[[ " ${with[*]} " == *" $m "* ]] || without+=("$m")
+	done
+	LINK_ARCHIVE=
+	if [ ${#with[@]} -eq 0 ]; then
+		LINK_ARCHIVE="$a"
+	elif [ ${#without[@]} -gt 0 ]; then
+		if [ -z "$ARCHIVE_TMP" ]; then
+			ARCHIVE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/alaska-ar.XXXXXX")
+			trap 'rm -rf "$ARCHIVE_TMP"' EXIT
+		fi
+		local d
+		d=$(mktemp -d "$ARCHIVE_TMP/a.XXXXXX")
+		abs=$(realpath "$a")
+		(cd "$d" && ar x "$abs" "${without[@]}" && ar rcs objects.a "${without[@]}")
+		LINK_ARCHIVE="$d/objects.a"
+	fi
+}
+
+# Some tools (CIL's cilly, autoconf, libtool) run the compiler only to query it
+# -- `-dumpversion`, `--version`, `-print-*` -- never to build anything. These
+# must answer like a plain compiler and must NOT enter the bitcode/link pipeline
+# below. Delegate straight to clang.
+for arg in "$@"; do
+	case "$arg" in
+		-dumpversion|-dumpfullversion|-dumpmachine|--version|-V|-print-*)
+			exec ${ALASKA_CLANG:-clang} "$@"
+			;;
+	esac
+done
 
 
 
@@ -34,12 +98,28 @@ do
 				export ALASKA_COMPILER_TRACE=yes
 				shift
 				;;
+			# The DWARF version asked for is kept (a DWARF reader may know no
+			# other); the rest of -g* gives way to the -g3 below.
+			-gdwarf-*)
+				COLLECT_CLANG_ARGS+=("$1")
+				shift
+				;;
 			-g*)
 				shift
 				;;
 
       # ignore LTO
       -flto*)
+        shift
+        ;;
+
+      # Shared-library link: -shared must reach the FINAL clang link below (it uses
+      # LINK_FLAGS), else the wrapper links an executable and fails on undefined
+      # `main`.
+      -shared)
+        COLLECT_CLANG_ARGS+=("$1")
+        LINK_FLAGS+=("$1")
+        SHARED="true"
         shift
         ;;
 			-b|--baseline)
@@ -56,6 +136,38 @@ do
 				shift
 				;;
 
+			# "Yukon" stack-to-heap promotion. These set environment variables that
+			# alaska-transform and the stack-promote pass (run via opt) inherit.
+			--stack-promote)
+				export ALASKA_STACK_PROMOTE=1
+				shift
+				;;
+			--heap-hints)
+				export ALASKA_HEAP_HINTS="$(realpath "$2")"
+				shift
+				shift
+				;;
+			--heap-hints=*)
+				export ALASKA_HEAP_HINTS="$(realpath "${1#*=}")"
+				shift
+				;;
+			--promote-free)
+				export ALASKA_STACK_PROMOTE_FREE=1
+				shift
+				;;
+			--no-promote-free)
+				export ALASKA_STACK_PROMOTE_FREE=0
+				shift
+				;;
+
+			# Keep-raw (leaving provably non-escaping malloc/calloc on the libc
+			# allocator instead of promoting them to handles) is ON by default;
+			# this disables it for the build (e.g. to A/B a baseline).
+			--no-keep-raw)
+				export ALASKA_NO_KEEP_RAW=1
+				shift
+				;;
+
 			-O*)
 				OPT="$1"
 				shift
@@ -65,10 +177,25 @@ do
 				OUTFILE="$2"
 				shift
 				shift
-				COLLECT_CLANG_ARGS+=("-o $OUTFILE")
+				COLLECT_CLANG_ARGS+=("-o" "$OUTFILE")
 				;;
 			-c)
 				phase="compile"
+				shift
+				;;
+			# Relocatable link (cilly/allocscc do): the bitcode sections go
+			# through ld -r to the final link, which is the one transformed.
+			-r|-Wl,-r)
+				phase="reloc"
+				COLLECT_CLANG_ARGS+=("$1")
+				shift
+				;;
+			# What is no object or program -- preprocessed text (cilly/allocscc
+			# ask for it), assembly, a dependency list, nothing -- plain clang
+			# makes, whatever else (-c) is asked, and in whichever order.
+			-E|-S|-M|-MM|-fsyntax-only)
+				PLAIN="true"
+				COLLECT_CLANG_ARGS+=("$1")
 				shift
 				;;
 
@@ -81,6 +208,55 @@ do
 				LINK_FLAGS+=("$1")
 				shift
 				;;
+			# An archive inside the flag (-Wl,--whole-archive,x.a,...) is linked
+			# as one given on its own is, below.
+			-Wl,*)
+				COLLECT_CLANG_ARGS+=("$1")
+				IFS=, read -ra wl <<< "${1#-Wl,}"
+				flag=-Wl
+				for w in "${wl[@]}"; do
+					if [[ "$w" == *.a && -f "$w" ]]; then
+						archive_for_link "$w"
+						w="$LINK_ARCHIVE"
+						[ -n "$w" ] || continue
+					fi
+					flag+=",$w"
+				done
+				[ "$flag" == -Wl ] || LINK_FLAGS+=("$flag")
+				shift
+				;;
+			-Xlinker)
+				if [ $# -lt 2 ]; then
+					echo "alaska: error: argument to '-Xlinker' is missing (expected 1 value)" >&2
+					exit 1
+				fi
+				COLLECT_CLANG_ARGS+=("$1" "$2")
+				LINK_FLAGS+=("$1" "$2")
+				shift
+				shift
+				;;
+			# A library given by path is searched again at the final link, as an
+			# -l one is; of an archive, only the members without bitcode.
+			*.a)
+				COLLECT_CLANG_ARGS+=("$1")
+				archive_for_link "$1"
+				[ -n "$LINK_ARCHIVE" ] && LINK_FLAGS+=("$LINK_ARCHIVE")
+				shift
+				;;
+			*.so|*.so.[0-9]*)
+				COLLECT_CLANG_ARGS+=("$1")
+				LINK_FLAGS+=("$1")
+				shift
+				;;
+			# An object without bitcode (one gcc compiled) is not in what
+			# get-bc reads back, so it goes to the final link as it is.
+			*.o|*.os)
+				COLLECT_CLANG_ARGS+=("$1")
+				if [ -f "$1" ] && ! readelf -S "$1" 2>/dev/null | grep -q '\.llvm_bc'; then
+					LINK_FLAGS+=("$1")
+				fi
+				shift
+				;;
 			*)
 				COLLECT_CLANG_ARGS+=("$1")
 				shift
@@ -88,7 +264,8 @@ do
     esac
 done
 
-COLLECT_CLANG_ARGS+=("-Xclang -disable-llvm-passes -fno-slp-vectorize -fno-discard-value-names")
+[ "$PLAIN" == "true" ] && phase="plain"
+BC_FLAGS=(-Xclang -disable-llvm-passes -fno-slp-vectorize -fno-discard-value-names)
 # COLLECT_CLANG_ARGS+=("-gdwarf-4 ")
 # COLLECT_CLANG_ARGS+=("$OPT ")
 
@@ -96,41 +273,89 @@ COLLECT_CLANG_ARGS+=("-Xclang -disable-llvm-passes -fno-slp-vectorize -fno-disca
 GCLANG="${ALASKA_GCLANG:=gclang}"
 CLANG="${ALASKA_CLANG:=clang}"
 
-if [ "$phase" = "compile" ]; then
+# The transformed program is linked as a position-dependent executable: the
+# alaska linker script lays it out at a fixed address, and the read-only
+# .llvm_stackmaps section holds absolute addresses, which in a PIE become text
+# relocations (DT_TEXTREL) the loader has to patch.
+PIE_FLAGS=(-no-pie)
+[ "$SHARED" == "true" ] && PIE_FLAGS=()
+
+if [ "$phase" = "plain" ]; then
+	$CLANG -Wno-unused-command-line-argument "-I${PFX}/include" "${COLLECT_CLANG_ARGS[@]}" `alaska-config --cflags`
+	exit
+elif [ "$phase" = "reloc" ]; then
+	# No ldscript (it implies -pie, which ld -r refuses), no runtime libs.
+	$CLANG -no-pie -Wno-unused-command-line-argument "${COLLECT_CLANG_ARGS[@]}"
+	exit
+elif [ "$phase" = "compile" ]; then
   # -Xclang -disable-llvm-passes
-	$GCLANG -O2 -g3 -Wno-unused-command-line-argument -I${PFX}/include -c ${COLLECT_CLANG_ARGS[@]} `alaska-config --cflags`
+	$GCLANG -O2 -g3 -Wno-unused-command-line-argument "-I${PFX}/include" -c "${COLLECT_CLANG_ARGS[@]}" "${BC_FLAGS[@]}" `alaska-config --cflags`
 	exit
 else
 
 	# If the program is being linked, link it as the user requests, then
 	# use get-bc to run our pass on it behind the scenes :)
-	$GCLANG -O2 -g3 -Wno-unused-command-line-argument -I${PFX}/include ${COLLECT_CLANG_ARGS[@]} `alaska-config --cflags --ldflags`
+	# Every step below stops the build at its first failure, and drops what it
+	# made: an untransformed program left at the output path, make would take as
+	# up to date.
+	TMPFILE="${OUTFILE}.bc"
+	$GCLANG -O2 -g3 -Wno-unused-command-line-argument "-I${PFX}/include" "${COLLECT_CLANG_ARGS[@]}" "${BC_FLAGS[@]}" `alaska-config --cflags --ldflags` || {
+		rm -f "$OUTFILE"
+		exit 1
+	}
 
-	get-bc $OUTFILE >/dev/null
-	TMPFILE=${OUTFILE}.bc
+	get-bc "$OUTFILE" >/dev/null || { rm -f "$OUTFILE" "$TMPFILE"; exit 1; }
+
+	# gclang left each source it compiled here as .<name>.o and .<name>.o.bc next
+	# to it; get-bc has read them, so drop them.
+	for arg in "${COLLECT_CLANG_ARGS[@]}"; do
+		case "$arg" in
+			*.c|*.cc|*.cpp|*.cxx|*.C)
+				[ -f "$arg" ] && rm -f "$(dirname "$arg")/.$(basename "$arg").o" "$(dirname "$arg")/.$(basename "$arg").o.bc"
+				;;
+		esac
+	done
 
 
-  alaska-type-infer ${TMPFILE}
-  opt $OPT ${TMPFILE} -o ${TMPFILE}
+	alaska-type-infer "${TMPFILE}" && opt $OPT "${OPT_FLAGS[@]}" "${TMPFILE}" -o "${TMPFILE}" || {
+		rm -f "$OUTFILE" "$TMPFILE"
+		exit 1
+	}
 
 	if [ "$BASELINE" == "true" ]; then
 
-		mv $OUTFILE $OUTFILE.base_input
-		cp ${OUTFILE}.bc ${OUTFILE}.base.bc
-		BASETMPFILE=${OUTFILE}.base.bc
-		$PFX/bin/alaska-transform --baseline ${BASETMPFILE} ${OPT_ARGS[@]}
+		mv "$OUTFILE" "$OUTFILE.base_input"
+		cp "${OUTFILE}.bc" "${OUTFILE}.base.bc"
+		BASETMPFILE="${OUTFILE}.base.bc"
+		"$PFX/bin/alaska-transform" --baseline "${BASETMPFILE}" "${OPT_ARGS[@]}" || {
+			rm -f "$OUTFILE.base_input" "$OUTFILE.bc" "$BASETMPFILE"
+			exit 1
+		}
 
-    llc -O3 ${BASETMPFILE} --relocation-model=pic --filetype=obj -o ${BASETMPFILE}.o
-    $CLANG -gdwarf-4 ${BASETMPFILE}.o -o $OUTFILE.base ${LINK_FLAGS[@]} -ldl `alaska-config --ldflags --cflags`
+		llc -O3 "${LLC_FLAGS[@]}" "${BASETMPFILE}" --relocation-model=pic --filetype=obj -o "${BASETMPFILE}.o" &&
+			$CLANG -gdwarf-4 "${PIE_FLAGS[@]}" "${BASETMPFILE}.o" -o "$OUTFILE.base" "${LINK_FLAGS[@]}" -ldl `alaska-config --ldflags --cflags` || {
+			rm -f "$OUTFILE.base_input" "$OUTFILE.bc" "$BASETMPFILE" "$BASETMPFILE.o" "$OUTFILE.base.ll" "$OUTFILE.base"
+			exit 1
+		}
+		rm -f "$OUTFILE.base_input" "$BASETMPFILE" "$BASETMPFILE.o" "$OUTFILE.base.ll"
 	fi
 
-	[ "$KEEP" == "true" ] && llvm-dis ${TMPFILE} -o ${OUTFILE}.in.ll
-	$PFX/bin/alaska-transform ${TMPFILE} ${OPT_ARGS[@]}
-	[ "$KEEP" == "true" ] && llvm-dis ${TMPFILE} -o ${OUTFILE}.out.ll
+	[ "$KEEP" == "true" ] && llvm-dis "${TMPFILE}" -o "${OUTFILE}.in.ll"
+	# On failure, drop the untransformed program linked above: left at the output
+	# path, make would take it as up to date.
+	"$PFX/bin/alaska-transform" "${TMPFILE}" "${OPT_ARGS[@]}" || {
+		rm -f "$OUTFILE" "$TMPFILE"
+		exit 1
+	}
+	[ "$KEEP" == "true" ] && llvm-dis "${TMPFILE}" -o "${OUTFILE}.out.ll"
 
 	# Compile the bitcode to object code
-	llc -O3 ${TMPFILE} --relocation-model=pic --filetype=obj -o ${TMPFILE}.o
-	$CLANG -gdwarf-4 ${TMPFILE}.o -o $OUTFILE ${LINK_FLAGS[@]} -ldl `alaska-config --ldflags --cflags`
-	rm ${TMPFILE} ${TMPFILE}.o
+	llc -O3 "${LLC_FLAGS[@]}" "${TMPFILE}" --relocation-model=pic --filetype=obj -o "${TMPFILE}.o" &&
+		$CLANG -gdwarf-4 "${PIE_FLAGS[@]}" "${TMPFILE}.o" -o "$OUTFILE" "${LINK_FLAGS[@]}" -ldl `alaska-config --ldflags --cflags` || {
+		rm -f "$OUTFILE" "$TMPFILE" "${TMPFILE}.o" "${OUTFILE}.ll"
+		exit 1
+	}
+	# alaska-transform also left its disassembly (-k keeps .in.ll/.out.ll instead).
+	rm -f "${TMPFILE}" "${TMPFILE}.o" "${OUTFILE}.ll"
 fi
 

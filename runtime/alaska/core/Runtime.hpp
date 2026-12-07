@@ -16,8 +16,10 @@
 #include <alaska/core/ThreadCache.hpp>
 #include <alaska/heaps/Heap.hpp>
 #include <alaska/heaps/HugeAllocator.hpp>
+#ifdef ALASKA_SWAP_SUPPORT
 #include <alaska/disk/BufferPool.hpp>
 #include <alaska/disk/SwapSpace.hpp>
+#endif
 #include <alaska/alaska.hpp>
 #include <ck/box.h>
 #include <ck/set.h>
@@ -27,6 +29,9 @@
 #include <alaska/work/BarrierWorker.hpp>
 
 #include <alaska/util/HtlbCache.hpp>
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+#include <alaska/core/CycleCollector.hpp>
+#endif
 
 
 namespace alaska {
@@ -57,12 +62,26 @@ namespace alaska {
     // Huge object allocator for objects >= max_large_size (bypasses handle table)
     alaska::HugeAllocator huge_allocator;
 
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    // The cycle collector. Reference counting alone cannot reclaim cycles of
+    // handles, so this runs synchronous trial-deletion cycle collection with the
+    // world stopped (with_barrier). See alaska/core/CycleCollector.hpp.
+    alaska::CycleCollector cycle_collector;
+#endif
+
+#ifdef ALASKA_SWAP_SUPPORT
     bool has_swap_space(void) const { return swap_space != nullptr; }
     alaska::disk::SwapSpace *get_swap_space(void);
+#endif
 
     // This is a set of all the active thread caches in the system
     ck::set<alaska::ThreadCache *> tcs;
     ck::mutex tcs_lock;
+#if ALASKA_ENABLE_REFCOUNT
+    // Slots the caches of exited threads kept (ThreadCache::take_held_slots), for
+    // the next barrier's drain. Under tcs_lock.
+    ck::vec<alaska::Mapping *> orphan_slots;
+#endif
 
     // A pointer to the runtime's current barrier manager.
     // This is defaulted to a "nop" manager which simply does nothing.
@@ -74,7 +93,10 @@ namespace alaska {
     alaska::HtlbCache<8, 4> htlb_cache;
 
     // Return the singleton instance of the Runtime if it has been allocated. Abort otherwise.
-    static Runtime &get();
+    // Exported from libalaska despite the core's hidden visibility: the refcount
+    // store barriers in the translate bitcode (rt/translate.cpp) call it from
+    // every compiled module.
+    ALASKA_EXPORT static Runtime &get();
     static Runtime *get_ptr();
 
     Runtime(alaska::Configuration config = {});
@@ -84,11 +106,22 @@ namespace alaska {
     ThreadCache *new_threadcache(void);
     void del_threadcache(ThreadCache *);
 
+    // fork(): the allocators' locks, taken after every thread cache's (and the
+    // barrier's) and held across the fork, so the child finds them whole; then
+    // released in the parent and the child alike.
+    void fork_lock_allocators(void);
+    void fork_unlock_allocators(void);
+    // fork(): every thread cache's lock, as a barrier takes them (before its own).
+    void fork_lock_thread_caches(void) { lock_all_thread_caches(); }
+    void fork_unlock_thread_caches(void) { unlock_all_thread_caches(); }
+
     // Check if a pointer is a valid handle
     bool is_valid_handle(void *p);
     RateCounter handle_faults;
+#ifdef ALASKA_SWAP_SUPPORT
     // Deal with a handle fault on some handle pointer `handle`
     int handle_fault(uint64_t handle);
+#endif
 
 
     long barrier_work_count(void) {
@@ -98,8 +131,17 @@ namespace alaska {
       return work_count;
     }
 
+    // Run `cb` with the world stopped. True if it ran: false if too soon after the
+    // last barrier, or if a thread did not stop.
     template <typename Fn>
     bool with_barrier(Fn &&cb) {
+      return with_barrier(cb, [] {});
+    }
+
+    // The same, then, if `cb` ran, `after` once the world runs again, still holding
+    // every thread cache's lock: no other barrier comes between the two.
+    template <typename Fn, typename After>
+    bool with_barrier(Fn &&cb, After &&after) {
       auto now = alaska_timestamp();
       if (now - last_barrier_time < min_barrier_interval) {
         return false;
@@ -128,12 +170,14 @@ namespace alaska {
 
         in_barrier = false;
         barrier_manager->end();
-      } else {
-        alaska::printf("Barrier failed\n");
-        barrier_manager->end();
+        after();
+        unlock_all_thread_caches();
+        return true;
       }
+      // A thread did not stop: nothing ran (the barrier said so, once per thread).
+      barrier_manager->end();
       unlock_all_thread_caches();
-      return true;
+      return false;
     }
 
 
@@ -185,12 +229,14 @@ namespace alaska {
     unsigned long last_barrier_time = 0;
     unsigned long min_barrier_interval = 0;  //  10 * 1000 * 1000;
 
+#ifdef ALASKA_SWAP_SUPPORT
     alaska::disk::BufferPool *swap_pool = nullptr;
     alaska::disk::SwapSpace *swap_space = nullptr;
     ck::mutex swap_init_lock;
+#endif
 
-    void lock_all_thread_caches(void);
-    void unlock_all_thread_caches(void);
+    ALASKA_EXPORT void lock_all_thread_caches(void);
+    ALASKA_EXPORT void unlock_all_thread_caches(void);
   };
 
 
@@ -198,8 +244,9 @@ namespace alaska {
 
   // Spin until the runtime has been initialized somehow
   void wait_for_initialization(void);
-  // Has the runtime been initialized?
-  bool is_initialized(void);
+  // Has the runtime been initialized? Exported: liballocs looks it up by its
+  // mangled name, and calls it before any other query.
+  ALASKA_EXPORT bool is_initialized(void);
 
 
   // called from translate.cpp This function takes a handle (as a
@@ -213,10 +260,12 @@ namespace alaska {
   // promptly and not block (for too long). It is *not* called in an
   // environment where alaska barriers can be performed as an
   // optimization.
+#ifdef ALASKA_SWAP_SUPPORT
   __attribute__((preserve_all, pure)) void *do_handle_fault_and_translate(uint64_t handle) asm(
       "alaska.HF");
 
   __attribute__((preserve_all, pure)) void do_handle_access_trace(uint64_t handle) asm("alaska.AT");
+#endif
 
   struct LocalityReport {
     size_t out_pointers = 0;  // How many pointers point out of the block?

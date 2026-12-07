@@ -48,6 +48,7 @@ TEST_F(RuntimeTest, OnlyOneRuntime) {
       "");
 }
 
+#ifdef ALASKA_SWAP_SUPPORT  // dev-rc: swap is not supported
 TEST(RuntimeLazySwapTest, SwapSubsystemInitializesLazilyWhenEnabled) {
   alaska::Configuration config;
   config.swap_enabled = true;
@@ -67,6 +68,7 @@ TEST_F(RuntimeTest, SwapSubsystemDisabledByDefault) {
   EXPECT_EQ(runtime.get_swap_space(), nullptr);
   EXPECT_FALSE(runtime.has_swap_space());
 }
+#endif
 
 TEST_F(RuntimeTest, FreshSlabAllocation) {
   // Allocate a fresh slab from the handle table

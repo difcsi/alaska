@@ -19,7 +19,11 @@
 #include <alaska/util/utils.h>
 #include <alaska/util/lphash_set.h>
 #include <alaska/heaps/HugeAllocator.hpp>
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+#include <alaska/handles/gc_bitmaps.hpp>
+#endif
 
+#include <errno.h>
 #include <execinfo.h>
 #include <dlfcn.h>
 
@@ -29,8 +33,32 @@
 extern "C" void __libc_free(void *ptr);
 extern "C" void *__libc_realloc(void *ptr, size_t size);
 
+// The refcount runtime is in rt/refcount.cpp, only in libalaska -- the reverse of
+// the core->rt dependency -- so these are weak and every call is address-guarded.
+#if ALASKA_ENABLE_REFCOUNT
+// Drop the references an object held, on free. A no-op if ALASKA_NO_FREE_DEC is set.
+extern "C" void alaska_hfree_dec_children(void *handle) __attribute__((weak));
+// The decrement barrier: drain_deferred replays the decs recorded at enqueue.
+extern "C" void alaska_dec_refcount(void *handle) __attribute__((weak));
+#endif
+
+#if ALASKA_ENABLE_DEFER_RC
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 
 namespace alaska {
+
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+  // Drop a freed handle from the zero-refcount nullcount set (rt/refcount.cpp's
+  // alaska_nullcount_forget, done here: the set is in the core). Gated on the hint.
+  static inline void nullcount_forget(alaska::Mapping *m) {
+    if (!m->is_on_nullcount()) return;
+    alaska::gc::nullcount_bm_clear(m);
+    m->set_on_nullcount(false);
+  }
+#endif
 
   // A foreign pointer comes from glibc's malloc, not from Alaska: for example
   // the result of vasprintf, or of memalign in the LD_PRELOAD mode.
@@ -48,6 +76,32 @@ namespace alaska {
     return fn(ptr);
   }
 
+#if ALASKA_ENABLE_DEFER_RC
+  // Entries in each thread's increment log: ALASKA_INC_LOG_CAP, read once at load
+  // (before alaska_init makes the main thread's cache). 4M entries, 32 MiB of
+  // address space per thread, touched only as far as a barrier period fills it.
+  static size_t inc_log_entries = 1UL << 22;
+  __attribute__((constructor(101))) static void read_inc_log_cap(void) {
+    const char *e = getenv("ALASKA_INC_LOG_CAP");
+    long v = e != nullptr ? atol(e) : 0;
+    if (v > 0) inc_log_entries = (size_t)v;
+  }
+#endif
+
+#if ALASKA_ENABLE_REUSE_CACHE
+  // ALASKA_NO_REUSE_CACHE, read once at load: free every handle at once, keep none
+  // for reuse (a diagnostic).
+  static bool reuse_cache_on = true;
+  // Priority 101, as its siblings: before alaska_init (102) allocates.
+  __attribute__((constructor(101))) static void read_reuse_cache_switch(void) {
+    if (getenv("ALASKA_NO_REUSE_CACHE") == nullptr) return;
+    reuse_cache_on = false;
+    fprintf(stderr,
+        "alaska: ALASKA_NO_REUSE_CACHE is set: freed handles are never kept for reuse (a "
+        "diagnostic); unset it to reuse them\n");
+  }
+#endif
+
   ThreadCache::ThreadCache(int id, alaska::Runtime &rt)
       : id(id)
       , runtime(rt) {
@@ -56,9 +110,22 @@ namespace alaska {
       bins[i].rest = LIST_HEAD_INIT(bins[i].rest);
     }
     this->current_slab = runtime.handle_table.fresh_slab();
+#if ALASKA_ENABLE_DEFER_RC
+    // Unmapped, the log stays at capacity 0: every increment is eager (and says so).
+    void *log = mmap(NULL, inc_log_entries * sizeof(alaska::Mapping *), PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (log != MAP_FAILED) {
+      inc_log = (alaska::Mapping **)log;
+      inc_log_cap = inc_log_entries;
+    }
+#endif
   }
 
   ThreadCache::~ThreadCache() {
+#if ALASKA_ENABLE_DEFER_RC
+    // del_threadcache drained it.
+    if (inc_log != nullptr) munmap(inc_log, inc_log_cap * sizeof(alaska::Mapping *));
+#endif
     for (size_class_t i = 0; i < alaska::num_size_classes; i++) {
       if (bins[i].active) {
         list_del_init(&bins[i].active->tc_list);
@@ -169,6 +236,16 @@ namespace alaska {
 
   __attribute__((noinline)) alaska::ObjectHeader *ThreadCache::allocate_object_generic(
       size_t size, alaska::Mapping &m) {
+    auto *header = allocate_object_unmapped(size, m);
+    if (unlikely(header == nullptr)) return NULL;
+
+    m.set_pointer(header->data());
+
+    return header;
+  }
+
+
+  alaska::ObjectHeader *ThreadCache::allocate_object_unmapped(size_t size, alaska::Mapping &m) {
     int cls = alaska::size_to_class(size);
     if (cls == 0) return NULL;
 
@@ -186,8 +263,6 @@ namespace alaska {
       return NULL;
     }
 
-    m.set_pointer(ptr);
-
     return alaska::ObjectHeader::from(ptr);
   }
 
@@ -204,7 +279,10 @@ namespace alaska {
     // Now, if we are being called here, it means either we are
     // allocating a large object (size>1024) or one of the following
     // checks failed in ::halloc.
-    if (unlikely(size == 0)) return NULL;
+    // A request for no bytes gets an object, as from glibc's malloc: a real
+    // handle, distinct from every other. (Class 0 never has a page, so size 0
+    // always lands here.)
+    if (unlikely(size == 0)) size = 1;
     void *result = nullptr;
 
     maybe_collect(size);
@@ -244,13 +322,33 @@ namespace alaska {
 
 
 
+  // A size the insert reserve would wrap: too big, not the wrapped small one.
+  static inline bool reserve_wraps(size_t size) {
+    return alaska::insert_reserve && size > SIZE_MAX - alaska::insert_reserve;
+  }
+
   LTO_INLINE void *ThreadCache::halloc(size_t size) {
     FTR_SCOPE("Halloc");
+    // Room for liballocs' insert at the end (0 unless the build reserves it).
+    if (unlikely(reserve_wraps(size))) {
+      errno = ENOMEM;
+      return NULL;
+    }
+    size += alaska::insert_reserve;
 
     if (unlikely(size >= alaska::max_large_size)) {
+#if ALASKA_ENABLE_EVENT_COUNTERS
+      if (size < 0x10000) alaska::events::mid_size_event();
+#endif
       return runtime.huge_allocator.alloc(size);
     }
 
+#if ALASKA_ENABLE_REUSE_CACHE
+    if (reuse_cache[alaska::size_to_class(size)].m != nullptr) {
+      void *h = reuse(alaska::size_to_class(size));
+      if (h != nullptr) return h;
+    }
+#endif
 
 
     // Allocate a mapping. This *must* succeed (it is an error to return null).
@@ -312,23 +410,82 @@ namespace alaska {
     if (unlikely(m == nullptr && !runtime.huge_allocator.owns(handle))) {
       return __libc_realloc(handle, new_size);
     }
+#ifdef ALASKA_SWAP_SUPPORT
     if (m != nullptr && m->is_swapped_out()) {
       auto *swap = runtime.get_swap_space();
       if (swap == nullptr || !swap->handle_fault(m, this)) return nullptr;
     }
+#endif
 
-    auto original_size = this->get_size(handle);
+    // As alaska::hrealloc: realloc(handle, 0) is free(handle).
+    if (unlikely(new_size == 0)) {
+      this->hfree(handle);
+      return nullptr;
+    }
+
+    if (unlikely(reserve_wraps(new_size))) {
+      errno = ENOMEM;
+      return nullptr;
+    }
+    // liballocs' insert ends the object and is not the caller's: copy only what
+    // the caller could use, and size the new object for the insert too.
+    auto original_size = this->get_size(handle) - alaska::insert_reserve;
+    size_t new_slot = new_size + alaska::insert_reserve;
     // alaska::printf("ThreadCache::hrealloc: handle=%p, sz %zu -> %zu (%d -> %d)\n", handle,
     //                original_size, new_size, alaska::size_to_class(original_size),
     //                alaska::size_to_class(new_size));
 
-    void *new_handle = this->halloc(new_size);
-
     // We should copy the minimum of the two sizes between the allocations.
     size_t copy_size = original_size > new_size ? new_size : original_size;
 
-    handle_memcpy(new_handle, handle, copy_size);
+    // handle -> handle: the handle stays, and its mapping is re-pointed at a new
+    // object (refcount and pin bits survive set_pointer). Copy, re-point, then
+    // free the old object, so the mapping never names freed memory.
+    if (m != nullptr && !alaska::should_be_huge_object(new_slot)) {
+      // Still fits the object's size class: nothing to move.
+      if (alaska::class_to_size(alaska::size_to_class(new_slot)) ==
+          original_size + alaska::insert_reserve)
+        return handle;
 
+      void *old_data = m->get_pointer();
+      auto *header = this->allocate_object_unmapped(new_slot, *m);
+      if (unlikely(header == nullptr)) return nullptr;
+      memcpy(header->data(), old_data, copy_size);
+#if ALASKA_ENABLE_REFCOUNT
+      // dec-on-free scans the whole slot: no stale handle past the copy.
+      memset((char *)header->data() + copy_size, 0, header->object_size() - copy_size);
+#endif
+      // main-rc 7d0710b3: liballocs' insert goes to the end of the new object,
+      // where liballocs reads it, not to new_size.
+      if (alaska::insert_reserve)
+        memcpy((char *)header->data() + header->object_size() - alaska::insert_reserve,
+               (char *)old_data + original_size, alaska::insert_reserve);
+      m->set_pointer(header->data());
+      this->free_object(*m, old_data);
+      return handle;
+    }
+
+    // handle -> huge, huge -> huge, huge -> handle: a new value, and the old one
+    // is freed (a handle through hfree, so it is released as any other).
+    void *new_handle = this->halloc(new_size);
+    if (unlikely(new_handle == nullptr)) return nullptr;
+
+    handle_memcpy(new_handle, handle, copy_size);
+#if ALASKA_ENABLE_REFCOUNT
+    // Only a handle object needs it: raw memory is handed out zero.
+    if (auto *nm = alaska::Mapping::from_handle_safe(new_handle))
+      memset((char *)nm->get_pointer() + copy_size, 0, this->get_size(new_handle) - copy_size);
+#endif
+
+#if ALASKA_ENABLE_REFCOUNT
+    // dev-rc: the old handle's slot waits for the next drain: a parent queued for
+    // deferred dec-on-free may have recorded it, and that dec must not land on the
+    // slot handed out again. Its children moved to the new value, so none recorded.
+    if (m != nullptr) {
+      this->defer_free_moved(handle);
+      return new_handle;
+    }
+#endif
     this->hfree(handle);
 
     return new_handle;
@@ -336,7 +493,23 @@ namespace alaska {
 
 
 
-  LTO_INLINE void ThreadCache::hfree(void *handle) {
+  LTO_INLINE void ThreadCache::free_object(alaska::Mapping &m, void *ptr) {
+    auto *heap_page = FTR_EXPR("GetPage", alaska::Heap::get_page(ptr));
+    bool heap_owned = FTR_EXPR("ChkOwner", heap_page->is_owned_by(this));
+
+    // Now the slow path.
+    if (likely(heap_owned)) {
+      FTR_SCOPE("LocalFree");
+      heap_page->release_local(m, ptr);
+    } else {
+      FTR_SCOPE("RemoteFree");
+      heap_page->release_remote(m, ptr);
+    }
+  }
+
+
+
+  LTO_INLINE void ThreadCache::hfree(void *handle, bool allow_reuse) {
     FTR_SCOPE("hfree");
     alaska::Mapping *m = FTR_EXPR("GetMapping", alaska::Mapping::from_handle_safe(handle));
 
@@ -353,6 +526,32 @@ namespace alaska {
     }
 
     auto *handle_slab = FTR_EXPR("GetSlab", this->runtime.handle_table.get_slab(m));
+#if ALASKA_ENABLE_REFCOUNT
+    // Said once, to stderr through write(2) (a barrier's drain may free with the
+    // world stopped): a count over 1 at a free is legitimate (words the passes do
+    // not count, a count that wrapped), and every one of them flooded stdout.
+    if (unlikely(m->get_refcount() > 1)) {
+      static int said = 0;
+      if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) {
+        char msg[160];
+        int n = snprintf(msg, sizeof(msg),
+            "alaska: handle %p was freed with refcount %lu (> 1): a reference may outlive "
+            "it; said once\n",
+            handle, (unsigned long)m->get_refcount());
+        if (n > 0) (void)!write(STDERR_FILENO, msg, n);
+      }
+    }
+#endif
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    // Drop this handle from the cycle collector before its slot can be recycled,
+    // so a later collection never traces a stale/reused mapping.
+    this->runtime.cycle_collector.forget(m);
+    // Likewise drop it from the zero-refcount nullcount set: a reused slot must not
+    // inherit a stale "on nullcount" entry and be wrongly reclaimed. Gated on the
+    // per-Mapping hint.
+    nullcount_forget(m);
+#endif
+#ifdef ALASKA_SWAP_SUPPORT
     if (unlikely(m->is_swapped_out())) {
       auto *swap = runtime.get_swap_space();
       if (swap != nullptr) {
@@ -362,28 +561,297 @@ namespace alaska {
       handle_slab->free(m);
       return;
     }
+#endif
+
+#if ALASKA_ENABLE_REUSE_CACHE
+    if (allow_reuse && stash(m, m->get_pointer())) return;
+#else
+    (void)allow_reuse;
+#endif
 
     // --- Free the data allocation --- //
-    void *ptr = m->get_pointer();
-    // auto *header = alaska::ObjectHeader::from(ptr);
-    auto *heap_page = FTR_EXPR("GetPage", alaska::Heap::get_page(ptr));
-    bool heap_owned = FTR_EXPR("ChkOwner", heap_page->is_owned_by(this));
+    this->free_object(*m, m->get_pointer());
 
-    // Now the slow path.
-    if (likely(heap_owned)) {
-      FTR_SCOPE("LocalFree");
-      heap_page->release_local(*m, ptr);
-    } else {
-      FTR_SCOPE("RemoteFree");
-      heap_page->release_remote(*m, ptr);
-    }
-
-    // Return the handle to the slab using thread-safe atomic operations.
-    // This works correctly even if freed from a different thread than allocation.
+    // Return the handle to the slab. Only the thread allocating from a slab pops
+    // its local list, non-atomically: any other thread (another mutator, or the
+    // barrier freeing for a stopped one) pushes to the remote list.
     FTR_SCOPE("HandleSlabFree");
-    handle_slab->free(m);
+    if (likely(handle_slab == this->current_slab)) {
+      handle_slab->free(m);
+    } else {
+      handle_slab->free_remote(m);
+    }
     return;
   }
+
+#if ALASKA_ENABLE_REUSE_CACHE
+  // Keep a handle hfree is freeing, if it is uniquely owned and its object is on
+  // its class's active page, and the class's entry is free. hfree has taken it out
+  // of the GC's sets already.
+  LTO_INLINE bool ThreadCache::stash(alaska::Mapping *m, void *ptr) {
+    if (!reuse_cache_on) return false;
+    if (m->get_refcount() > 1 || m->is_pinned() || m->is_on_nullcount()) return false;
+    int cls = alaska::size_to_class(alaska::ObjectHeader::from(ptr)->object_size());
+    alaska::SizedPage *page = bins[cls].active;
+    if (page == nullptr || (alaska::HeapPage *)page != alaska::Heap::get_page(ptr)) return false;
+    alaska::NoStopRegion ns;
+    if (reuse_cache[cls].m != nullptr) return false;
+    reuse_cache[cls] = ReuseEntry{m, ptr, page};
+    return true;
+  }
+
+  // Hand out the class's kept handle as a new one: refcount 0, no flags, on no GC
+  // set (a decrement may have put it on the zero-refcount set meanwhile). One that
+  // the active page has moved on from is freed instead. Null: nothing reused.
+  __attribute__((noinline)) void *ThreadCache::reuse(int cls) {
+    ReuseEntry e;
+    {
+      alaska::NoStopRegion ns;
+      e = reuse_cache[cls];
+      if (e.m == nullptr) return nullptr;  // a barrier freed it
+      reuse_cache[cls] = ReuseEntry{};
+      if (e.page == bins[cls].active) {
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+        nullcount_forget(e.m);
+#endif
+        e.m->reset();
+        e.m->set_pointer(e.ptr);
+        return e.m->to_handle(0);
+      }
+    }
+    this->hfree(e.m->to_handle(0), /*allow_reuse=*/false);
+    return nullptr;
+  }
+
+  void ThreadCache::flush_reuse_cache(ThreadCache &freer) {
+    for (size_class_t cls = 0; cls < alaska::num_size_classes; cls++) {
+      alaska::Mapping *m = reuse_cache[cls].m;
+      if (m == nullptr) continue;
+      reuse_cache[cls] = ReuseEntry{};
+      freer.hfree(m->to_handle(0), /*allow_reuse=*/false);
+    }
+  }
+#endif
+
+#if ALASKA_ENABLE_REFCOUNT
+  // Backpressure caps for deferred dec-on-free (see defer_free): how long freed
+  // memory and handle slots may sit undrained.
+  static constexpr size_t kDeferredMaxCount = 8192;
+  static constexpr size_t kDeferredMaxBytes = 8 * 1024 * 1024;  // 8 MiB queued objects
+
+  // Queue a program-freed handle: decide now, while the object is still coherent and
+  // no allocation has reused a just-freed sibling's slot, which of its words to
+  // decrement. A child freed earlier in this burst is still queued (its slot
+  // reserved), so it reads back live and is recorded; the whole queue drains at
+  // once, so a recorded child cannot be recycled before its dec is replayed.
+  //
+  // The handle leaves the GC's view now, as ThreadCache::hfree would take it out:
+  // otherwise a queued handle at refcount 0 lingers in the nullcount set and is
+  // reclaimed while it still sits in our queue -> double free.
+  void ThreadCache::defer_free(void *handle) {
+    ck::scoped_lock l(this->lock);
+    defer_free_locked(handle);
+  }
+
+  void ThreadCache::defer_free_locked(void *handle) {
+    alaska::Mapping *m = alaska::Mapping::from_handle_safe(handle);
+
+    // dev-rc: a raw object is never queued (it can be huge); its children are
+    // dropped and it is freed now.
+    if (unlikely(m == nullptr)) {
+#if ALASKA_ENABLE_DEFER_RC
+      // Our own logged increments first: a child counted only in the log would
+      // otherwise drop below its true count here.
+      drain_inc_locked();
+#endif
+      if (&alaska_hfree_dec_children) alaska_hfree_dec_children(handle);
+      this->hfree(handle);
+      return;
+    }
+    // Lenient skip for an already-freed handle. (Double free of a not-yet-drained
+    // handle is UB, as for malloc; this only catches the easy is_free() case.)
+    if (unlikely(m->is_free())) return;
+
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    this->runtime.cycle_collector.forget(m);
+    nullcount_forget(m);
+#endif
+
+    size_t size = this->get_size(handle);
+    void **words = (void **)m->get_pointer();
+    if (words != nullptr) {
+      size_t n = size / sizeof(void *);
+      for (size_t i = 0; i < n; i++) {
+        void *w = words[i];
+        if (w == nullptr) continue;
+        alaska::Mapping *cm = alaska::Mapping::from_handle_safe(w);
+        if (this->runtime.handle_table.is_live_handle(cm)) deferred_child_decs.push(w);
+      }
+    }
+
+    deferred_frees.push(handle);
+    deferred_bytes += size;
+    backpressure_locked();
+  }
+
+  // Backpressure: past either cap, drain this thread's whole queue now, after its
+  // logged increments, as the barrier does, but keep the slots for the barrier.
+  void ThreadCache::backpressure_locked(void) {
+    if ((size_t)deferred_frees.size() < kDeferredMaxCount && deferred_bytes < kDeferredMaxBytes)
+      return;
+#if ALASKA_ENABLE_DEFER_RC
+    drain_inc_locked();
+#endif
+    this->drain_deferred_early_locked();
+  }
+
+  // A handle whose value hrealloc moved into a new object: queued like a free, so
+  // its slot is not handed out before the queue drains, but with no child
+  // decrements recorded, as the new object holds those children now.
+  void ThreadCache::defer_free_moved(void *handle) {
+    ck::scoped_lock l(this->lock);
+    alaska::Mapping *m = alaska::Mapping::from_handle(handle);
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    this->runtime.cycle_collector.forget(m);
+    nullcount_forget(m);
+#endif
+    deferred_frees.push(handle);
+    deferred_bytes += this->get_size(handle);
+    backpressure_locked();
+  }
+
+  // Replay the child decrements recorded at enqueue, then free every queued handle.
+  // Decrement BEFORE freeing: a recorded child may itself be queued, and recycling
+  // its slot first would make its dec a free-list-link CAS. Skips a handle already
+  // freed elsewhere.
+  void ThreadCache::drain_deferred(void) {
+    ck::scoped_lock l(this->lock);
+    drain_deferred_early_locked();
+  }
+
+  void ThreadCache::drain_deferred_locked(ThreadCache &freer) {
+    for (auto *c : deferred_child_decs) {
+      if (&alaska_dec_refcount) alaska_dec_refcount(c);
+    }
+    deferred_child_decs.clear_with_capacity();
+    for (auto *h : deferred_frees) {
+      alaska::Mapping *m = alaska::Mapping::from_handle_safe(h);
+      if (m != nullptr && m->is_free()) continue;
+      freer.hfree(h, /*allow_reuse=*/false);
+    }
+    deferred_frees.clear_with_capacity();
+    deferred_bytes = 0;
+    // Every queue drains in this barrier, and nothing allocates meanwhile: no
+    // recorded decrement outlives it.
+    for (auto *m : held_slots)
+      freer.free_slot(m);
+    held_slots.clear_with_capacity();
+  }
+
+  // Outside a barrier: another thread's queue may still hold a decrement recorded
+  // for a handle queued here (its parent freed there first). The object goes now;
+  // the slot is made not live at once, so that decrement, and any increment, lands
+  // nowhere, and goes on its free list only at the next barrier's drain.
+  void ThreadCache::drain_deferred_early_locked(void) {
+    for (auto *c : deferred_child_decs) {
+      if (&alaska_dec_refcount) alaska_dec_refcount(c);
+    }
+    deferred_child_decs.clear_with_capacity();
+    for (auto *h : deferred_frees) {
+      alaska::Mapping *m = alaska::Mapping::from_handle(h);
+      if (m->is_free()) continue;
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+      // As hfree: a decrement since the enqueue may have put it back on a set.
+      this->runtime.cycle_collector.forget(m);
+      nullcount_forget(m);
+#endif
+      void *ptr = m->get_pointer();
+      m->set_next(nullptr);
+      this->free_object(*m, ptr);
+      held_slots.push(m);
+    }
+    deferred_frees.clear_with_capacity();
+    deferred_bytes = 0;
+    // No barrier has come for a long while (none runs: ALASKA_NO_BARRIER_THREAD,
+    // or each fails, as while a thread blocks SIGUSR2): the slots pile up. Said once.
+    static constexpr size_t kHeldSlotsWarn = 1 << 20;
+    static int said = 0;
+    if ((size_t)held_slots.size() >= kHeldSlotsWarn &&
+        !__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+      fprintf(stderr,
+          "alaska: over %zu freed handle slots wait for a barrier to reuse them, and none has "
+          "run: they are memory the program cannot have back. Fix: let the barrier thread run "
+          "(unset ALASKA_NO_BARRIER_THREAD), or call alaska_refcount_reclaim(); if a thread "
+          "never stops for a barrier (it blocks SIGUSR2: see the \"did not stop for a "
+          "barrier\" warning, which names it), no barrier completes until it does\n",
+          kHeldSlotsWarn);
+  }
+
+  void ThreadCache::take_held_slots(ck::vec<alaska::Mapping *> &into) {
+    ck::scoped_lock l(this->lock);
+    for (auto *m : held_slots)
+      into.push(m);
+    held_slots.clear_with_capacity();
+  }
+
+  void ThreadCache::free_slot(alaska::Mapping *m) {
+    auto *slab = this->runtime.handle_table.get_slab(m);
+    if (slab == this->current_slab)
+      slab->free(m);
+    else
+      slab->free_remote(m);
+  }
+#endif
+
+#if ALASKA_ENABLE_DEFER_RC
+  void ThreadCache::drain_inc(void) {
+    ck::scoped_lock l(this->lock);
+    drain_inc_locked();
+  }
+
+  // Apply the log in order. An entry whose handle was freed since is skipped (not
+  // live); one whose slot was handed out again meanwhile gives the new handle the
+  // stale +1, a leak, never a wrong free. (No slot is handed out again within a
+  // barrier, nor, since drains outside one keep their slots, between two.)
+  // Decrements were not deferred, so one may have run before an increment it
+  // follows in eager order, and the GC's sets are put right here: an increment
+  // that brings a handle back to 0 (the decrement wrapped the count) puts it on
+  // the zero-refcount set, as that decrement would have; one that lifts it off 0
+  // takes it out and makes it a cycle candidate, as the decrement, landing above
+  // 0 in eager order, would have.
+  void ThreadCache::drain_inc_locked(void) {
+    size_t n = inc_log_head;
+    if (n == 0) return;
+#if ALASKA_ENABLE_EVENT_COUNTERS
+    alaska::events::rc_observe_hwm(n);
+#endif
+    auto &ht = this->runtime.handle_table;
+    for (size_t i = 0; i < n; i++) {
+      alaska::Mapping *m = inc_log[i];
+#if ALASKA_ENABLE_CACHE_PROBE
+      alaska::events::probe_mapping_line((uintptr_t)m);
+#endif
+      if (!ht.is_live_handle(m)) continue;
+      int c = m->add_refcount(1);
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+      if (c == 0) {
+        alaska::gc::nullcount_bm_set(m);
+        m->set_on_nullcount(true);
+      } else if (m->is_on_nullcount()) {
+        nullcount_forget(m);
+        this->runtime.cycle_collector.register_candidate(m);
+      }
+#else
+      (void)c;
+#endif
+#if ALASKA_ENABLE_EVENT_COUNTERS
+      alaska::events::inc_refcount_event_n(1);
+      alaska::events::rc_applied_event(1);
+#endif
+    }
+    inc_log_head = 0;
+  }
+#endif
 
   // #define STUB_ALLOCATES_HANDLES
 
@@ -470,7 +938,14 @@ namespace alaska {
 
   void *ThreadCache::halloc_aligned(size_t align, size_t size) {
     if (align <= min_object_align) return this->halloc(size);
-    return runtime.huge_allocator.alloc_aligned(size, align);
+    if (unlikely(reserve_wraps(size))) {
+      errno = ENOMEM;
+      return nullptr;
+    }
+#if ALASKA_ENABLE_EVENT_COUNTERS
+    if (size >= alaska::max_large_size && size < 0x10000) alaska::events::mid_size_event();
+#endif
+    return runtime.huge_allocator.alloc_aligned(size + alaska::insert_reserve, align);
   }
 
   void *ThreadCache::malloc_aligned(size_t align, size_t size) {
@@ -535,9 +1010,11 @@ namespace alaska {
     alaska::Mapping *m = alaska::Mapping::from_handle_safe(handle);
 
     if (m) {
+#ifdef ALASKA_SWAP_SUPPORT
       if (m->is_swapped_out()) {
         return m->swapped_object_size();
       }
+#endif
       void *ptr = m->get_pointer();
       auto header = alaska::ObjectHeader::from(ptr);
       return header->object_size();
@@ -638,6 +1115,11 @@ namespace alaska {
     if (tc && Runtime::get_ptr() != nullptr) {
       Runtime::get().del_threadcache(tc);
     }
+    // A key destructor that runs after this one on the thread (a key made later)
+    // and allocates, frees or counts gets a fresh cache, which re-arms the key,
+    // not the deleted one. Not before the delete: its drain may want the cache.
+    g_tc = nullptr;
+    g_current = current_bootstrap;
   }
 
   static void tc_key_init() { pthread_key_create(&tc_cleanup_key, tc_thread_exit); }
@@ -661,6 +1143,10 @@ namespace alaska {
     return current_fast();
   }
 
+  // fork(): a thread making its cache holds init_mutex, before tcs_lock.
+  void thread_cache_fork_lock(void) { pthread_mutex_lock(&init_mutex); }
+  void thread_cache_fork_unlock(void) { pthread_mutex_unlock(&init_mutex); }
+
   ThreadCache *ThreadCache::current() noexcept {
     if (unlikely(g_tc == nullptr)) {
       return current_bootstrap();
@@ -675,13 +1161,25 @@ namespace alaska {
 
   void *halloc(size_t size) noexcept {
     void *handle = ThreadCache::current()->halloc(size);
+#if ALASKA_ENABLE_EVENT_COUNTERS
+    if (handle != nullptr) alaska::events::halloc_event();
+#endif
     return handle;
   }
 
   void *hcalloc(size_t nmemb, size_t size) noexcept {
-    void *handle = ThreadCache::current()->halloc(nmemb * size);
+    size_t bytes;
+    // nmemb * size must not wrap into a small object, as calloc would not.
+    if (__builtin_mul_overflow(nmemb, size, &bytes)) {
+      errno = ENOMEM;
+      return nullptr;
+    }
+    void *handle = ThreadCache::current()->halloc(bytes);
     if (handle != nullptr) {
-      memset(alaska::Mapping::translate(handle), 0, nmemb * size);
+      memset(alaska::Mapping::translate(handle), 0, bytes);
+#if ALASKA_ENABLE_EVENT_COUNTERS
+      alaska::events::halloc_event();
+#endif
     }
     return handle;
   }
@@ -697,6 +1195,9 @@ namespace alaska {
 
   void hfree(void *handle) noexcept {
     if (handle == nullptr) return;
+#if ALASKA_ENABLE_EVENT_COUNTERS
+    alaska::events::hfree_event();
+#endif
     g_current()->hfree(handle);
   }
 

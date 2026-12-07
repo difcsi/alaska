@@ -28,6 +28,7 @@ namespace alaska {
   static Runtime *g_runtime = nullptr;
   static volatile bool runtime_initialized = false;
 
+#ifdef ALASKA_SWAP_SUPPORT
   static ck::box<alaska::disk::BufferPool> make_swap_pool(const alaska::Configuration &config) {
     size_t pool_mb = config.swap_buffer_pool_mb;
     if (const char *env = getenv("ALASKA_SWAP_BUFFER_POOL_MB")) {
@@ -51,12 +52,17 @@ namespace alaska {
     return ck::box<alaska::disk::BufferPool>(new alaska::disk::BufferPool(
         ck::box<alaska::disk::Disk>(new alaska::disk::FileDisk(path)), pool_mb));
   }
+#endif
 
 
   Runtime::Runtime(alaska::Configuration config)
       : config(config)
       , handle_table(config)
-      , heap(config) {
+      , heap(config)
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+      , cycle_collector(*this)
+#endif
+  {
     if (g_runtime != nullptr) {
       log_error("Cannot create a new Alaska Runtime, one already exists at %p", g_runtime);
       abort();
@@ -74,8 +80,10 @@ namespace alaska {
 
   Runtime::~Runtime() {
     log_debug("Destroying Alaska Runtime");
+#ifdef ALASKA_SWAP_SUPPORT
     delete swap_space;
     delete swap_pool;
+#endif
     // Unset the global instance so anoruntime can be allocated
     atomic_set(g_runtime, nullptr);
   }
@@ -93,6 +101,7 @@ namespace alaska {
     return this->handle_table.valid_handle(m);
   }
 
+#ifdef ALASKA_SWAP_SUPPORT
   alaska::disk::SwapSpace *Runtime::get_swap_space(void) {
     if (!config.swap_enabled) return nullptr;
     if (swap_space != nullptr) return swap_space;
@@ -104,6 +113,7 @@ namespace alaska {
     swap_space = new alaska::disk::SwapSpace(*this, *swap_pool);
     return swap_space;
   }
+#endif
 
   ThreadCache *Runtime::new_threadcache(void) {
     auto tc = new ThreadCache(next_thread_cache_id++, *this);
@@ -115,11 +125,51 @@ namespace alaska {
 
   void Runtime::del_threadcache(ThreadCache *tc) {
     tcs_lock.lock();
+#if ALASKA_ENABLE_REFCOUNT
+    // A dying thread never drains its deferred frees again: do it now, or they leak.
+    // Its logged increments go first, as at a barrier.
+#if ALASKA_ENABLE_DEFER_RC
+    tc->drain_inc();
+#endif
+    tc->drain_deferred();
+    tc->take_held_slots(orphan_slots);
+#endif
+#if ALASKA_ENABLE_REUSE_CACHE
+    tc->flush_reuse_cache(*tc);
+#endif
     tcs.remove(tc);
     delete tc;
     tcs_lock.unlock();
   }
 
+
+  extern "C" void alaska_internal_fork_lock(void);
+  extern "C" void alaska_internal_fork_unlock(void);
+
+  // In the order code nests them: a thread cache's drain reaches the table and
+  // the heap, the heap makes pages from the persistent arena, and the internal
+  // allocator, which every structure grows into, takes no other lock.
+  void Runtime::fork_lock_allocators(void) {
+    handle_table.fork_lock();
+    heap.fork_lock();
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    cycle_collector.fork_lock();
+#endif
+    huge_allocator.fork_lock();
+    persistent_allocation_fork_lock();
+    alaska_internal_fork_lock();
+  }
+
+  void Runtime::fork_unlock_allocators(void) {
+    alaska_internal_fork_unlock();
+    persistent_allocation_fork_unlock();
+    huge_allocator.fork_unlock();
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    cycle_collector.fork_unlock();
+#endif
+    heap.fork_unlock();
+    handle_table.fork_unlock();
+  }
 
   void Runtime::lock_all_thread_caches(void) {
     tcs_lock.lock();
@@ -144,6 +194,7 @@ namespace alaska {
 
 
 
+#ifdef ALASKA_SWAP_SUPPORT
   ALASKA_EXPORT void *do_handle_fault_and_translate(uint64_t handle) {
     auto &rt = alaska::Runtime::get();
     rt.handle_fault(handle);
@@ -182,6 +233,7 @@ namespace alaska {
 
     return 0;
   }
+#endif
 
 
   bool is_initialized(void) { return atomic_get(runtime_initialized); }
@@ -410,21 +462,23 @@ extern "C" ALASKA_EXPORT AlaskaCtlResult __alaska_ctl(AlaskaCtlOperation op, uin
   auto &rt = alaska::Runtime::get();
 
   switch (op) {
+#ifdef ALASKA_SWAP_SUPPORT
     case ALASKA_CTL_MARK_FOR_FAULT: {
       auto m = CTRL_CHECK_HANDLE(arg);
       printf("Marking %p for fault\n", (void *)arg);
       m->set_fault_pending(true);
       return ALASKA_SUCCESS;
     }
+#endif
 
     case ALASKA_CTL_RUN_BARRIER: {
       auto cfg = (struct alaska_barrier_config *)arg;
       if (!cfg->callback) return ALASKA_INVALID;
 
-      rt.with_barrier([cfg]() {
+      bool ran = rt.with_barrier([cfg]() {
         cfg->callback(cfg->user);
       });
-      return ALASKA_SUCCESS;
+      return ran ? ALASKA_SUCCESS : ALASKA_DECLINED;
     }
 
     case ALASKA_CTL_COMPRESS_TEST: {

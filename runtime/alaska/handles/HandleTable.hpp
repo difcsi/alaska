@@ -39,13 +39,27 @@ namespace alaska {
 
 
 
+  // A free mapping links to the next one through its own word: set_next sets the
+  // invl bit, so is_free() holds for every mapping on a slab's free list.
+  struct MappingFreeListBlock {
+    alaska::Mapping m;
+
+    inline void setNext(MappingFreeListBlock *n) { m.set_next((alaska::Mapping *)n); }
+    inline MappingFreeListBlock *getNext(void) { return (MappingFreeListBlock *)m.get_next(); }
+
+    inline void markFreed(void) {}
+    inline void markAllocated(void) {}
+  };
+
+
+
   // A handle slab is a slice of the handle table that is used to allocate
   // mappings. It is a fixed size, and no two threads will allocate from the
   // same slab at the same time.
   struct HandleSlab final : public alaska::OwnedBy<alaska::ThreadCache>,
                             public alaska::PersistentAllocation {
    private:
-    alaska::ShardedFreeList<DefaultFreeListBlock> free_list;  // A free list for tracking releases
+    alaska::ShardedFreeList<MappingFreeListBlock> free_list;  // A free list for tracking releases
     alaska::Mapping *start;
     alaska::Mapping *end;
     alaska::Mapping *next_free;  // Bump allocator.
@@ -70,11 +84,17 @@ namespace alaska {
     // Implemented at the bottom of this file...
     alaska::Mapping *alloc(void);  // Allocate a mapping from this slab
 
-    // Thread-safe free operation that can be called from any thread.
-    // Uses atomic operations to safely return a mapping to this slab.
+    // dev-rc: a free onto the local list, which is not atomic: only from the thread
+    // allocating from this slab (any other uses free_remote).
     __attribute__((always_inline)) inline void free(Mapping *m) {
       // TODO: local/free???
       free_list.free_local((void *)m);
+    }
+    // A free from a thread that does not allocate from this slab: the local list
+    // is its allocator's alone, so push to the remote list, which alloc_slow
+    // swaps in.
+    __attribute__((always_inline)) inline void free_remote(Mapping *m) {
+      free_list.free_remote((void *)m);
     }
 
     void mlock(void);  // `mlock` the memory behind this slab
@@ -92,7 +112,7 @@ namespace alaska {
       // callback. There is an edge case with the first entry in the
       // table, but that is easy enough to special case.
       for (alaska::Mapping *m = start; m < end; m++) {
-        if (not m->is_free()) fn(m);
+        if (allocated(m)) fn(m);
       }
     }
 
@@ -102,12 +122,9 @@ namespace alaska {
       return (m >= start && m < end);
     }
 
-    bool allocated(alaska::Mapping *m) const {
-      void *ptr = m->get_pointer();
-      if (contains((alaska::Mapping *)ptr)) {
-        return false;
-      }
-      return !m->is_free();
+    // A never-allocated mapping is all zero: not invl, but no pointer either.
+    static bool allocated(alaska::Mapping *m) {
+      return !m->is_free() && m->get_pointer() != nullptr;
     }
 
 
@@ -188,7 +205,41 @@ namespace alaska {
     auto slab_count() const { return m_slabs.size(); }
     auto capacity() const { return m_capacity; }
 
-    bool valid_handle(alaska::Mapping *m) const;
+    // Exported like Runtime::get: the store barriers reach it via is_live_handle.
+    ALASKA_EXPORT bool valid_handle(alaska::Mapping *m) const;
+
+    // valid_handle for a word from a conservative scan (dec-on-free, copy-inc,
+    // the store barriers): also rejects a free slot (invl, set_next sets it), a
+    // never-used one (no backing), and a mapping whose backing lies inside the
+    // table.
+    inline bool is_live_handle(alaska::Mapping *m) const {
+      if (m == nullptr) return false;
+      // Slot 0 of a slab holds its HandleSlab pointer (INT64_MIN decodes to slab 0's).
+      if (((uintptr_t)m & (slab_size - 1)) == 0) return false;
+      if (!valid_handle(m)) return false;
+      if (m->is_free()) return false;
+      uintptr_t backing = (uintptr_t)m->get_pointer();
+      if (backing == 0) return false;
+      uintptr_t base = (uintptr_t)m_table;
+      uintptr_t end = base + (uintptr_t)m_slabs.size() * slab_size;
+      if (backing >= base && backing < end) return false;
+      return true;
+    }
+
+    // A teardown snapshot of how many handles the table is holding: `total` live
+    // (allocated, not free) handles, and how many of those have a nonzero
+    // reference count. `nonzero_refcount` is always 0 when refcounting is
+    // compiled out (no handle carries a count then).
+    struct HandleCensus {
+      size_t total = 0;
+      size_t nonzero_refcount = 0;
+    };
+
+    // Walk every mapping slot in every slab under the table lock and tally the
+    // census above. Used by the measurement build's exit-time dump to report how
+    // many handles still existed -- and how many still had references -- at
+    // teardown (a refcount-leak / never-freed-handle indicator).
+    HandleCensus census_handles();
 
 
 
@@ -201,9 +252,8 @@ namespace alaska {
       return slab;
     }
 
-    // Free/release *some* mapping using thread-safe atomic operations.
-    // The owner parameter is now ignored; the slab uses atomic free operations
-    // that work safely from any thread.
+    // Release a mapping to its slab's local list (HandleSlab::free): only from the
+    // thread allocating from that slab. The owner parameter is ignored.
     inline void put(alaska::Mapping *m,
                     alaska::ThreadCache *owner = (alaska::ThreadCache *)0x1000UL) {
       alaska::HandleSlab *slab = get_slab(m);
@@ -226,6 +276,10 @@ namespace alaska {
       for (auto *slab : m_slabs)
         slab->for_each(fn);
     }
+
+    // fork(): held across it, so the child finds the table whole.
+    void fork_lock(void) { lock.lock(); }
+    void fork_unlock(void) { lock.unlock(); }
 
    protected:
     friend HandleSlab;

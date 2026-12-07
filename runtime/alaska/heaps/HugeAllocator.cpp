@@ -10,10 +10,16 @@
  */
 
 #include <alaska/heaps/HugeAllocator.hpp>
+#include <alaska/util/NoStop.hpp>
 #include <sys/mman.h>
 #include <string.h>
+#include <errno.h>
 
 namespace alaska {
+
+  // Code in the stop-the-world reaches `lock` (dec-on-free asks owns(), the GC
+  // frees raw children, liballocs' lookups find_containing): every hold of it is
+  // a no-stop region, so the barrier never stops a thread holding it.
 
   static size_t align_up(size_t val, size_t align) {
     return (val + align - 1) & ~(align - 1);
@@ -62,7 +68,10 @@ namespace alaska {
   void *HugeAllocator::alloc_aligned(size_t size, size_t align) {
     if (size == 0) return nullptr;
     // Stop align_up from wrapping around to a small size.
-    if (size > SIZE_MAX / 2 || align > SIZE_MAX / 4) return nullptr;
+    if (size > SIZE_MAX / 2 || align > SIZE_MAX / 4) {
+      errno = ENOMEM;
+      return nullptr;
+    }
     if (align < sizeof(HugeHeader)) align = sizeof(HugeHeader);
 
     // Runs and mappings start on a page, so the data can only start on a larger
@@ -92,7 +101,8 @@ namespace alaska {
     header->data_offset = data_offset;
 
     if (direct) {
-      lock.lock();
+      alaska::NoStopRegion ns;
+      ns.acquire(lock);
       direct_maps.add((uintptr_t)ptr);
       lock.unlock();
     }
@@ -109,10 +119,14 @@ namespace alaska {
     }
 
     // Only read the header after the ownership check: a foreign pointer has none.
-    lock.lock();
-    bool found = direct_maps.contains((uintptr_t)ptr);
-    if (found) direct_maps.remove((uintptr_t)ptr);
-    lock.unlock();
+    bool found;
+    {
+      alaska::NoStopRegion ns;
+      ns.acquire(lock);
+      found = direct_maps.contains((uintptr_t)ptr);
+      if (found) direct_maps.remove((uintptr_t)ptr);
+      lock.unlock();
+    }
 
     if (!found) return false;
     auto *header = (HugeHeader *)((char *)ptr - sizeof(HugeHeader));
@@ -136,10 +150,71 @@ namespace alaska {
     if (ptr == nullptr) return false;
     if (in_region(ptr)) return true;
 
-    lock.lock();
+    alaska::NoStopRegion ns;
+    ns.acquire(lock);
     bool found = direct_maps.contains((uintptr_t)ptr);
     lock.unlock();
     return found;
+  }
+
+  void *HugeAllocator::object_base(void *interior) {
+    return find_containing(interior, nullptr, nullptr);
+  }
+
+  bool HugeAllocator::extent_of(void *interior, void **out_base, size_t *out_size) {
+    return find_containing(interior, out_base, out_size) != nullptr;
+  }
+
+  // A page run is found from its start page, the only one with a run length; its
+  // header is where data_offset says, and data_offset is 16 or the alignment, a
+  // power of two up to a page. The bytes below the header are never written (the
+  // run is fresh or MADV_DONTNEED'd), so the smallest offset whose header names
+  // itself and the run's size is the one. A direct mapping is found by a walk of
+  // direct_maps.
+  void *HugeAllocator::find_containing(void *interior, void **out_base, size_t *out_size) {
+    auto addr = (uintptr_t)interior;
+    if (interior == nullptr) return nullptr;
+    char *run = nullptr;
+    size_t total = 0;
+    uintptr_t ptr = 0;
+
+    alaska::NoStopRegion ns;
+    ns.acquire(lock);
+    if (in_region(interior)) {
+      size_t idx = (addr - (uintptr_t)region_base) / PAGE_SIZE;
+      if ((alloc_bitmap[idx / 64] >> (idx % 64)) & 1) {
+        size_t start = idx;
+        while (run_lengths[start] == 0 && start > 0)
+          start--;
+        if (start + run_lengths[start] > idx) {
+          run = (char *)region_base + start * PAGE_SIZE;
+          total = run_lengths[start] * PAGE_SIZE;
+          for (size_t off = sizeof(HugeHeader); off <= PAGE_SIZE; off <<= 1) {
+            auto *h = (HugeHeader *)(run + off - sizeof(HugeHeader));
+            if (h->data_offset == off && h->total_size == total) {
+              ptr = (uintptr_t)run + off;
+              break;
+            }
+          }
+        }
+      }
+    } else {
+      for (uintptr_t p : direct_maps) {
+        auto *h = (HugeHeader *)(p - sizeof(HugeHeader));
+        if (addr >= p && addr < p - h->data_offset + h->total_size) {
+          run = (char *)(p - h->data_offset);
+          total = h->total_size;
+          ptr = p;
+          break;
+        }
+      }
+    }
+    lock.unlock();
+
+    if (ptr == 0 || addr < ptr || addr >= (uintptr_t)run + total) return nullptr;
+    if (out_base) *out_base = run;
+    if (out_size) *out_size = total;
+    return (void *)ptr;
   }
 
   // --- Page-run allocator ---
@@ -162,7 +237,8 @@ namespace alaska {
   void *HugeAllocator::alloc_page_run(size_t total) {
     size_t pages_needed = total / PAGE_SIZE;
 
-    lock.lock();
+    alaska::NoStopRegion ns;
+    ns.acquire(lock);
 
     size_t start = search_hint;
     size_t run = 0;
@@ -217,14 +293,18 @@ namespace alaska {
     return nullptr;
   }
 
-  // Clear the bitmap bits for this run and release the physical pages back to the OS.
+  // Release the physical pages back to the OS, then clear the bitmap bits for this run.
   // The virtual mapping remains so the pages can be reused without another mmap.
   void HugeAllocator::free_page_run(void *ptr, size_t total) {
     size_t offset = (char *)ptr - (char *)region_base;
     size_t start_page = offset / PAGE_SIZE;
     size_t pages = total / PAGE_SIZE;
 
-    lock.lock();
+    // Zero the run while it is still marked in use: it must not be allocatable before.
+    madvise(ptr, total, MADV_DONTNEED);
+
+    alaska::NoStopRegion ns;
+    ns.acquire(lock);
 
     for (size_t i = start_page; i < start_page + pages; i++) {
       bitmap_clear(alloc_bitmap, i);
@@ -237,8 +317,6 @@ namespace alaska {
     }
 
     lock.unlock();
-
-    madvise(ptr, total, MADV_DONTNEED);
   }
 
   // --- Direct mmap ---

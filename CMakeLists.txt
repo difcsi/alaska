@@ -48,9 +48,72 @@ alaska_switch(ALASKA_FAULT_LOG         OFF)
 # CSR 0xc4, 1 = control store and fence, 2 = control store only, 3 = none.
 alaska_option(ALASKA_YUKON_INVAL 0)
 
-alaska_option(ALASKA_SIZE_BITS 32)
+# The runtime services are independently gated so the presets can build any
+# combination (see CMakePresets.json). A preset's cacheVariables land in the
+# cache before these run, so alaska_switch picks them up and emits the -D.
+#
+#   ALASKA_ENABLE_REFCOUNT          reference counting: inc/dec passes, refcount
+#                                   storage, nullcount map, stackscan reclamation.
+#   ALASKA_ENABLE_CYCLE_COLLECTION  Bacon & Rajan cycle collector. Needs REFCOUNT.
+#   ALASKA_ENABLE_ANCHORAGE         heap defragmentation (in-barrier compaction).
+#   ALASKA_ENABLE_EVENT_COUNTERS    measurement-only event tallies (ALASKA_MEASURE=1).
+#   ALASKA_ENABLE_CACHE_PROBE       simulated-cache probe on the refcount hot path
+#                                   (ALASKA_PROBE=1); characterization builds only.
+#   ALASKA_ENABLE_DEFER_RC          deferred (Levanoni-Petrank) increments, applied
+#                                   in a batch at the barrier. Needs REFCOUNT.
+#   ALASKA_ENABLE_REUSE_CACHE       Perceus-style reuse of freed handles. Needs REFCOUNT;
+#                                   on with it by default, as on main-rc.
+alaska_switch(ALASKA_ENABLE_REFCOUNT         ON)
+alaska_switch(ALASKA_ENABLE_CYCLE_COLLECTION ON)
+alaska_switch(ALASKA_ENABLE_ANCHORAGE        ON)
+alaska_switch(ALASKA_ENABLE_EVENT_COUNTERS   OFF)
+alaska_switch(ALASKA_ENABLE_CACHE_PROBE      OFF)
+alaska_switch(ALASKA_ENABLE_DEFER_RC         OFF)
+alaska_switch(ALASKA_ENABLE_REUSE_CACHE      ${ALASKA_ENABLE_REFCOUNT})
+
+if(ALASKA_ENABLE_CYCLE_COLLECTION AND NOT ALASKA_ENABLE_REFCOUNT)
+  message(FATAL_ERROR "ALASKA_ENABLE_CYCLE_COLLECTION requires ALASKA_ENABLE_REFCOUNT")
+endif()
+if(ALASKA_ENABLE_DEFER_RC AND NOT ALASKA_ENABLE_REFCOUNT)
+  message(FATAL_ERROR "ALASKA_ENABLE_DEFER_RC requires ALASKA_ENABLE_REFCOUNT")
+endif()
+if(ALASKA_ENABLE_REUSE_CACHE AND NOT ALASKA_ENABLE_REFCOUNT)
+  message(FATAL_ERROR "ALASKA_ENABLE_REUSE_CACHE requires ALASKA_ENABLE_REFCOUNT")
+endif()
+
+# A service config (configs/config.<service>.cmake, picked by the preset via
+# -DALASKA_CONFIG=...) may override ALASKA_SIZE_BITS, so its -D is emitted once,
+# after the config.
+alaska_option_nodef(ALASKA_SIZE_BITS 32)
 alaska_option(CMAKE_BUILD_TYPE Release)
 alaska_option_nodef(ALASKA_ENABLE_COMPONENTS "compiler;compiler-rts")
+
+if(ALASKA_CONFIG)
+  if(NOT EXISTS "${ALASKA_CONFIG}")
+    message(FATAL_ERROR "ALASKA_CONFIG does not exist: ${ALASKA_CONFIG}")
+  endif()
+  message(STATUS "${Purple}CONFIG${ColorReset} ${Green}${ALASKA_CONFIG}${ColorReset}")
+  include("${ALASKA_CONFIG}")
+endif()
+add_compile_definitions(ALASKA_SIZE_BITS=${ALASKA_SIZE_BITS})
+
+# Bytes reserved at the end of every object alaska_halloc makes, for liballocs'
+# trailing `struct insert` (the per-object lifetime-policy mask). A build for
+# liballocs sets -DALASKA_LIBALLOCS_INSERT_RESERVE=8 (== sizeof(struct insert));
+# standalone Alaska leaves it 0 (no reservation). See core/ThreadCache.hpp.
+if(NOT DEFINED ALASKA_LIBALLOCS_INSERT_RESERVE)
+  set(ALASKA_LIBALLOCS_INSERT_RESERVE 0)
+endif()
+# Whole words: the insert is read as one, at the end of an 8-aligned object.
+if(NOT ALASKA_LIBALLOCS_INSERT_RESERVE MATCHES "^[0-9]+$")
+  message(FATAL_ERROR "ALASKA_LIBALLOCS_INSERT_RESERVE must be 0 or a multiple of 8, not '${ALASKA_LIBALLOCS_INSERT_RESERVE}'")
+endif()
+math(EXPR _alaska_reserve_rem "${ALASKA_LIBALLOCS_INSERT_RESERVE} % 8")
+if(NOT _alaska_reserve_rem EQUAL 0)
+  message(FATAL_ERROR "ALASKA_LIBALLOCS_INSERT_RESERVE must be 0 or a multiple of 8, not ${ALASKA_LIBALLOCS_INSERT_RESERVE}")
+endif()
+add_compile_definitions(ALASKA_LIBALLOCS_INSERT_RESERVE=${ALASKA_LIBALLOCS_INSERT_RESERVE})
+message(STATUS "ALASKA_LIBALLOCS_INSERT_RESERVE=${ALASKA_LIBALLOCS_INSERT_RESERVE}")
 
 
 alaska_option(ALASKA_REVISION unknown)
@@ -141,3 +204,521 @@ if(ALASKA_ENABLE_COMPILER)
   include(AddLLVM)
   add_subdirectory(compiler)
 endif(ALASKA_ENABLE_COMPILER)
+
+
+set(ALASKA_RESULTS_DIR ${CMAKE_SOURCE_DIR}/results)
+set(ALASKA_FIG7_CSV ${ALASKA_RESULTS_DIR}/figure7.csv)
+set(ALASKA_FIG7_PDF ${ALASKA_RESULTS_DIR}/figure7.pdf)
+set(ALASKA_FIG_COMPILE_PDF ${ALASKA_RESULTS_DIR}/figure_compile.pdf)
+set(ALASKA_FIG8_CSV ${ALASKA_RESULTS_DIR}/figure8.csv)
+set(ALASKA_FIG8_PDF ${ALASKA_RESULTS_DIR}/figure8.pdf)
+set(ALASKA_REDIS_FIG9_PDF ${ALASKA_RESULTS_DIR}/figure9.pdf)
+set(ALASKA_REDIS_FIG10_PDF ${ALASKA_RESULTS_DIR}/figure10.pdf)
+set(ALASKA_REDIS_LARGE_CSV ${ALASKA_RESULTS_DIR}/redis-alaska-large.csv)
+set(ALASKA_REDIS_FIG11_PDF ${ALASKA_RESULTS_DIR}/figure11.pdf)
+set(ALASKA_MEMCACHED_SWEEP_CSV ${ALASKA_RESULTS_DIR}/memcached-sweep.csv)
+set(ALASKA_MEMCACHED_FIG12_PDF ${ALASKA_RESULTS_DIR}/figure12.pdf)
+set(ALASKA_VENV_TOUCHFILE ${CMAKE_SOURCE_DIR}/venv/touchfile)
+
+# venv setup
+add_custom_command(
+  OUTPUT ${ALASKA_VENV_TOUCHFILE}
+  COMMAND /bin/bash -lc "test -d ${CMAKE_SOURCE_DIR}/venv || virtualenv ${CMAKE_SOURCE_DIR}/venv"
+  COMMAND /bin/bash -lc ". ${CMAKE_SOURCE_DIR}/venv/bin/activate && pip install -Ur ${CMAKE_SOURCE_DIR}/requirements.txt && touch ${ALASKA_VENV_TOUCHFILE}"
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  DEPENDS ${CMAKE_SOURCE_DIR}/requirements.txt
+  USES_TERMINAL
+  VERBATIM
+)
+add_custom_target(venv DEPENDS ${ALASKA_VENV_TOUCHFILE})
+
+# Build redis w/ anchorage
+set(ALASKA_REDIS_SERVER_ALASKA ${CMAKE_SOURCE_DIR}/redis/bin/redis-server-alaska)
+add_custom_command(
+  OUTPUT ${ALASKA_REDIS_SERVER_ALASKA}
+  COMMAND /bin/bash -lc ". ${CMAKE_SOURCE_DIR}/venv/bin/activate && . ${CMAKE_SOURCE_DIR}/opt/enable-alaska-refcount-gc-anchorage && make -C ${CMAKE_SOURCE_DIR}/redis redis"
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  DEPENDS
+    ${ALASKA_VENV_TOUCHFILE}
+    ${CMAKE_SOURCE_DIR}/redis/Makefile
+  USES_TERMINAL
+  VERBATIM
+)
+add_custom_target(redis_alaska DEPENDS ${ALASKA_REDIS_SERVER_ALASKA})
+
+# Build memcached w/ anchorage
+set(ALASKA_MEMCACHED_ALASKA ${CMAKE_SOURCE_DIR}/memcached/bin/memcached-alaska)
+add_custom_command(
+  OUTPUT ${ALASKA_MEMCACHED_ALASKA}
+  COMMAND /bin/bash -lc ". ${CMAKE_SOURCE_DIR}/opt/enable-alaska-refcount-gc-anchorage && make -C ${CMAKE_SOURCE_DIR}/memcached memcached"
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  DEPENDS
+    ${CMAKE_SOURCE_DIR}/memcached/Makefile
+  USES_TERMINAL
+  VERBATIM
+)
+add_custom_target(memcached_alaska DEPENDS ${ALASKA_MEMCACHED_ALASKA})
+
+add_custom_command(
+  OUTPUT ${ALASKA_FIG7_CSV}
+  COMMAND ${CMAKE_COMMAND} -E echo "Generating data for figure 7"
+  # The harness sweeps every build config itself (it points at each opt/alaska-<config>
+  # install by absolute path), so all five Alaska installs + opt/enable-toolchain must
+  # already exist (run build.sh first). We source only the toolchain here, not a single
+  # alaska install.
+  COMMAND /bin/bash -lc ". ${CMAKE_SOURCE_DIR}/venv/bin/activate && . ${CMAKE_SOURCE_DIR}/opt/enable-toolchain && ulimit -s unlimited && python3 -m benchmarks.figure7"
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${ALASKA_RESULTS_DIR}
+  COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_SOURCE_DIR}/bench/results/figure7/all.csv ${ALASKA_FIG7_CSV}
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  DEPENDS
+    ${ALASKA_VENV_TOUCHFILE}
+    ${CMAKE_SOURCE_DIR}/benchmarks/figure7.py
+    ${CMAKE_SOURCE_DIR}/plotgen/figure7.py
+  USES_TERMINAL
+  VERBATIM
+)
+
+add_custom_target(figure7_csv DEPENDS ${ALASKA_FIG7_CSV})
+
+add_custom_command(
+  OUTPUT ${ALASKA_FIG7_PDF}
+  COMMAND ${CMAKE_COMMAND} -E echo "Generating figure 7"
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${ALASKA_RESULTS_DIR}
+  COMMAND /bin/bash -lc ". ${CMAKE_SOURCE_DIR}/venv/bin/activate && python3 ${CMAKE_SOURCE_DIR}/plotgen/figure7.py"
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  DEPENDS
+    ${ALASKA_VENV_TOUCHFILE}
+    ${ALASKA_FIG7_CSV}
+    ${CMAKE_SOURCE_DIR}/plotgen/figure7.py
+  USES_TERMINAL
+  VERBATIM
+)
+
+add_custom_target(figure7_pdf DEPENDS ${ALASKA_FIG7_PDF})
+
+# Compile-time overhead figure. The figure-7 data run also writes
+# bench/results/figure7/compile_times.csv (via TimedStage), so depend on the
+# figure-7 CSV to guarantee the sweep ran, then plot the compile-time chart.
+add_custom_command(
+  OUTPUT ${ALASKA_FIG_COMPILE_PDF}
+  COMMAND ${CMAKE_COMMAND} -E echo "Generating compile-time figure"
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${ALASKA_RESULTS_DIR}
+  COMMAND /bin/bash -lc ". ${CMAKE_SOURCE_DIR}/venv/bin/activate && python3 ${CMAKE_SOURCE_DIR}/plotgen/figure_compile.py"
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  DEPENDS
+    ${ALASKA_VENV_TOUCHFILE}
+    ${ALASKA_FIG7_CSV}
+    ${CMAKE_SOURCE_DIR}/plotgen/figure_compile.py
+  USES_TERMINAL
+  VERBATIM
+)
+
+add_custom_target(figure_compile_pdf DEPENDS ${ALASKA_FIG_COMPILE_PDF})
+
+add_custom_command(
+  OUTPUT ${ALASKA_FIG8_CSV}
+  COMMAND ${CMAKE_COMMAND} -E echo "Generating data for figure 8"
+  # As with figure 7, the harness selects each install internally; source only the toolchain.
+  COMMAND /bin/bash -lc ". ${CMAKE_SOURCE_DIR}/venv/bin/activate && . ${CMAKE_SOURCE_DIR}/opt/enable-toolchain && ulimit -s unlimited && python3 -m benchmarks.figure8"
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${ALASKA_RESULTS_DIR}
+  COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_SOURCE_DIR}/bench/results/figure8/all.csv ${ALASKA_FIG8_CSV}
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  DEPENDS
+    ${ALASKA_VENV_TOUCHFILE}
+    ${CMAKE_SOURCE_DIR}/benchmarks/figure8.py
+    ${CMAKE_SOURCE_DIR}/plotgen/figure8.py
+  USES_TERMINAL
+  VERBATIM
+)
+
+add_custom_target(figure8_csv DEPENDS ${ALASKA_FIG8_CSV})
+
+add_custom_command(
+  OUTPUT ${ALASKA_FIG8_PDF}
+  COMMAND ${CMAKE_COMMAND} -E echo "Generating figure 8"
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${ALASKA_RESULTS_DIR}
+  COMMAND /bin/bash -lc ". ${CMAKE_SOURCE_DIR}/venv/bin/activate && python3 ${CMAKE_SOURCE_DIR}/plotgen/figure8.py"
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  DEPENDS
+    ${ALASKA_VENV_TOUCHFILE}
+    ${ALASKA_FIG8_CSV}
+    ${ALASKA_FIG7_CSV}
+    ${CMAKE_SOURCE_DIR}/plotgen/figure8.py
+  USES_TERMINAL
+  VERBATIM
+)
+
+add_custom_target(figure8_pdf DEPENDS ${ALASKA_FIG8_PDF})
+
+# The redis/memcached fragmentation figures exercise the full Alaska stack (heap
+# defragmentation alongside reference counting + cycle collection), which is the
+# refcount-gc-anchorage configuration -- the bare `anchorage` config is now
+# compaction-only. The RSS tracker .so is staged in that install's lib.
+set(ALASKA_RSSTRACKER_SO ${CMAKE_SOURCE_DIR}/opt/alaska-refcount-gc-anchorage/lib/librsstracker.so)
+
+add_custom_command(
+  OUTPUT ${ALASKA_RSSTRACKER_SO}
+  COMMAND cc -shared -fPIC -pthread
+          -o ${ALASKA_RSSTRACKER_SO}
+          ${CMAKE_SOURCE_DIR}/runtime/extra/rsstracker.c
+          -lpthread
+  DEPENDS ${CMAKE_SOURCE_DIR}/runtime/extra/rsstracker.c
+  COMMENT "Building librsstracker.so"
+  VERBATIM
+)
+
+add_custom_target(rsstracker DEPENDS ${ALASKA_RSSTRACKER_SO})
+
+add_custom_command(
+  OUTPUT ${ALASKA_REDIS_FIG9_PDF}
+  COMMAND ${CMAKE_COMMAND} -E echo "Compiling redis"
+  COMMAND /bin/bash -lc ". ${CMAKE_SOURCE_DIR}/opt/enable-alaska-refcount-gc-anchorage && make -C ${CMAKE_SOURCE_DIR}/redis redis"
+  COMMAND ${CMAKE_COMMAND} -E echo "Generating data for figure 9"
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${ALASKA_RESULTS_DIR}
+  COMMAND /bin/bash -lc ". ${CMAKE_SOURCE_DIR}/venv/bin/activate && . ${CMAKE_SOURCE_DIR}/opt/enable-alaska-refcount-gc-anchorage && ulimit -s unlimited && python3 -m redis.frag && python3 ${CMAKE_SOURCE_DIR}/plotgen/figure9.py"
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  DEPENDS
+    ${ALASKA_VENV_TOUCHFILE}
+    ${ALASKA_RSSTRACKER_SO}
+    ${CMAKE_SOURCE_DIR}/redis/Makefile
+    ${CMAKE_SOURCE_DIR}/redis/frag.py
+    ${CMAKE_SOURCE_DIR}/plotgen/figure9.py
+  USES_TERMINAL
+  VERBATIM
+)
+
+add_custom_target(figure9_pdf DEPENDS ${ALASKA_REDIS_FIG9_PDF})
+
+add_custom_command(
+  OUTPUT ${ALASKA_REDIS_FIG10_PDF}
+  COMMAND ${CMAKE_COMMAND} -E echo "Generating data for figure 10"
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${ALASKA_RESULTS_DIR}
+  COMMAND /bin/bash -lc ". ${CMAKE_SOURCE_DIR}/venv/bin/activate && . ${CMAKE_SOURCE_DIR}/opt/enable-alaska-refcount-gc-anchorage && ulimit -s unlimited && python3 -m redis.config_sweep && python3 ${CMAKE_SOURCE_DIR}/plotgen/figure10.py"
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  DEPENDS
+    ${ALASKA_VENV_TOUCHFILE}
+    ${ALASKA_REDIS_FIG9_PDF}
+    ${CMAKE_SOURCE_DIR}/redis/config_sweep.py
+    ${CMAKE_SOURCE_DIR}/plotgen/figure10.py
+  USES_TERMINAL
+  VERBATIM
+)
+
+add_custom_target(figure10_pdf DEPENDS ${ALASKA_REDIS_FIG10_PDF})
+
+add_custom_command(
+  OUTPUT ${ALASKA_REDIS_LARGE_CSV}
+  COMMAND ${CMAKE_COMMAND} -E echo "Generating data for figure 11"
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${ALASKA_RESULTS_DIR}
+  COMMAND /bin/bash -lc ". ${CMAKE_SOURCE_DIR}/opt/enable-alaska-refcount-gc-anchorage && make -C ${CMAKE_SOURCE_DIR}/redis redis"
+  COMMAND /bin/bash -lc ". ${CMAKE_SOURCE_DIR}/venv/bin/activate && . ${CMAKE_SOURCE_DIR}/opt/enable-alaska-refcount-gc-anchorage && ulimit -s unlimited && python3 -m redis.frag_large"
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  DEPENDS
+    ${ALASKA_VENV_TOUCHFILE}
+    ${ALASKA_RSSTRACKER_SO}
+    ${CMAKE_SOURCE_DIR}/redis/Makefile
+    ${CMAKE_SOURCE_DIR}/redis/frag_large.py
+    ${CMAKE_SOURCE_DIR}/redis/bin/redis-server-alaska
+  USES_TERMINAL
+  VERBATIM
+)
+
+add_custom_target(redis_alaska_large_csv DEPENDS ${ALASKA_REDIS_LARGE_CSV})
+
+add_custom_command(
+  OUTPUT ${ALASKA_REDIS_FIG11_PDF}
+  COMMAND ${CMAKE_COMMAND} -E echo "Plotting figure 11"
+  COMMAND /bin/bash -lc ". ${CMAKE_SOURCE_DIR}/venv/bin/activate && python3 ${CMAKE_SOURCE_DIR}/plotgen/figure11.py"
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  DEPENDS
+    ${ALASKA_VENV_TOUCHFILE}
+    ${ALASKA_REDIS_LARGE_CSV}
+    ${CMAKE_SOURCE_DIR}/plotgen/figure11.py
+  USES_TERMINAL
+  VERBATIM
+)
+
+add_custom_target(figure11_pdf DEPENDS ${ALASKA_REDIS_FIG11_PDF})
+
+add_custom_command(
+  OUTPUT ${ALASKA_MEMCACHED_SWEEP_CSV}
+  COMMAND ${CMAKE_COMMAND} -E echo "Generating data for figure 12"
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${ALASKA_RESULTS_DIR}
+  COMMAND /bin/bash -lc ". ${CMAKE_SOURCE_DIR}/opt/enable-alaska-refcount-gc-anchorage && make -C ${CMAKE_SOURCE_DIR}/memcached memcached"
+  COMMAND /bin/bash -lc ". ${CMAKE_SOURCE_DIR}/venv/bin/activate && . ${CMAKE_SOURCE_DIR}/opt/enable-alaska-refcount-gc-anchorage && ulimit -s unlimited && python3 -m memcached.ycsb"
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  DEPENDS
+    ${ALASKA_VENV_TOUCHFILE}
+    ${CMAKE_SOURCE_DIR}/memcached/Makefile
+    ${CMAKE_SOURCE_DIR}/memcached/ycsb.py
+    ${CMAKE_SOURCE_DIR}/memcached/bin/memcached-alaska
+  USES_TERMINAL
+  VERBATIM
+)
+
+add_custom_target(memcached_sweep_csv DEPENDS ${ALASKA_MEMCACHED_SWEEP_CSV})
+
+add_custom_command(
+  OUTPUT ${ALASKA_MEMCACHED_FIG12_PDF}
+  COMMAND ${CMAKE_COMMAND} -E echo "Plotting figure 12"
+  COMMAND /bin/bash -lc ". ${CMAKE_SOURCE_DIR}/venv/bin/activate && python3 ${CMAKE_SOURCE_DIR}/plotgen/figure12.py"
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  DEPENDS
+    ${ALASKA_VENV_TOUCHFILE}
+    ${ALASKA_MEMCACHED_SWEEP_CSV}
+    ${CMAKE_SOURCE_DIR}/plotgen/figure12.py
+  USES_TERMINAL
+  VERBATIM
+)
+
+add_custom_target(figure12_pdf DEPENDS ${ALASKA_MEMCACHED_FIG12_PDF})
+
+# sanity: build and run test/sanity.c with the installed alaska compiler
+add_custom_target(sanity
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/sanity.c -o ${CMAKE_BINARY_DIR}/sanity
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska     ${CMAKE_SOURCE_DIR}/test/sanity.c -o ${CMAKE_BINARY_DIR}/sanity
+  COMMAND ${CMAKE_BINARY_DIR}/sanity
+  COMMENT "Building and running sanity test"
+)
+
+# heap-promote: exercise the Yukon stack-to-heap promotion pass in all three
+# modes (off / promote-all / heap-hints). The program self-checks and exits
+# non-zero on mismatch, so any divergence fails the target.
+add_custom_target(heap-promote
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/heap_hints.c -o ${CMAKE_BINARY_DIR}/heap_hints_off
+  COMMAND ${CMAKE_BINARY_DIR}/heap_hints_off
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 --stack-promote ${CMAKE_SOURCE_DIR}/test/heap_hints.c -o ${CMAKE_BINARY_DIR}/heap_hints_all
+  COMMAND ${CMAKE_BINARY_DIR}/heap_hints_all
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 --heap-hints ${CMAKE_SOURCE_DIR}/test/heap_hints.txt ${CMAKE_SOURCE_DIR}/test/heap_hints.c -o ${CMAKE_BINARY_DIR}/heap_hints_hinted
+  COMMAND ${CMAKE_BINARY_DIR}/heap_hints_hinted
+  COMMENT "Building and running the stack-to-heap promotion test (off/all/hinted)"
+)
+
+# keep-raw: exercise the keep-raw optimization for non-escaping malloc/calloc.
+# Keep-raw is ON by default; the test also builds a --no-keep-raw baseline. The
+# program self-checks and exits non-zero on mismatch, so any divergence between
+# the two builds fails the target -- keeping non-escaping objects raw must be
+# transparent.
+add_custom_target(keep-raw
+  COMMAND bash ${CMAKE_SOURCE_DIR}/test/keep_raw_events.sh ${CMAKE_INSTALL_PREFIX}/bin/alaska ${CMAKE_SOURCE_DIR}/test/keep_raw.c ${CMAKE_BINARY_DIR}
+  COMMENT "Building and running the keep-raw non-escaping malloc test (off/on)"
+)
+
+# keep-raw-events: build keep_raw.c off/on and assert (via the runtime event
+# counters) that the keep-raw build performs strictly fewer hallocs with
+# identical output. SKIPS the halloc-delta check on a non-measurement build
+# (event counters off) rather than failing. Needs ALASKA_MEASURE=1 to be useful.
+add_custom_target(keep-raw-events
+  COMMAND bash ${CMAKE_SOURCE_DIR}/test/keep_raw_events.sh ${CMAKE_INSTALL_PREFIX}/bin/alaska ${CMAKE_SOURCE_DIR}/test/keep_raw.c ${CMAKE_BINARY_DIR}
+  COMMENT "Comparing halloc counts with/without keep-raw (needs ALASKA_MEASURE=1 build)"
+)
+
+# refcount-collect: integration test that a handle with no references is
+# reclaimed automatically (in bounded time) by the background barrier thread,
+# with no explicit hfree and no forced barrier. The program self-checks and
+# exits non-zero if the collector does not free the garbage in time.
+add_custom_target(refcount-collect
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_collect.c -o ${CMAKE_BINARY_DIR}/refcount_collect
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_collect
+  COMMENT "Building and running the refcount auto-reclamation integration test"
+)
+
+# refcount-collect-mt: the multithreaded counterpart. Several producer threads
+# create+drop handles and then park, alive, while the background collector
+# reclaims their garbage -- so the stop-the-world barrier must coordinate every
+# thread, not just main. Self-checks and exits non-zero on failure.
+add_custom_target(refcount-collect-mt
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_collect_mt.c -o ${CMAKE_BINARY_DIR}/refcount_collect_mt
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_collect_mt
+  COMMENT "Building and running the multithreaded refcount auto-reclamation integration test"
+)
+
+# refcount-collect-cycle: integration test that a heap *cycle* of handles that
+# reference only each other -- which plain reference counting can never reclaim --
+# is collected automatically by the background cycle collector, with no explicit
+# hfree and no forced barrier. Self-checks and exits non-zero on failure.
+add_custom_target(refcount-collect-cycle
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_collect_cycle.c -o ${CMAKE_BINARY_DIR}/refcount_collect_cycle
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_collect_cycle
+  COMMENT "Building and running the cycle-collection auto-reclamation integration test"
+)
+
+# refcount-reclaim-reuse: regression test for a handle-reuse fault in the reclamation
+# path -- an explicitly hfree'd refcount-0 handle was left in the GC nullcount set, so a
+# later allocation that recycled its mapping slot could be reclaimed while live. Builds
+# and explicitly tears down linked lists across rounds (recycling slots while the
+# background collector runs) and self-checks integrity; exits non-zero on corruption.
+add_custom_target(refcount-reclaim-reuse
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_reclaim_reuse.c -o ${CMAKE_BINARY_DIR}/refcount_reclaim_reuse
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_reclaim_reuse
+  # Freed at once, not queued: the frees go through the reuse cache too.
+  COMMAND ${CMAKE_COMMAND} -E env ALASKA_NO_FREE_DEC_DEFER=1 ${CMAKE_BINARY_DIR}/refcount_reclaim_reuse
+  COMMENT "Building and running the refcount reclamation handle-reuse regression test"
+)
+
+# refcount-elision: soundness gate for the compiler's reference-count barrier
+# elisions (Tier 1 non-handle stores, Tier 2 self-copies). Builds linked lists that
+# mix real child handles (whose inc must be kept) with non-handle fields (whose inc
+# is elided), churns the allocator to reuse any wrongly-freed slot, and re-verifies
+# integrity. The program self-checks and exits non-zero on any corruption / premature
+# free / leak / crash. (It uses the COMPILER-inserted store barriers, so it exercises
+# the elision passes themselves.)
+add_custom_target(refcount-elision
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_elision.c -o ${CMAKE_BINARY_DIR}/refcount_elision
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_elision
+  COMMENT "Building and running the refcount barrier-elision soundness test"
+)
+
+# refcount-huge-children: regression test for huge-object dec-on-free. A huge container
+# full of handles used to leak its children's refcounts on free because the dec-on-free
+# scan keyed its base/size on the Mapping. Fills a huge handle array, frees it, and
+# checks each child (kept live by a second array) dropped exactly one reference. Exits
+# non-zero if any child was not dec'd.
+add_custom_target(refcount-huge-children
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_huge_children.c -o ${CMAKE_BINARY_DIR}/refcount_huge_children
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_huge_children
+  COMMENT "Building and running the huge-object dec-on-free regression test"
+)
+
+# own-names: a program may use the old allocator names (halloc, hfree) for its own
+# symbols; only the runtime's alaska_* names are reserved. own_hfree.c must build and
+# run (also with --stack-promote, which inserts allocator calls), and a program that
+# defines alaska_hfree must be refused by alaska-transform.
+add_custom_target(own-names
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/own_hfree.c -o ${CMAKE_BINARY_DIR}/own_hfree
+  COMMAND ${CMAKE_BINARY_DIR}/own_hfree
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 --stack-promote ${CMAKE_SOURCE_DIR}/test/own_hfree.c -o ${CMAKE_BINARY_DIR}/own_hfree_promote
+  COMMAND ${CMAKE_BINARY_DIR}/own_hfree_promote
+  COMMAND bash ${CMAKE_SOURCE_DIR}/test/own_names.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/own_alaska_hfree.c ${CMAKE_BINARY_DIR}
+  COMMENT "Building and running the own-allocator-names test"
+)
+
+# driver-status: a failed step of the driver (llc, the final link, the compile)
+# fails it and leaves no untransformed program at the output path.
+add_custom_target(driver-status
+  COMMAND bash ${CMAKE_SOURCE_DIR}/test/driver_status.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/sanity.c ${CMAKE_BINARY_DIR}
+  COMMENT "Running the driver exit-status test"
+)
+
+# computed-goto: a loop whose latch is an indirectbr (computed goto), which
+# place-safepoints cannot split the backedge of. It must build and run (at -O3
+# and -O0) and its latch must still poll.
+add_custom_target(computed-goto
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/computed_goto.c -o ${CMAKE_BINARY_DIR}/computed_goto
+  COMMAND ${CMAKE_BINARY_DIR}/computed_goto
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O0 ${CMAKE_SOURCE_DIR}/test/computed_goto.c -o ${CMAKE_BINARY_DIR}/computed_goto
+  COMMAND ${CMAKE_BINARY_DIR}/computed_goto
+  COMMAND bash ${CMAKE_SOURCE_DIR}/test/computed_goto.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/computed_goto.c ${CMAKE_BINARY_DIR}
+  COMMENT "Building and running the computed-goto loop test"
+)
+
+# own-libc: a program may define a libc function the stub links in (strchr,
+# strlen). Its own must win, the stub's strdup must keep the stub's strlen, and
+# the program must build and run.
+add_custom_target(own-libc
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 -fno-builtin ${CMAKE_SOURCE_DIR}/test/own_libc.c -o ${CMAKE_BINARY_DIR}/own_libc
+  COMMAND ${CMAKE_BINARY_DIR}/own_libc
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O0 -fno-builtin ${CMAKE_SOURCE_DIR}/test/own_libc.c -o ${CMAKE_BINARY_DIR}/own_libc
+  COMMAND ${CMAKE_BINARY_DIR}/own_libc
+  COMMENT "Building and running the own-libc-function test"
+)
+
+# refcount-copy: handle copies the optimizer turns into integer stores (InstCombine's
+# i64 struct copies, uintptr_t) and vector stores (the loop and SLP vectorisers) are
+# counted: exact refcounts, and the copied-to slots alone keep the children alive. A
+# byte copy is counted before it is made, both ends' handles held past it, masked
+# vector stores (a conditional copy loop on AVX2 hosts) are counted, and only provably
+# redundant integer-store barriers are elided (IR checks).
+add_custom_target(refcount-copy
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_int_copy.c -o ${CMAKE_BINARY_DIR}/refcount_int_copy
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_int_copy
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_vector_copy.c -o ${CMAKE_BINARY_DIR}/refcount_vector_copy
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_vector_copy
+  COMMAND bash ${CMAKE_SOURCE_DIR}/test/refcount_copy_ir.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/refcount_copy_ir.c ${CMAKE_BINARY_DIR}
+  COMMAND bash ${CMAKE_SOURCE_DIR}/test/refcount_masked_ir.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/refcount_masked_ir.ll ${CMAKE_BINARY_DIR}
+  COMMAND bash ${CMAKE_SOURCE_DIR}/test/refcount_elide_ir.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/refcount_elide_ir.c ${CMAKE_BINARY_DIR}
+  COMMENT "Building and running the handle-copy tests"
+)
+
+# refcount-unaligned-copy: a byte copy starting off the 8-byte grid (from offset 4,
+# as a C++ copy constructor's memcpy of a run of members) counts the handles it moves
+# onto the destination's grid, and decs those it overwrites.
+add_custom_target(refcount-unaligned-copy
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_unaligned_copy.c -o ${CMAKE_BINARY_DIR}/refcount_unaligned_copy
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_unaligned_copy
+  COMMENT "Building and running the unaligned byte-copy refcount test"
+)
+
+# refcount-keep-raw: a temporary malloc'd array of handles takes part in refcounting
+# (keep-raw leaves no region a handle can reach on libc): exact refcounts, the array
+# alone keeps the children alive, and its free releases them.
+add_custom_target(refcount-keep-raw
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_keep_raw.c -o ${CMAKE_BINARY_DIR}/refcount_keep_raw
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_keep_raw
+  COMMENT "Building and running the kept-raw handle array test"
+)
+
+# refcount-memcpy-call: copies through calls to memcpy, memmove, mempcpy and bcopy
+# (kept calls with -fno-builtin; __memcpy_chk and kin with _FORTIFY_SOURCE), which
+# reach the refcount passes wrapped in statepoints, are counted.
+add_custom_target(refcount-memcpy-call
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 -fno-builtin ${CMAKE_SOURCE_DIR}/test/refcount_memcpy_call.c -o ${CMAKE_BINARY_DIR}/refcount_memcpy_call
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_memcpy_call
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O2 -D_FORTIFY_SOURCE=2 ${CMAKE_SOURCE_DIR}/test/refcount_memcpy_call.c -o ${CMAKE_BINARY_DIR}/refcount_memcpy_call
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_memcpy_call
+  COMMENT "Building and running the libc copy-call refcount test"
+)
+
+# disable-tracking: alaska-transform refuses --disable-tracking on a refcount build
+# (without pin tracking and safepoints the collector frees objects in use), naming
+# the cause and the alternative; without refcounting the flag still works.
+add_custom_target(disable-tracking
+  COMMAND bash ${CMAKE_SOURCE_DIR}/test/disable_tracking.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/sanity.c ${CMAKE_BINARY_DIR}
+  COMMENT "Checking that --disable-tracking is refused on refcount builds"
+)
+
+# refcount-atomic: an atomic handle store is counted, its decrement of the value it
+# replaced (an exchange): two threads racing stores into one slot leave exact counts.
+add_custom_target(refcount-atomic
+  COMMAND ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_atomic.c -o ${CMAKE_BINARY_DIR}/refcount_atomic
+  COMMAND ${CMAKE_BINARY_DIR}/refcount_atomic
+  COMMENT "Building and running the atomic handle-store refcount test"
+)
+
+# unit: run the compiler unit-test suite via tools/unittest.py (it needs the
+# compiler, and LLVM's tools)
+if(ALASKA_ENABLE_COMPILER)
+add_custom_target(unit
+  COMMAND ${CMAKE_SOURCE_DIR}/tools/unittest.py --prefix ${CMAKE_INSTALL_PREFIX} --llvm ${LLVM_TOOLS_BINARY_DIR}
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  COMMENT "Running compiler unit tests"
+)
+endif()
+
+# docker: build and enter the Docker image
+add_custom_target(docker
+  COMMAND docker build -t alaska ${CMAKE_SOURCE_DIR}
+  COMMAND docker run -it --rm alaska bash
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  COMMENT "Building and running Alaska Docker image"
+)
+
+# deps: fetch clang and gclang into opt/ if not already present
+add_custom_target(deps
+  COMMAND ${CMAKE_SOURCE_DIR}/tools/build_deps.sh
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  COMMENT "Fetching dependencies (LLVM/clang and gclang)"
+)
+
+# redis: build the redis test under Nix
+add_custom_target(redis
+  COMMAND nix develop --command bash -c "source ${CMAKE_SOURCE_DIR}/enable && make -C ${CMAKE_SOURCE_DIR}/test/redis"
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  COMMENT "Building redis test"
+)
+
+# mrproper: remove the entire build directory
+add_custom_target(mrproper
+  COMMAND ${CMAKE_COMMAND} -E rm -rf ${CMAKE_BINARY_DIR}
+  COMMENT "Removing build directory (mrproper)"
+)

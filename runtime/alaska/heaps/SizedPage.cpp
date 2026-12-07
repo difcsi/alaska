@@ -15,10 +15,21 @@
 #include <alaska/heaps/SizeClass.hpp>
 #include <alaska/util/Logger.hpp>
 #include <alaska/util/SizedAllocator.hpp>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <ck/template_lib.h>
 
 namespace alaska {
+
+  // ALASKA_COMPACT_VERIFY, read once at load as every switch is: compact() runs
+  // with the world stopped, where getenv could race a stopped setenv.
+  static bool compact_verify = false;
+  __attribute__((constructor(101))) static void read_compact_verify(void) {
+    compact_verify = getenv("ALASKA_COMPACT_VERIFY") != nullptr;
+  }
+
 
 
   SizedPage::~SizedPage() { return; }
@@ -122,232 +133,98 @@ namespace alaska {
     for (void *p = (void *)this->memory_start(); p < this->bump_next;
          p = (void *)((uintptr_t)p + real_object_size)) {
       auto obj = (ObjectHeader *)WORD_ALIGNED(p);
+#ifdef ALASKA_SWAP_SUPPORT
       auto m = obj->get_mapping();
       if (m) {
         m->set_fault_pending(false);
       }
+#endif
       count++;
     }
     return count;
   }
 
 
-  // The goal of this function is to take a fragmented heap, and
-  // apply a simple two-finger compaction algorithm.  We start with
-  // a heap that looks like this (# is allocated, _ is free)
-  //  [###_##_#_#__#_#_#__#]
-  // and have pointers to the start and end like this:
-  //  [###_##_#_#__#_#_#__#]
-  //   ^                  ^
-  // We iterate until those pointers are the same. If the left
-  // pointer points to an allocated object, we increment it. If the
-  // right pointer points to a free object (or a pinned), it is
-  // decremented.  If neither pointer changes, the left points to a
-  // free object and the right to an allocated one, we swap their
-  // locations then inc right and dec left.
+  // A two-finger compaction of the slots below the bump pointer: the left finger
+  // finds a free slot, the right one (from the top down) an object that may move,
+  // and the object slides down into the hole. When they meet, every object that
+  // could move sits below every hole it could fill:
+  //  [###_##_#P#__#_#_#__#]  ->  [#######P###_________]
+  // The bump pointer drops to just above the highest object left, and the holes
+  // below it, beside the objects that stayed, make up the new free list.
   //
-  // When this process is done you should have a heap that looks
-  // like this:
-  //  [###########_________]
-  // The last step in this process is to "reset" the free list to be
-  // empty and for "expansion" to begin at the end of the allocated
-  // objects. Then, if deemed beneficial, you can use MADV_DONTNEED
-  // to free memory back to the kernel.
+  // An object moves only if its mapping names it back (a slot an allocation has
+  // taken but not mapped yet, or that hrealloc fills, does not), is not pinned,
+  // and `held` (the barrier's, the objects a stopped thread may hold a raw pointer
+  // into) does not hold it. With the world stopped; the caller makes sure no
+  // stopped thread is in the middle of this page's free lists (Heap::compact_sizedpages).
   //
   // This function then returns how many objects it moved
-  long SizedPage::compact(void) {
-#if 0
-    // --------------------------------------------------------------------------------- //
-    // TEMP :: NOT LOCALIZING. HACKING THIS FUNCTION FOR ANALYSIS
-    size_t real_object_size = this->object_size + sizeof(ObjectHeader);
-    auto &rt = alaska::Runtime::get();
-    if (real_object_size > 256) return 0;
+  long SizedPage::compact(bool (*held)(alaska::Mapping *)) {
+    // No free slot: no hole below the bump pointer.
+    if (!freelist.has_any_free()) return 0;
 
-
-
-    for (void *p = (void *)this->memory_start(); p < this->bump_next;
-         p = (void *)((uintptr_t)p + real_object_size)) {
-
-
-      auto obj = (ObjectHeader *)p;
-      auto m = obj->get_mapping();
-      if (m == nullptr) continue;
-
-      size_t num_pointees = 0;
-      rt.walk_handles(m, [&](alaska::Mapping *pointee) {
-        num_pointees++;
-      });
-      if (num_pointees == 0) continue;
-
-
-      alaska::printf("YUKON_EDGES %lu %d [", m->handle_id(), obj->marked);
-
-      void *ptr = obj->data();
-
-      rt.walk_handles(m, [&](alaska::Mapping *pointee) {
-        alaska::printf(" %lu", pointee->handle_id());
-      });
-
-      alaska::printf("]\n");
-    }
-
-    // alaska::printf("SizedPage%lu analysis: out_pointers:%zu, extra_page:%zu, total:%zu\n",
-    //     this->object_size, out_pointers, extra_page_pointers, total_pointers);
-    // --------------------------------------------------------------------------------- //
-
-    return 0;
-#endif
-
-
-
-
-    // The return value - how many objects this function has moved.
-    long moved_objects = 0;
-
-    // The first step is to clear the free list so that we don't have any
-    // corruption problems. Later we will update it to point at the end of
-    // the allocated objects.
-    // allocator.reset_free_list();
-
-
-    freelist.reset();
-
-
-
-
-    // This algorithm is a two-finger walk. We have two pointers, one
-    // pointing to the left (destination) and one pointing to the right
-    // (source). We walk the left pointer forward until we find a free slot.
-    // We then walk the right pointer forward starting at the left (or where
-    // the right used to be, whichever is greater). If the right pointer
-    // points to a used slot slot, we move that object to the location of the
-    // left pointer and add the right pointer to the free list.
-    //
-    // One complication here is with object pinning, so the right pointer
-    // considers pinned objects to be free, so it skips over them. If the
-    // right pointer reaches the end location, we walk the left pointer
-    // over the remainder of the heap, and any free slots are added to the
-    // free list.
-
-    off_t left = 0;
-    off_t right = 0;
-    off_t end = object_extent();
-    off_t last_object_seen = -1;
-
-    // A helper function to get the object header at a given index.
-    // This just cleans up the code.
-    auto get_object = [&](off_t index) -> ObjectHeader * {
-      return (ObjectHeader *)((off_t)this->memory + index * (object_size + sizeof(ObjectHeader)));
+    size_t real_size = object_size + sizeof(ObjectHeader);
+    long count = ((uintptr_t)bump_next - (uintptr_t)objects_start) / real_size;
+    auto slot = [&](long i) {
+      return (ObjectHeader *)((uintptr_t)objects_start + i * real_size);
+    };
+    auto movable = [&](ObjectHeader *h) {
+      if (!is_allocated(h)) return false;
+      alaska::Mapping *m = h->get_mapping();
+      if (m->get_pointer() != h->data() || m->is_pinned()) return false;
+      return held == nullptr || !held(m);
     };
 
+    long moved_objects = 0;
+    long left = 0, right = count - 1;
+    while (true) {
+      while (left < right && is_allocated(slot(left))) left++;
+      while (right > left && !movable(slot(right))) right--;
+      if (left >= right) break;
 
-    // printf("Before compaction, %ld objects in %p to %p\n", this->memory, (void *)bump_next);
-    // dump_live();
-
-
-    // first, run the end back until we find an allocated object. This sets the
-    // bounds for the right pointer. (It optimizes for SizedAllcoator::extend()
-    // being called with a large value)
-    while (end > 0) {
-      auto obj = get_object(end - 1);
-      if (is_allocated(obj)) {
-        break;
-      }
-      end--;
+      auto *from = slot(right), *to = slot(left);
+      alaska::Mapping *m = from->get_mapping();
+      memcpy(to->data(), from->data(), object_size);
+      to->header_data = from->header_data;
+      m->set_pointer(to->data());
+      from->handle_id = 0;
+      // A stale read of the old place shows up as this, not as plausible data.
+      memset(from->data(), 0xF0, object_size);
+      moved_objects++;
+      left++, right--;
     }
 
-    while (left < end) {
-      // if the right pointer is less than the left, we need to set it to
-      // the left + 1, so we can move the object. This maintains that invariant
-      if (right <= left) {
-        right = left + 1;
-      }
+    // The holes left below the highest object are the free list; the bump pointer
+    // hands out the rest. Lowest address first.
+    long top = count;
+    while (top > 0 && !is_allocated(slot(top - 1))) top--;
+    freelist.reset();
+    for (long i = top - 1; i >= 0; i--)
+      if (!is_allocated(slot(i))) freelist.free_local(slot(i));
+    bump_next = slot(top);
 
-      auto left_obj = get_object(left);
-      if (is_allocated(left_obj)) {
-        left++;
-        continue;
-      }
-
-
-      if (right == end) {
-        // If the right pointer sees the end of the heap, we need to walk it back until
-        // it finds an allocated object. That spot + 1 is the new end.
-        // We then walk the left to that end and add any free slots found to the
-        // free list.
-
-        while (right > left) {
-          if (is_allocated(get_object(right))) {
-            break;
-          }
-          right--;
-        }
-
-        end = right;
-
-        while (left < end) {
-          auto left_obj = get_object(left);
-          if (not is_allocated(left_obj)) {
-            release_local(left_obj);
-          }
-          // if the left pointer points to an allocated object, we can't do anything so
-          // walk it forward (towards the right)
-          left++;
-        }
-        break;
-      }
-
-
-
-      // we found a free slot. we need to the object to the right to move here.
-      bool found_right = false;  // Did we find a valid object to move?
-      while (right < end) {
-        // if the right pointer points to a free slot, we can't do anything so
-        // move it forward
-        auto right_obj = get_object(right);
-        if (not is_allocated(right_obj)) {
-          // TODO: make this the spot we "skip" to next time we need to pick a left value.
-          right++;
-          continue;
-        }
-        // if the right pointer points to a pinned object, we can't do anything
-        // so move it forward
-        auto handle_mapping = right_obj->get_mapping();
-        if (handle_mapping->is_pinned()) {
-          right++;
-          continue;
-        }
-
-        // break from the loop if we have a valid object to move.
-        found_right = true;
-        break;
-      }
-
-
-      if (found_right) {
-        auto obj_r = get_object(right);
-        auto map_r = obj_r->get_mapping();
-
-        auto obj_l = get_object(left);
-        auto map_l = obj_l->get_mapping();
-
-
-        // copy the object's data.
-        memcpy(obj_l->data(), obj_r->data(), object_size);
-
-        obj_r->set_mapping(0);  // clear the right mapping
-        map_r->set_pointer(obj_l->data());
-        obj_l->set_mapping(map_r);
-
-        moved_objects++;
+    // ALASKA_COMPACT_VERIFY=1 (diagnostic): no object above the bump pointer, no
+    // object on the free list, and no two slots naming one mapping. Says so only
+    // on a breach (write(2): the world is stopped).
+    if (unlikely(compact_verify)) {
+      auto say = [&](const char *what, long i) {
+        char msg[160];
+        int n = snprintf(msg, sizeof(msg), "[compact-verify] %s page=%p slot=%ld bump=%ld moved=%ld\n",
+            what, (void *)this, i, top, moved_objects);
+        if (n > 0) (void)!write(STDERR_FILENO, msg, n);
+      };
+      for (long i = top; i < count; i++)
+        if (is_allocated(slot(i))) say("LIVE-ABOVE-BUMP", i);
+      for (auto *b = freelist.peek(); b != nullptr; b = b->getNext())
+        if (is_allocated(&b->header)) say("LIVE-ON-FREELIST", ((uintptr_t)b - (uintptr_t)objects_start) / real_size);
+      for (long i = 0; i < top; i++) {
+        auto *h = slot(i);
+        if (!is_allocated(h)) continue;
+        void *p = h->get_mapping()->get_pointer();
+        if (p != h->data() && header_containing(p) != nullptr) say("MAPPING-NAMES-OTHER-SLOT", i);
       }
     }
-    // end = last_object_seen + 1;
-    // dump("end of loop");
-    this->bump_next = (void *)end;
-    // dump_live();
-
-    this->bump_next = get_object(end);
 
     return moved_objects;
   }

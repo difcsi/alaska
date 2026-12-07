@@ -3,8 +3,18 @@
 
 set(WARNINGS "-Wall -Werror -Wno-multichar -Wno-unused -Wno-unused-function -Wno-attributes ")
 
+# The check links with CMAKE_<LANG>_FLAGS (the presets' -fuse-ld=lld) only
+# under CMP0138, new in CMake 3.24.
+if(POLICY CMP0138)
+  cmake_policy(SET CMP0138 NEW)
+endif()
 include(CheckIPOSupported)
-check_ipo_supported()  # Fails if unsupported
+check_ipo_supported(RESULT lto_ok OUTPUT lto_error)
+if(NOT lto_ok AND NOT POLICY CMP0138 AND CMAKE_C_FLAGS MATCHES "-fuse-ld=")
+  message(FATAL_ERROR "LTO check failed: CMake ${CMAKE_VERSION} does not pass CMAKE_C_FLAGS (the presets' -fuse-ld=lld) to it; CMake >= 3.24 is needed (e.g. pip install cmake)\n${lto_error}")
+elseif(NOT lto_ok)
+  message(FATAL_ERROR "LTO needs a bitcode-aware linker: install lld (opt/llvm/bin/ld.lld) or run tools/build_deps.sh\n${lto_error}")
+endif()
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
 
 # Compile the runtime with some special flags
@@ -65,6 +75,20 @@ file(GLOB_RECURSE CORE_SOURCES CONFIGURE_DEPENDS
   "alaska/*.c"
 )
 
+# The cycle collector and its gtests exist only with ALASKA_ENABLE_CYCLE_COLLECTION.
+set(ALASKA_NO_CYCLE_REGEX "/alaska/core/CycleCollector\\.cpp$|/test/cycle_test\\.cpp$")
+if(NOT ALASKA_ENABLE_CYCLE_COLLECTION)
+  list(FILTER CORE_SOURCES EXCLUDE REGEX "${ALASKA_NO_CYCLE_REGEX}")
+endif()
+
+# The reuse cache's gtests, only with ALASKA_ENABLE_REUSE_CACHE.
+set(ALASKA_NO_REUSE_REGEX "/test/reusecache_test\\.cpp$")
+
+# dev-rc: swap is not supported. The mapping word has no bits for dev's swap
+# encoding or fault/trace flags (ALASKA_SWAP_SUPPORT is never defined).
+set(ALASKA_NO_SWAP_REGEX "/alaska/disk/SwapSpace\\.cpp$|/test/swap_test\\.cpp$")
+list(FILTER CORE_SOURCES EXCLUDE REGEX "${ALASKA_NO_SWAP_REGEX}")
+
 
 # Static core library, compiled with hidden visibility.
 # Each product (yukon, yukon_stub, alaska) links this statically so LTO can
@@ -122,7 +146,11 @@ if(NOT ALASKA_CORE_ONLY) # -----------------------------------------------------
     rt/halloc.cpp
     rt/compat.c
     rt/barrier.cpp
+    rt/liballocs_export.cpp
   )
+  if(ALASKA_ENABLE_REFCOUNT)
+    list(APPEND ALASKA_RT_SOURCES rt/refcount.cpp)
+  endif()
 
 
   add_library(alaska ${ALASKA_LIBRARY_TYPE} ${ALASKA_RT_SOURCES})
@@ -193,6 +221,10 @@ if(NOT ALASKA_CORE_ONLY) # -----------------------------------------------------
 
 
   add_bitcode(alaska_translate SOURCES rt/translate.cpp)
+  # Installed for code that links translate without the alaska compiler, so
+  # machine code, not LTO bitcode.
+  set_property(TARGET alaska_translate_native PROPERTY INTERPROCEDURAL_OPTIMIZATION FALSE)
+  install(TARGETS alaska_translate_native ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
   add_bitcode(alaska_compat SOURCES rt/compat.c)
    add_bitcode(alaska_stub SOURCES
       stub/net.c
@@ -203,7 +235,13 @@ if(NOT ALASKA_CORE_ONLY) # -----------------------------------------------------
   )
 
 
-  target_link_libraries(alaska PRIVATE alaska_translate_native)
+  # The whole of translate, so alaska_translate, alaska_pin and the rest are
+  # exported libalaska symbols, not archive members the link drops when nothing
+  # in libalaska calls them: hand-written callers (tests, liballocs, pycallocs)
+  # bind to them. The archive is named by path to keep the flags adjacent to it.
+  target_link_libraries(alaska PRIVATE
+    -Wl,--whole-archive "$<TARGET_FILE:alaska_translate_native>" -Wl,--no-whole-archive)
+  add_dependencies(alaska alaska_translate_native)
   endif(ALASKA_CORE_BITCODE)
 
 endif(NOT ALASKA_CORE_ONLY)
@@ -274,16 +312,28 @@ if (ALASKA_ENABLE_TESTING)
 	ELSE (${GTest_FOUND})
 		MESSAGE(STATUS "Could not locate Google Test - Installing with FetchContent.")
 		include(FetchContent)
+		# DOWNLOAD_EXTRACT_TIMESTAMP is CMake >= 3.24.
+		set(GTEST_TIMESTAMP "")
+		if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.24")
+			set(GTEST_TIMESTAMP DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+		endif()
 		FetchContent_Declare(
 		googletest
-		  URL https://github.com/google/googletest/archive/03597a01ee50ed33e9dfd640b249b4be3799d395.zip
-		  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+		  URL https://github.com/google/googletest/archive/refs/tags/v1.17.0.zip
+		  ${GTEST_TIMESTAMP}
 		)
 		# For Windows: Prevent overriding the parent project's compiler/linker settings
 		set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
 		set(INSTALL_GTEST OFF)
 
 		FetchContent_MakeAvailable(googletest)
+		# googletest builds itself with -Werror -Wconversion; clang 21 adds
+		# -Wcharacter-conversion to that, which its char8_t printer trips.
+		if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+			foreach(t gtest gtest_main gmock gmock_main)
+				target_compile_options(${t} PRIVATE -Wno-character-conversion)
+			endforeach()
+		endif()
 	ENDIF (${GTest_FOUND})
 
 
@@ -291,6 +341,15 @@ if (ALASKA_ENABLE_TESTING)
   enable_testing()
   include(GoogleTest)
   file(GLOB_RECURSE TEST_SOURCES CONFIGURE_DEPENDS "test/*.cpp")
+  # test/rt/ and test/rt-*/ go into the alaska_rt_*test binaries below.
+  list(FILTER TEST_SOURCES EXCLUDE REGEX "/test/rt[/-]")
+  list(FILTER TEST_SOURCES EXCLUDE REGEX "${ALASKA_NO_SWAP_REGEX}") # dev-rc: swap is not supported
+  if(NOT ALASKA_ENABLE_CYCLE_COLLECTION)
+    list(FILTER TEST_SOURCES EXCLUDE REGEX "${ALASKA_NO_CYCLE_REGEX}")
+  endif()
+  if(NOT ALASKA_ENABLE_REUSE_CACHE)
+    list(FILTER TEST_SOURCES EXCLUDE REGEX "${ALASKA_NO_REUSE_REGEX}")
+  endif()
 
 
 	add_executable(
@@ -308,5 +367,48 @@ if (ALASKA_ENABLE_TESTING)
 	target_link_options(alaska_test PRIVATE -Wl,--disable-new-dtags)
 
 	gtest_discover_tests(alaska_test)
+
+
+  # The C API of libalaska, through the runtime its constructor sets up. Links
+  # translate after libalaska for what libalaska does not export from it.
+  if(NOT ALASKA_CORE_ONLY)
+    file(GLOB RT_TEST_SOURCES CONFIGURE_DEPENDS "test/rt/*.cpp")
+    add_executable(alaska_rt_test ${RT_TEST_SOURCES})
+    target_link_libraries(alaska_rt_test GTest::gtest_main alaska dl pthread)
+    if(ALASKA_CORE_BITCODE)
+      target_link_libraries(alaska_rt_test alaska_translate_native)
+    endif()
+    target_link_options(alaska_rt_test PRIVATE -Wl,--disable-new-dtags)
+    gtest_discover_tests(alaska_rt_test)
+    # The reuse cache stashes only on a synchronous free: its liballocs tests run
+    # again with the deferred free off (they skip without it).
+    if(ALASKA_ENABLE_REUSE_CACHE)
+      add_test(NAME LiballocsReuse.SynchronousFree
+        COMMAND alaska_rt_test --gtest_filter=LiballocsReuse.*)
+      # Both must run and pass: a skip (the variable lost) or a filter that
+      # matches nothing must not pass. PASS_REGULAR_EXPRESSION overrides the exit
+      # code, so a failure is caught by the count and by FAIL_REGULAR_EXPRESSION.
+      set_tests_properties(LiballocsReuse.SynchronousFree PROPERTIES
+        ENVIRONMENT ALASKA_NO_FREE_DEC_DEFER=1
+        PASS_REGULAR_EXPRESSION "\\[  PASSED  \\] 2 tests\\."
+        FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]|\\[  FAILED  \\]")
+    endif()
+    # Which liballocs hooks resolve is fixed at load, for a whole binary. test/rt/
+    # has an older liballocs' (no release hand-off); test/rt-release/ one with the
+    # hand-off, whose free paths run queued and inline; test/rt-nopolicies/ one
+    # built without lifetime policies; test/rt-nohook/ none.
+    foreach(v release nopolicies nohook)
+      file(GLOB V_SOURCES CONFIGURE_DEPENDS "test/rt-${v}/*.cpp")
+      add_executable(alaska_rt_${v}_test ${V_SOURCES})
+      target_link_libraries(alaska_rt_${v}_test GTest::gtest_main alaska dl pthread)
+      if(ALASKA_CORE_BITCODE)
+        target_link_libraries(alaska_rt_${v}_test alaska_translate_native)
+      endif()
+      target_link_options(alaska_rt_${v}_test PRIVATE -Wl,--disable-new-dtags)
+      gtest_discover_tests(alaska_rt_${v}_test)
+    endforeach()
+    gtest_discover_tests(alaska_rt_release_test TEST_PREFIX nodefer.
+      PROPERTIES ENVIRONMENT ALASKA_NO_FREE_DEC_DEFER=1)
+  endif()
 
 endif(ALASKA_ENABLE_TESTING)

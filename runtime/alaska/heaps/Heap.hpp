@@ -119,8 +119,10 @@ namespace alaska {
     // Dump the state of the global heap to some file stream.
     void dump(FILE *stream);
 
-    // Run a compaction on sized pages.
-    long compact_sizedpages(void);
+    // Compact every sized page `page_held` does not hold, moving no object
+    // `handle_held` holds (null: none held). Returns the bytes moved down.
+    long compact_sizedpages(bool (*handle_held)(alaska::Mapping *) = nullptr,
+        bool (*page_held)(alaska::HeapPage *) = nullptr);
 
 
     void sweep(void);
@@ -131,6 +133,7 @@ namespace alaska {
     }
 
     inline void *base_pointer(void) const { return heap_start; }
+    inline size_t size(void) const { return heap_size; }
 
     // This REQUIRES that the object is actually in the heap, it does not check.
     static alaska::HeapPage *get_page(void *object);
@@ -147,6 +150,10 @@ namespace alaska {
 
     void collect(ThreadCache *tc, int sc);
 
+
+    // fork(): held across it, so the child finds the heap whole.
+    void fork_lock(void) { lock.lock(); }
+    void fork_unlock(void) { lock.unlock(); }
 
    private:
     size_t heap_size;
