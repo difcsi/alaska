@@ -108,7 +108,7 @@ namespace alaska {
         in_barrier = false;
         barrier_manager->end();
       } else {
-        alaska::printf("Barrier failed\n");
+        // The barrier manager says why, on stderr, once.
         barrier_manager->end();
       }
       unlock_all_thread_caches();
