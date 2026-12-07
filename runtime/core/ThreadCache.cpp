@@ -101,12 +101,14 @@ namespace alaska {
     int cls = alaska::size_to_class(slot);
     SizedPage *page = size_classes[cls];
     if (unlikely(page == nullptr)) page = new_sized_page(cls);
+    if (unlikely(page == nullptr)) return nullptr;  // the heap is full
     void *ptr = page->alloc(m, slot);
     if (unlikely(ptr == nullptr)) {
-      // OOM?
+      // This page is full: take another, if the heap has one.
       page = new_sized_page(cls);
+      if (unlikely(page == nullptr)) return nullptr;
       ptr = page->alloc(m, slot);
-      ALASKA_ASSERT(ptr != nullptr, "OOM!");
+      ALASKA_ASSERT(ptr != nullptr, "a new page must have room");
     }
     return ptr;
   }
@@ -165,6 +167,7 @@ namespace alaska {
 #endif
     // Get a new heap
     auto *heap = runtime.heap.get_sizedpage(alaska::class_to_size(cls), this);
+    if (unlikely(heap == nullptr)) return nullptr;  // the heap is full: keep the current page
 
     // And set the owner
     heap->set_owner(this);
@@ -181,6 +184,7 @@ namespace alaska {
   LocalityPage *ThreadCache::new_locality_page(size_t required_size) {
     // Get a new heap
     auto *lp = runtime.heap.get_localitypage(required_size, this);
+    if (unlikely(lp == nullptr)) return nullptr;  // the heap is full: keep the current page
 
     // Swap the heaps in the thread cache
     if (this->locality_page != nullptr) runtime.heap.put_page(this->locality_page);
@@ -243,6 +247,12 @@ namespace alaska {
 #endif
 
     void *ptr = allocate_backing_data(*m, size);
+    if (unlikely(ptr == nullptr)) {
+      // No room for it in the heap: give the slot back and fail, as malloc does.
+      m->set_pointer(nullptr);
+      this->runtime.handle_table.put(m, this);
+      return nullptr;
+    }
     if (zero) {
       memset(ptr, 0, size);
     }
@@ -306,6 +316,7 @@ namespace alaska {
     } else if (old_was_handle and not new_data_is_huge) {
       // 3. handle -> handle - we need to copy the data and update the handle
       new_data = this->allocate_backing_data(*m, new_size);  // Allocate
+      if (new_data == nullptr) return nullptr;               // Old one untouched
       memcpy(new_data, original_data, copy_size);            // Copy
       // Relocate liballocs' trailing insert (the per-object lifetime-policy mask)
       // to its NEW trailing position. The size changed, so the front copy above
@@ -333,6 +344,11 @@ namespace alaska {
       // 4. huge -> handle - allocate a new handle, copy the data, and free the original huge object
       Mapping *m = new_mapping();                             // Allocate a new handle
       new_data = this->allocate_backing_data(*m, new_size);   // Allocate
+      if (new_data == nullptr) {                              // Old one untouched
+        m->set_pointer(nullptr);
+        this->runtime.handle_table.put(m, this);
+        return nullptr;
+      }
       memcpy(new_data, original_data, copy_size);             // Copy
       m->set_pointer(new_data);                               // Update the handle
       this->runtime.heap.huge_allocator.free(original_data);  // Free the original huge object
@@ -731,7 +747,9 @@ namespace alaska {
     if (size > 512) return false;
 
     if (locality_page == nullptr or locality_page->available() < size * 2) {
-      locality_page = new_locality_page(size + 32);
+      auto *lp = new_locality_page(size + 32);
+      if (lp == nullptr) return false;  // the heap is full: the object stays
+      locality_page = lp;
     }
 
     // If we are moving an object within the locality page, don't.
