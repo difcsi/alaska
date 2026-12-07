@@ -242,6 +242,13 @@ namespace alaska {
     }
   }
 
+  // Does this barrier hold any byte of the object (see HoldMap)?
+  static bool held(alaska::Runtime &rt, alaska::Mapping *m) {
+    void *ptr = m->get_pointer();
+    auto *page = rt.heap.pt.get_unaligned(ptr);
+    return page != nullptr && rt.heap.holds.held(ptr, page->size_of(ptr));
+  }
+
   // Scan(S), iterative.
   void CycleCollector::scan(alaska::ThreadCache &tc, alaska::Mapping *root) {
     trace_stack.clear_with_capacity();
@@ -253,7 +260,9 @@ namespace alaska {
       // trial deletion) or if it is currently pinned -- i.e. reachable directly
       // from a thread stack, which the barrier marked for us. Stack references
       // are not counted in the refcount (deferred reference counting, cf.
-      // Deutsch & Bobrow), so pinning is how we see them here.
+      // Deutsch & Bobrow), so pinning is how we see them here. A stopped thread
+      // may also be using it through a raw address alone, and through it what it
+      // names: this barrier's scan held it.
       if (s->get_refcount() > 0 || is_root(s)) {
         // Live only by a root the count does not see: nothing tells the collector
         // when that root goes, so it is watched (see recheck_roots).
@@ -269,7 +278,7 @@ namespace alaska {
     }
   }
 
-  bool CycleCollector::is_root(alaska::Mapping *m) { return m->is_pinned(); }
+  bool CycleCollector::is_root(alaska::Mapping *m) { return m->is_pinned() || held(rt, m); }
 
   void CycleCollector::recheck_roots(void) {
     ck::vec<alaska::Mapping *> gone;

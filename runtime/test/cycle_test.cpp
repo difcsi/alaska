@@ -114,6 +114,33 @@ TEST_F(CycleTest, GarbageCycleIsCollected) {
 }
 
 
+// A garbage cycle one of whose members a stopped thread holds by its raw address
+// is not collected, and its counts are restored. Once the hold is gone, it is.
+TEST_F(CycleTest, HeldCycleIsPreserved) {
+  auto *a = alaska::Mapping::from_handle_safe(tc->halloc(64));
+  auto *b = alaska::Mapping::from_handle_safe(tc->halloc(64));
+  ASSERT_NE(a, nullptr);
+  ASSERT_NE(b, nullptr);
+  link(a, b);
+  link(b, a);
+  runtime.heap.holds.hold((char *)a->get_pointer() + 8);
+
+  coll->register_candidate(a);
+  coll->register_candidate(b);
+  ASSERT_EQ(coll->collect(*tc), 0u);
+  ASSERT_FALSE(is_freed(a));
+  ASSERT_FALSE(is_freed(b));
+  ASSERT_EQ(a->get_refcount(), 1u);
+  ASSERT_EQ(b->get_refcount(), 1u);
+
+  runtime.heap.holds.clear();
+  coll->register_candidate(a);
+  ASSERT_EQ(coll->collect(*tc), 2u);
+  ASSERT_TRUE(is_freed(a));
+  ASSERT_TRUE(is_freed(b));
+}
+
+
 // The same cycle, but reachable from an outside reference, must NOT be
 // collected, and trial deletion must restore refcounts exactly.
 TEST_F(CycleTest, LiveCycleIsPreserved) {

@@ -141,7 +141,7 @@ namespace alaska {
     void scan(alaska::ThreadCache &tc, alaska::Mapping *root);
     void scan_black(alaska::ThreadCache &tc, alaska::Mapping *root);
     void collect_white(alaska::ThreadCache &tc, alaska::Mapping *root, ck::vec<alaska::Mapping *> &out);
-    // Is `m` kept live by a reference the count does not see (a pin)?
+    // Is `m` kept live by a reference the count does not see (a pin, or a raw-address hold)?
     bool is_root(alaska::Mapping *m);
     bool try_register_candidate(alaska::Mapping *m);
 
