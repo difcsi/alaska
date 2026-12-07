@@ -157,6 +157,13 @@ void *hrealloc(void *handle, size_t new_size) {
     return NULL;
   }
 
+  // A size no object can have fails before liballocs is told anything; the old
+  // object stays as it was.
+  if (unlikely(!alaska::HugeObjectAllocator::fits(new_size))) {
+    errno = ENOMEM;
+    return NULL;
+  }
+
   // Capture the old backing base BEFORE the realloc moves/frees the object, so we
   // can drop its liballocs metadata afterward.
   bool old_was_handle = alaska::Mapping::is_handle(handle);
