@@ -191,6 +191,8 @@ namespace alaska {
     // and is released at the next quarantine_rotate.
     ck::vec<alaska::Mapping *> quarantine_cur;
     ck::vec<alaska::Mapping *> quarantine_prev;
+    // The runtime's failed-barrier count at the last quarantine_rotate.
+    unsigned long quarantine_fails = 0;
 
     // Record-at-enqueue drain strategy (ALASKA_FREE_DEC_RECORD=1; A/B alternative to the
     // legacy reread+quarantine path). The live child handles to decrement, captured by

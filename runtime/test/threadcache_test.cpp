@@ -295,4 +295,28 @@ TEST_F(ThreadCacheTest, BackpressureDrainHoldsSlotsUntilABarrier) {
     back = t1->halloc(16) == c;
   EXPECT_TRUE(back);
 }
+
+// A fast free loop parks over a million slots in the quarantine between two barriers that
+// work: no warning. Once a barrier has failed, the same number of slots is worth one.
+TEST_F(ThreadCacheTest, QuarantineWarnsOnlyAfterAFailedBarrier) {
+  const int n = (1 << 20) + 8192;
+  testing::internal::CaptureStderr();
+  for (int i = 0; i < n; i++)
+    t1->defer_free(t1->halloc(16));
+  std::string quiet = testing::internal::GetCapturedStderr();
+  EXPECT_EQ(quiet.find("freed handle slots"), std::string::npos) << quiet;
+
+  struct Deaf : alaska::BarrierManager {
+    bool begin(void) override { return false; }
+  } deaf;
+  auto *bm = rt.barrier_manager;
+  rt.barrier_manager = &deaf;
+  ASSERT_TRUE(rt.with_barrier([] {}));
+  testing::internal::CaptureStderr();
+  for (int i = 0; i < 8192; i++)
+    t1->defer_free(t1->halloc(16));
+  std::string stuck = testing::internal::GetCapturedStderr();
+  rt.barrier_manager = bm;
+  EXPECT_NE(stuck.find("freed handle slots"), std::string::npos) << stuck;
+}
 #endif
