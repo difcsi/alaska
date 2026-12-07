@@ -45,7 +45,10 @@ namespace alaska {
     // already holds this->lock -- the get_tc() LockedThreadCache on the mutator enqueue path,
     // and lock_all_thread_caches() on the barrier drain path.
     void defer_free(void *handle);
-    void drain_deferred(void);
+    // `outside_barrier`: the backpressure drain on the freeing thread. Its slots go to the
+    // quarantine, not back to the pool: another thread's queue may hold a decrement recorded
+    // for one of them, replayed only at the next barrier.
+    void drain_deferred(bool outside_barrier = false);
     // Release the handle slots the deferred-drain quarantine withheld one barrier epoch
     // ago, and roll the current epoch's quarantine forward. Called once per barrier AFTER
     // every thread's deferred queue has drained (see hfree_impl / quarantine_rotate).
