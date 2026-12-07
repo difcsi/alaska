@@ -195,6 +195,25 @@ TEST_F(ThreadCacheTest, HreallocHugeToHandle) {
   ASSERT_NE(nullptr, alaska::Mapping::from_handle_safe(h2));
 }
 
+
+// A huge object the kernel will not map fails as malloc's does, and a failed
+// hrealloc, from a handle or from a huge object, leaves the old object as it was.
+TEST_F(ThreadCacheTest, RefusedHugeObjectFails) {
+  EXPECT_EQ(t1->halloc(SIZE_MAX / 2), nullptr);
+
+  void *h = t1->halloc(16);
+  memset(alaska::Mapping::from_handle_safe(h)->get_pointer(), 0x5a, 16);
+  EXPECT_EQ(t1->hrealloc(h, SIZE_MAX / 2), nullptr);
+  ASSERT_NE(alaska::Mapping::from_handle_safe(h), nullptr);
+  EXPECT_EQ(((unsigned char *)alaska::Mapping::from_handle_safe(h)->get_pointer())[15], 0x5a);
+
+  void *huge = t1->halloc(alaska::huge_object_thresh + 4096);
+  ASSERT_NE(huge, nullptr);
+  memset(huge, 0x5a, alaska::huge_object_thresh + 4096);
+  EXPECT_EQ(t1->hrealloc(huge, SIZE_MAX / 2), nullptr);
+  EXPECT_EQ(((unsigned char *)huge)[alaska::huge_object_thresh + 4095], 0x5a);
+  t1->hfree(huge);
+}
 #if ALASKA_ENABLE_REFCOUNT
 // The backpressure drain runs outside a barrier, on the freeing thread. Another thread's
 // queue may hold a decrement recorded for one of the handles it frees, replayed only at the

@@ -343,7 +343,9 @@ namespace alaska {
     // round bytes up to 4096
     bytes = (bytes + 4095) & ~4095;
     void *ptr = mmap(NULL, bytes, prot, flags, -1, 0);
-    ALASKA_ASSERT(ptr != MAP_FAILED, "Failed to allocate memory with mmap.");
+    // A request the kernel refuses (more than the address space, an rlimit) is
+    // the caller's to fail, as malloc fails it.
+    if (ptr == MAP_FAILED) return nullptr;
     return ptr;
   }
 
