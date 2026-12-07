@@ -509,36 +509,18 @@ add_custom_target(figure12_pdf DEPENDS ${ALASKA_MEMCACHED_FIG12_PDF})
 # Convenience targets (mirrors of the former Makefile)
 # ---------------------------------------------------------------------------
 
-# sanity: build and run test/sanity.c with the installed alaska compiler
-add_custom_target(sanity
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/sanity.c -o ${CMAKE_BINARY_DIR}/sanity
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska     ${CMAKE_SOURCE_DIR}/test/sanity.c -o ${CMAKE_BINARY_DIR}/sanity
-  COMMAND ${CMAKE_BINARY_DIR}/sanity
-  COMMENT "Building and running sanity test"
-)
-
-# heap-promote: exercise the Yukon stack-to-heap promotion pass in all three
-# modes (off / promote-all / heap-hints). The program self-checks and exits
-# non-zero on mismatch, so any divergence fails the target.
-add_custom_target(heap-promote
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/heap_hints.c -o ${CMAKE_BINARY_DIR}/heap_hints_off
-  COMMAND ${CMAKE_BINARY_DIR}/heap_hints_off
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 --stack-promote ${CMAKE_SOURCE_DIR}/test/heap_hints.c -o ${CMAKE_BINARY_DIR}/heap_hints_all
-  COMMAND ${CMAKE_BINARY_DIR}/heap_hints_all
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 --heap-hints ${CMAKE_SOURCE_DIR}/test/heap_hints.txt ${CMAKE_SOURCE_DIR}/test/heap_hints.c -o ${CMAKE_BINARY_DIR}/heap_hints_hinted
-  COMMAND ${CMAKE_BINARY_DIR}/heap_hints_hinted
-  COMMENT "Building and running the stack-to-heap promotion test (off/all/hinted)"
-)
-
-# keep-raw: exercise the keep-raw optimization for non-escaping malloc/calloc.
-# Keep-raw is ON by default; the test also builds a --no-keep-raw baseline. The
-# program self-checks and exits non-zero on mismatch, so any divergence between
-# the two builds fails the target -- keeping non-escaping objects raw must be
-# transparent.
-add_custom_target(keep-raw
-  COMMAND bash ${CMAKE_SOURCE_DIR}/test/keep_raw_events.sh ${CMAKE_INSTALL_PREFIX}/bin/alaska ${CMAKE_SOURCE_DIR}/test/keep_raw.c ${CMAKE_BINARY_DIR}
-  COMMENT "Building and running the keep-raw non-escaping malloc test (off/on)"
-)
+# Self-checking compiled tests: one file per test in test/targets/, which adds a
+# target of the file's name. A new test is a new file there, no line here or in
+# CI. compiled-tests runs them all, one at a time, and stops at the first failure.
+file(GLOB ALASKA_TEST_TARGETS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/test/targets/*.cmake)
+list(SORT ALASKA_TEST_TARGETS)
+set(ALASKA_TEST_RUNS)
+foreach(f ${ALASKA_TEST_TARGETS})
+  include(${f})
+  get_filename_component(t ${f} NAME_WE)
+  list(APPEND ALASKA_TEST_RUNS COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target ${t})
+endforeach()
+add_custom_target(compiled-tests ${ALASKA_TEST_RUNS} USES_TERMINAL)
 
 # keep-raw-events: build keep_raw.c off/on and assert (via the runtime event
 # counters) that the keep-raw build performs strictly fewer hallocs with
@@ -547,201 +529,6 @@ add_custom_target(keep-raw
 add_custom_target(keep-raw-events
   COMMAND bash ${CMAKE_SOURCE_DIR}/test/keep_raw_events.sh ${CMAKE_INSTALL_PREFIX}/bin/alaska ${CMAKE_SOURCE_DIR}/test/keep_raw.c ${CMAKE_BINARY_DIR}
   COMMENT "Comparing halloc counts with/without keep-raw (needs ALASKA_MEASURE=1 build)"
-)
-
-# refcount-collect: integration test that a handle with no references is
-# reclaimed automatically (in bounded time) by the background barrier thread,
-# with no explicit hfree and no forced barrier. The program self-checks and
-# exits non-zero if the collector does not free the garbage in time.
-add_custom_target(refcount-collect
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_collect.c -o ${CMAKE_BINARY_DIR}/refcount_collect
-  COMMAND ${CMAKE_BINARY_DIR}/refcount_collect
-  COMMENT "Building and running the refcount auto-reclamation integration test"
-)
-
-# refcount-collect-mt: the multithreaded counterpart. Several producer threads
-# create+drop handles and then park, alive, while the background collector
-# reclaims their garbage -- so the stop-the-world barrier must coordinate every
-# thread, not just main. Self-checks and exits non-zero on failure.
-add_custom_target(refcount-collect-mt
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_collect_mt.c -o ${CMAKE_BINARY_DIR}/refcount_collect_mt
-  COMMAND ${CMAKE_BINARY_DIR}/refcount_collect_mt
-  COMMENT "Building and running the multithreaded refcount auto-reclamation integration test"
-)
-
-# refcount-collect-cycle: integration test that a heap *cycle* of handles that
-# reference only each other -- which plain reference counting can never reclaim --
-# is collected automatically by Anchorage's background cycle collector, with no
-# explicit hfree and no forced barrier. Self-checks and exits non-zero on failure.
-add_custom_target(refcount-collect-cycle
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_collect_cycle.c -o ${CMAKE_BINARY_DIR}/refcount_collect_cycle
-  COMMAND ${CMAKE_BINARY_DIR}/refcount_collect_cycle
-  COMMENT "Building and running the cycle-collection auto-reclamation integration test"
-)
-
-# refcount-reclaim-reuse: regression test for a handle-reuse fault in the reclamation
-# path -- an explicitly hfree'd refcount-0 handle was left in the GC nullcount set, so a
-# later allocation that recycled its mapping slot could be reclaimed while live. Builds
-# and explicitly tears down linked lists across rounds (recycling slots while the
-# background collector runs) and self-checks integrity; exits non-zero on corruption.
-add_custom_target(refcount-reclaim-reuse
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_reclaim_reuse.c -o ${CMAKE_BINARY_DIR}/refcount_reclaim_reuse
-  COMMAND ${CMAKE_BINARY_DIR}/refcount_reclaim_reuse
-  COMMENT "Building and running the refcount reclamation handle-reuse regression test"
-)
-
-# refcount-elision: soundness gate for the compiler's reference-count barrier
-# elisions (Tier 1 non-handle stores, Tier 2 self-copies). Builds linked lists that
-# mix real child handles (whose inc must be kept) with non-handle fields (whose inc
-# is elided), churns the allocator to reuse any wrongly-freed slot, and re-verifies
-# integrity. The program self-checks and exits non-zero on any corruption / premature
-# free / leak / crash. (It uses the COMPILER-inserted store barriers, so it exercises
-# the elision passes themselves.)
-add_custom_target(refcount-elision
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_elision.c -o ${CMAKE_BINARY_DIR}/refcount_elision
-  COMMAND ${CMAKE_BINARY_DIR}/refcount_elision
-  COMMENT "Building and running the refcount barrier-elision soundness test"
-)
-
-# refcount-huge-children: regression test for huge-object dec-on-free. A huge container
-# (no Mapping -- the raw backing pointer is returned) full of handles used to leak its
-# children's refcounts on free because the dec-on-free scan keyed its base/size on the
-# Mapping. Fills a huge handle array, frees it, and checks each child (kept live by a
-# second array) dropped exactly one reference. Exits non-zero if any child was not dec'd.
-add_custom_target(refcount-huge-children
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_huge_children.c -o ${CMAKE_BINARY_DIR}/refcount_huge_children
-  COMMAND ${CMAKE_BINARY_DIR}/refcount_huge_children
-  COMMENT "Building and running the huge-object dec-on-free regression test"
-)
-
-# barrier-keeps-pin: an object the program pinned with alaska_pin stays pinned and in place across
-# barriers that found its handle on a stack, and moves once unpinned. Self-checks and exits
-# non-zero on a lost pin, a move while pinned, or no move after.
-add_custom_target(barrier-keeps-pin
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/barrier_keeps_pin.c -o ${CMAKE_BINARY_DIR}/barrier_keeps_pin
-  COMMAND ${CMAKE_BINARY_DIR}/barrier_keeps_pin
-  COMMENT "Building and running the barrier-keeps-pin test"
-)
-
-# driver-leftovers: a driver build that succeeds leaves the program and what was
-# asked for, not its intermediates.
-add_custom_target(driver-leftovers
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" bash ${CMAKE_SOURCE_DIR}/test/driver_leftovers.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/sanity.c ${CMAKE_BINARY_DIR}
-  COMMENT "Running the driver leftovers test"
-)
-
-# main-exit: a program whose main calls pthread_exit ends when its last worker
-# does, as glibc ends it, though the runtime's barrier thread lives on.
-add_custom_target(main-exit
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/main_exit.c -o ${CMAKE_BINARY_DIR}/main_exit
-  COMMAND timeout -s KILL 20 ${CMAKE_BINARY_DIR}/main_exit
-  COMMENT "Building and running the main-calls-pthread_exit test"
-)
-
-# pinned-cycle: a garbage cycle a stack slot held while the collector traced it is collected once
-# the slot is gone, though no count changes then. Self-checks.
-add_custom_target(pinned-cycle
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/pinned_cycle.c -o ${CMAKE_BINARY_DIR}/pinned_cycle
-  COMMAND ${CMAKE_BINARY_DIR}/pinned_cycle
-  COMMENT "Building and running the pinned cycle test"
-)
-
-# refcount-reclaim-notify: regression test for the stackscan reclaim with liballocs' free
-# hook defined but hfree not interposed (liballocs without lifetime policies). The reclaim
-# used to call the public hfree inside the barrier and deadlock on its own thread-cache
-# lock. Exits non-zero (SIGALRM) if the barrier hangs.
-add_custom_target(refcount-reclaim-notify
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_reclaim_notify.c -o ${CMAKE_BINARY_DIR}/refcount_reclaim_notify
-  COMMAND ${CMAKE_BINARY_DIR}/refcount_reclaim_notify
-  COMMENT "Building and running the reclaim-with-liballocs-hook regression test"
-)
-
-# computed-goto: a loop whose latch is an indirectbr (computed goto), whose
-# backedge place-safepoints cannot split. It must build and run (at -O3 and
-# -O0), and its latch must still poll.
-add_custom_target(computed-goto
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/computed_goto.c -o ${CMAKE_BINARY_DIR}/computed_goto
-  COMMAND ${CMAKE_BINARY_DIR}/computed_goto
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O0 ${CMAKE_SOURCE_DIR}/test/computed_goto.c -o ${CMAKE_BINARY_DIR}/computed_goto
-  COMMAND ${CMAKE_BINARY_DIR}/computed_goto
-  COMMAND bash ${CMAKE_SOURCE_DIR}/test/computed_goto.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/computed_goto.c ${CMAKE_BINARY_DIR}
-  COMMENT "Building and running the computed-goto loop test"
-)
-
-# own-libc: a program may define a libc function the stub links in (strchr,
-# strlen). Its own must win, the stub's strdup must keep the stub's strlen, and
-# the program must build and run.
-add_custom_target(own-libc
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 -fno-builtin ${CMAKE_SOURCE_DIR}/test/own_libc.c -o ${CMAKE_BINARY_DIR}/own_libc
-  COMMAND ${CMAKE_BINARY_DIR}/own_libc
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O0 -fno-builtin ${CMAKE_SOURCE_DIR}/test/own_libc.c -o ${CMAKE_BINARY_DIR}/own_libc
-  COMMAND ${CMAKE_BINARY_DIR}/own_libc
-  COMMENT "Building and running the own-libc-function test"
-)
-
-# transform-status: alaska-transform and the alaska driver must fail when a
-# step fails (a non-bitcode input, a program defining a runtime name), not
-# leave the untransformed bitcode behind and exit 0.
-add_custom_target(transform-status
-  COMMAND bash ${CMAKE_SOURCE_DIR}/test/transform_status.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_BINARY_DIR}
-  COMMENT "Checking that a failed alaska-transform step fails"
-)
-
-# transform-tempdir: alaska-transform must remove its temporary directory
-# (a copy of the bitcode per pass), on success and on failure.
-add_custom_target(transform-tempdir
-  COMMAND bash ${CMAKE_SOURCE_DIR}/test/transform_tempdir.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/computed_goto.c ${CMAKE_BINARY_DIR}
-  COMMENT "Checking that alaska-transform removes its temporary directory"
-)
-
-# barrier-restart: a thread blocked in read() while the periodic barrier
-# signals it must not see EINTR; the barrier's signal restarts the call.
-add_custom_target(barrier-restart
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/barrier_restart.c -o ${CMAKE_BINARY_DIR}/barrier_restart
-  COMMAND ${CMAKE_BINARY_DIR}/barrier_restart
-  COMMENT "Building and running the barrier system-call restart test"
-)
-
-# driver-status: a failed step of the driver (llc, the final link) fails it and
-# leaves no untransformed program at the output path.
-add_custom_target(driver-status
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" bash ${CMAKE_SOURCE_DIR}/test/driver_status.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/sanity.c ${CMAKE_BINARY_DIR}
-  COMMENT "Running the driver exit-status test"
-)
-
-# disable-tracking: alaska-transform refuses --disable-tracking on a refcount build
-# (without pin tracking and safepoints the collector frees objects in use), naming
-# the cause and the alternative; without refcounting the flag still works.
-add_custom_target(disable-tracking
-  COMMAND bash ${CMAKE_SOURCE_DIR}/test/disable_tracking.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/sanity.c ${CMAKE_BINARY_DIR}
-  COMMENT "Checking that --disable-tracking is refused on refcount builds"
-)
-
-# barrier-quiet: a loop with long stretches between polls, which the barrier's signal mostly
-# interrupts away from a poll, runs for about 2 s; nothing may appear on the program's stdout.
-# Self-checks and exits non-zero otherwise.
-add_custom_target(barrier-quiet
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/barrier_quiet.c -o ${CMAKE_BINARY_DIR}/barrier_quiet
-  COMMAND ${CMAKE_BINARY_DIR}/barrier_quiet
-  COMMENT "Building and running the barrier-quiet test"
-)
-
-# barrier-stderr: a thread that blocks the barrier's signal makes every barrier fail for about 3 s;
-# nothing may appear on the program's stdout, and stderr must say why exactly once. Self-checks and
-# exits non-zero otherwise.
-add_custom_target(barrier-stderr
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/barrier_stderr.c -o ${CMAKE_BINARY_DIR}/barrier_stderr
-  COMMAND ${CMAKE_BINARY_DIR}/barrier_stderr
-  COMMENT "Building and running the barrier-stderr test"
-)
-
-# refcount-thread-exit: regression test for a thread that ends in pthread_exit
-# staying registered, after which every barrier failed and nothing was reclaimed.
-# Exits non-zero if dropped handles are not reclaimed in time.
-add_custom_target(refcount-thread-exit
-  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/refcount_thread_exit.c -o ${CMAKE_BINARY_DIR}/refcount_thread_exit
-  COMMAND ${CMAKE_BINARY_DIR}/refcount_thread_exit
-  COMMENT "Building and running the pthread_exit thread-registry regression test"
 )
 
 # unit: run the compiler unit-test suite via tools/unittest.py

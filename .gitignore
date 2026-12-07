@@ -76,6 +76,7 @@ SPEC2017.tar.gz
 _deps
 CMakeFiles
 *.cmake
+!test/targets/*.cmake
 CMakeCache.txt
 *.a
 *.so*
