@@ -240,6 +240,7 @@ namespace alaska {
     // Allocate a new mapping
     Mapping *m = new_mapping();
     log_info("ThreadCache::halloc mapping=%p", m);
+    if (unlikely(m == nullptr)) return nullptr;  // the handle table is full
 
 #if ALASKA_ENABLE_REFCOUNT
     // Initialize the mapping with zero refcount for compiler's refcount tracking
@@ -346,6 +347,7 @@ namespace alaska {
     } else if (not old_was_handle and not new_data_is_huge) {
       // 4. huge -> handle - allocate a new handle, copy the data, and free the original huge object
       Mapping *m = new_mapping();                             // Allocate a new handle
+      if (m == nullptr) return nullptr;                       // Old one untouched
       new_data = this->allocate_backing_data(*m, new_size);   // Allocate
       if (new_data == nullptr) {                              // Old one untouched
         m->set_pointer(nullptr);
@@ -716,11 +718,13 @@ namespace alaska {
   }
 
   Mapping *ThreadCache::new_mapping(void) {
-    auto m = handle_slab->alloc();
+    // No slab if the table was full when this thread cache was made.
+    auto m = handle_slab != nullptr ? handle_slab->alloc() : nullptr;
 
     if (unlikely(m == NULL)) {
       auto new_handle_slab = runtime.handle_table.new_slab(this);
-      this->handle_slab->set_owner(NULL);
+      if (unlikely(new_handle_slab == nullptr)) return nullptr;  // the table is full: keep this slab
+      if (this->handle_slab != nullptr) this->handle_slab->set_owner(NULL);
       this->handle_slab = new_handle_slab;
       // This BETTER work!
       m = handle_slab->alloc();
