@@ -30,7 +30,11 @@ namespace alaska {
     HugeObjectAllocator(HugeAllocationStrategy strat);
     ~HugeObjectAllocator();
 
+    // Null for a size no mapping can hold (see fits).
     void* allocate(size_t size);
+    // Whether a huge object of `size` bytes can exist: its mapping (header, the
+    // liballocs reserve, rounded to a page) must not wrap around to a small one.
+    static bool fits(size_t size);
     // Free a huge allocation. Returns false if it was not managed by this heap.
     bool free(void* ptr);
     // Get the size of a huge allocation. Returns 0 if it was not managed by this heap.

@@ -544,6 +544,14 @@ void dump_thread_states(void) {
 
 
 
+// A barrier that fails says why on stderr (the program's stdout is its own), once per cause
+// for the process: a failed barrier is retried every few hundred ms. write(2), not stdio: a
+// thread that joined may have stopped inside stdio holding its lock.
+static void say_once(bool* said, const char* msg) {
+  if (__atomic_exchange_n(said, true, __ATOMIC_ACQ_REL)) return;
+  (void)!write(STDERR_FILENO, msg, strlen(msg));
+}
+
 bool alaska::barrier::begin(void) {
   // Pseudocode:
   //
@@ -598,6 +606,12 @@ bool alaska::barrier::begin(void) {
   while (true) {
     if (retries >= 1000) {
       success = false;
+      static bool said_timeout;
+      say_once(&said_timeout,
+          "alaska: barrier abandoned: a thread did not stop after 1000 SIGUSR2 signals (about a "
+          "second); usually it blocks SIGUSR2 (a library's helper thread, or pthread_sigmask in "
+          "the program). Unblock SIGUSR2 in it: the GC and compaction skip every round while it "
+          "does not answer.\n");
       break;
     }
     retries++;
@@ -613,7 +627,11 @@ bool alaska::barrier::begin(void) {
 
       if (state->join_status == ALASKA_JOIN_REASON_ABORT) {
         success = false;
-        printf("Abort barrier. Could not join all threads for some reason!\n");
+        static bool said_abort;
+        say_once(&said_abort,
+            "alaska: barrier abandoned: a thread was stopped in compiled code away from a poll, "
+            "where it cannot join (usually a very long stretch with no loop iteration or call); "
+            "the GC and compaction skip the round. Split that stretch with a call.\n");
       }
     });
     if (!sent_signal) break;

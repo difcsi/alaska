@@ -12,6 +12,7 @@
 
 #include <malloc.h>
 #include <stdlib.h>
+#include <stdint.h>
 
 #include <alaska/Heap.hpp>
 #include <alaska/HugeObjectAllocator.hpp>
@@ -46,7 +47,12 @@ namespace alaska {
 
 
 
+  bool HugeObjectAllocator::fits(size_t size) {
+    return size <= SIZE_MAX - (ALASKA_LIBALLOCS_INSERT_RESERVE + sizeof(HugeHeader) + 4095);
+  }
+
   void* HugeObjectAllocator::allocate(size_t size) {
+    if (!fits(size)) return nullptr;
     if (strat == HugeAllocationStrategy::MALLOC_BACKED) {
       return ::malloc(size);
     }
@@ -66,6 +72,7 @@ namespace alaska {
 
     // Allocate memory using mmap
     void* memory = alaska::mmap_alloc(mapping_size);
+    if (memory == nullptr) return nullptr;
 
     // Create a HugeHeader object to store metadata
     HugeHeader* header = reinterpret_cast<HugeHeader*>(memory);
