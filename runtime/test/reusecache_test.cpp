@@ -55,6 +55,20 @@ TEST_F(ReuseCacheTest, StashKeepsSlotLiveAndReuses) {
 }
 
 
+// A handle grown into a huge object gives its handle up, but a parent queued for
+// deferred dec-on-free may still have it recorded, so the slot is not re-handed
+// before the barrier: the next same-size alloc gets a different handle.
+TEST_F(ReuseCacheTest, HreallocToHugeHoldsSlot) {
+  void *h1 = t1->halloc(48);
+  void *big = t1->hrealloc(h1, alaska::huge_object_thresh);
+  ASSERT_EQ(nullptr, alaska::Mapping::from_handle_safe(big));
+
+  void *h2 = t1->halloc(48);
+  ASSERT_NE(h1, h2);
+  t1->hfree(big);
+}
+
+
 // The reused backing carries stale data; halloc must zero it.
 TEST_F(ReuseCacheTest, ReusedBackingIsZeroed) {
   // Request zeroing explicitly: tc->halloc defaults zero=false (only the public

@@ -199,6 +199,9 @@ static void *barrier_thread_func(void *) {
       // walk the object graph with the world stopped, so Anchorage does them in
       // the same barrier. Collect cycles less often than we compact -- tracing
       // is more expensive and only worthwhile once candidates have accumulated.
+      // A cycle root that a pin alone kept is a candidate again once this barrier's
+      // pins no longer hold it.
+      if (!no_gc_free) rt.cycle_collector.recheck_roots();
       if (!no_gc_free && tick % 20 == 0 && rt.cycle_collector.candidate_count() > 0) {
         rt.cycle_collector.collect(*tc);
       }
