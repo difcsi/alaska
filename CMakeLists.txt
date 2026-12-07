@@ -614,12 +614,21 @@ add_custom_target(refcount-huge-children
   COMMENT "Building and running the huge-object dec-on-free regression test"
 )
 
+# driver-status: a failed step of the driver (llc, the final link) fails it and
+# leaves no untransformed program at the output path.
+add_custom_target(driver-status
+  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" bash ${CMAKE_SOURCE_DIR}/test/driver_status.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/sanity.c ${CMAKE_BINARY_DIR}
+  COMMENT "Running the driver exit-status test"
+)
+
 # disable-tracking: alaska-transform refuses --disable-tracking on a refcount build
 # (without pin tracking and safepoints the collector frees objects in use), naming
 # the cause and the alternative; without refcounting the flag still works.
 add_custom_target(disable-tracking
   COMMAND bash ${CMAKE_SOURCE_DIR}/test/disable_tracking.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/sanity.c ${CMAKE_BINARY_DIR}
   COMMENT "Checking that --disable-tracking is refused on refcount builds"
+)
+
 # barrier-quiet: a loop with long stretches between polls, which the barrier's signal mostly
 # interrupts away from a poll, runs for about 2 s; nothing may appear on the program's stdout.
 # Self-checks and exits non-zero otherwise.
@@ -627,6 +636,8 @@ add_custom_target(barrier-quiet
   COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/barrier_quiet.c -o ${CMAKE_BINARY_DIR}/barrier_quiet
   COMMAND ${CMAKE_BINARY_DIR}/barrier_quiet
   COMMENT "Building and running the barrier-quiet test"
+)
+
 # barrier-stderr: a thread that blocks the barrier's signal makes every barrier fail for about 3 s;
 # nothing may appear on the program's stdout, and stderr must say why exactly once. Self-checks and
 # exits non-zero otherwise.
@@ -634,6 +645,8 @@ add_custom_target(barrier-stderr
   COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/barrier_stderr.c -o ${CMAKE_BINARY_DIR}/barrier_stderr
   COMMAND ${CMAKE_BINARY_DIR}/barrier_stderr
   COMMENT "Building and running the barrier-stderr test"
+)
+
 # refcount-thread-exit: regression test for a thread that ends in pthread_exit
 # staying registered, after which every barrier failed and nothing was reclaimed.
 # Exits non-zero if dropped handles are not reclaimed in time.
