@@ -363,7 +363,10 @@ unsigned long alaska_collect_cycles(void) {
   // creating one needs locks the barrier already holds.
   auto *tc = get_tc_r();
   unsigned long reclaimed = 0;
-  rt.with_barrier([&]() { reclaimed = rt.cycle_collector.collect(*tc); });
+  rt.with_barrier([&]() {
+    rt.cycle_collector.recheck_roots();
+    reclaimed = rt.cycle_collector.collect(*tc);
+  });
   return reclaimed;
 }
 

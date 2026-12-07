@@ -102,6 +102,13 @@ namespace alaska {
     // ThreadCache (do not wrap it in a LockedThreadCache).
     size_t collect(alaska::ThreadCache &tc);
 
+    // A node that only a root the count does not see (a pin) kept live in a
+    // collection is watched, not traced again at every collection. Each barrier
+    // calls this with the world stopped and this barrier's pins set: a watched
+    // node that is no longer a root becomes a candidate.
+    void recheck_roots(void);
+    size_t watched_count(void) const { return watched_roots.size(); }
+
     size_t candidate_count(void) const {
       return __atomic_load_n(&total_buffered, __ATOMIC_RELAXED);
     }
@@ -134,6 +141,9 @@ namespace alaska {
     void scan(alaska::ThreadCache &tc, alaska::Mapping *root);
     void scan_black(alaska::ThreadCache &tc, alaska::Mapping *root);
     void collect_white(alaska::ThreadCache &tc, alaska::Mapping *root, ck::vec<alaska::Mapping *> &out);
+    // Is `m` kept live by a reference the count does not see (a pin)?
+    bool is_root(alaska::Mapping *m);
+    bool try_register_candidate(alaska::Mapping *m);
 
     // Sparse color map: a handle not present is Black (the common case).
     Color color_of(alaska::Mapping *m) const;
@@ -182,6 +192,8 @@ namespace alaska {
     ck::vec<alaska::Mapping *> sb_children;
 
     size_t num_collected = 0;
+    ck::vec<alaska::Mapping *> uncounted_roots;  // kept live by is_root alone
+    ck::set<alaska::Mapping *> watched_roots;    // see recheck_roots
   };
 
 }  // namespace alaska

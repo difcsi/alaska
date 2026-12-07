@@ -614,6 +614,14 @@ add_custom_target(refcount-huge-children
   COMMENT "Building and running the huge-object dec-on-free regression test"
 )
 
+# pinned-cycle: a garbage cycle a stack slot held while the collector traced it is collected once
+# the slot is gone, though no count changes then. Self-checks.
+add_custom_target(pinned-cycle
+  COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 ${CMAKE_SOURCE_DIR}/test/pinned_cycle.c -o ${CMAKE_BINARY_DIR}/pinned_cycle
+  COMMAND ${CMAKE_BINARY_DIR}/pinned_cycle
+  COMMENT "Building and running the pinned cycle test"
+)
+
 # refcount-reclaim-notify: regression test for the stackscan reclaim with liballocs' free
 # hook defined but hfree not interposed (liballocs without lifetime policies). The reclaim
 # used to call the public hfree inside the barrier and deadlock on its own thread-cache
