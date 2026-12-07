@@ -28,6 +28,7 @@
 #include <alaska/gc_bitmaps.hpp>
 
 #include <ck/lock.h>
+#include <alaska/NoStop.h>
 #include <ck/map.h>
 #include <ck/set.h>
 #include <ck/vec.h>
@@ -705,6 +706,9 @@ static thread_local int in_barrier_handler = 0;
 static void alaska_barrier_signal_handler_impl(int sig, siginfo_t* info, void* ptr);
 
 static void alaska_barrier_signal_handler(int sig, siginfo_t* info, void* ptr) {
+  // In a no-stop region (see NoStop.h): not now. The orchestrator signals
+  // again until the thread joins.
+  if (sig == SIGUSR2 && alaska_no_stop_depth > 0) return;
   if (in_barrier_handler) return;
   in_barrier_handler = 1;
   alaska_barrier_signal_handler_impl(sig, info, ptr);

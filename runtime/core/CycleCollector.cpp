@@ -29,6 +29,7 @@
 
 #include <assert.h>  // ck/func.h uses assert() but does not include it
 #include <alaska/CycleCollector.hpp>
+#include <alaska/NoStop.h>
 #include <alaska/Runtime.hpp>
 #include <alaska/ThreadCache.hpp>
 
@@ -123,6 +124,8 @@ namespace alaska {
   void CycleCollector::register_candidate(alaska::Mapping *m) {
     if (m == nullptr) return;
     auto &sh = shard_for(m);
+    // collect() takes shard locks too, and allocates (see NoStop.h).
+    alaska::NoStopRegion ns;
     ck::scoped_lock l(sh.lock);
     if (sh.buffered.contains(m)) return;  // already buffered (dedup within the shard)
     sh.buffered.add(m);
@@ -136,6 +139,7 @@ namespace alaska {
     // the common hfree path off the shard locks entirely.
     if (__atomic_load_n(&total_buffered, __ATOMIC_RELAXED) == 0) return;
     auto &sh = shard_for(m);
+    alaska::NoStopRegion ns;
     ck::scoped_lock l(sh.lock);
     if (sh.buffered.contains(m)) {
       sh.buffered.remove(m);
