@@ -1,5 +1,7 @@
 #!/usr/bin/bash
 
+set -e
+
 PFX=$(realpath "$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )/../")
 LLVM_PFX=$(realpath "${PFX}/../llvm")
 OPT_BIN="${LLVM_PFX}/bin/opt"

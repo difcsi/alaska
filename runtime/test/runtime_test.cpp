@@ -6,6 +6,7 @@
 #include <alaska/Heap.hpp>
 
 #include <alaska/Runtime.hpp>
+#include <sys/mman.h>
 
 
 #define DUMMY_THREADCACHE ((alaska::ThreadCache*)0x1000UL)
@@ -320,4 +321,23 @@ TEST_F(RuntimeTest, HandleSlabQueueRemoveEnd) {
   queue.remove(slab3);
   ASSERT_EQ(queue.pop(), slab1);
   ASSERT_EQ(queue.pop(), slab2);
+}
+
+
+// A table the kernel will not let grow (here something is mapped just past it) gives no slab,
+// instead of aborting; once there is room it grows again.
+TEST_F(RuntimeTest, TableThatCannotGrowGivesNoSlab) {
+  auto& ht = runtime.handle_table;
+  for (size_t i = 0; i < alaska::HandleTable::initial_capacity; i++)
+    ASSERT_NE(ht.fresh_slab(DUMMY_THREADCACHE), nullptr);
+  void* past = (char*)ht.get_base() + ht.capacity() * alaska::HandleTable::slab_size;
+  void* block = mmap(past, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  ASSERT_EQ(block, past);
+
+  EXPECT_EQ(ht.fresh_slab(DUMMY_THREADCACHE), nullptr);
+  EXPECT_EQ(ht.new_slab(DUMMY_THREADCACHE), nullptr);
+  EXPECT_EQ(ht.capacity(), alaska::HandleTable::initial_capacity);
+
+  munmap(block, 4096);
+  EXPECT_NE(ht.fresh_slab(DUMMY_THREADCACHE), nullptr);
 }
