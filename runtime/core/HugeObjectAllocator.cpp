@@ -66,6 +66,7 @@ namespace alaska {
 
     // Allocate memory using mmap
     void* memory = alaska::mmap_alloc(mapping_size);
+    if (memory == nullptr) return nullptr;
 
     // Create a HugeHeader object to store metadata
     HugeHeader* header = reinterpret_cast<HugeHeader*>(memory);

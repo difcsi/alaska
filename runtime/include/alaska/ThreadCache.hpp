@@ -34,7 +34,10 @@ namespace alaska {
     ThreadCache(int id, alaska::Runtime &rt);
 
     void *halloc(size_t size, bool zero = false);
-    void *hrealloc(void *handle, size_t new_size);
+    // Null if the new object cannot be had; the old one is then as it was. A
+    // handle grown into a huge object is freed: `leaving` gets its backing first,
+    // once the new object exists.
+    void *hrealloc(void *handle, size_t new_size, void (*leaving)(void *base) = nullptr);
     void hfree(void *handle);
 
 #if ALASKA_ENABLE_REFCOUNT

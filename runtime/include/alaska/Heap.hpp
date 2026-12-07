@@ -93,7 +93,7 @@ namespace alaska {
 
 
 
-  // allocate pages to fit `bytes` bytes from the kernel.
+  // allocate pages to fit `bytes` bytes from the kernel; null if it refuses.
   void *mmap_alloc(size_t bytes);
   // free pages allocated by mmap_alloc
   void mmap_free(void *ptr, size_t bytes);

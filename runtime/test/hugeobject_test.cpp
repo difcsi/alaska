@@ -31,6 +31,12 @@ TEST_F(HugeObjectTest, AllocateAndDeallocate) {
   ASSERT_TRUE(true);
 }
 
+// A mapping the kernel refuses (here, more than the address space) fails the
+// allocation; it does not end the program.
+TEST_F(HugeObjectTest, RefusedMappingFails) {
+  EXPECT_EQ(allocator.allocate(SIZE_MAX / 2), nullptr);
+}
+
 TEST_F(HugeObjectTest, AllocateZeroSize) {
   // Allocate a zero-sized object
   void* ptr = allocator.allocate(0);
