@@ -59,6 +59,14 @@ define void @full_atomic_long(ptr %d, i64 %v) {
   ret void
 }
 
+; x.store(x.load()) of a std::atomic<T*> is no self-copy: another thread's exchange can
+; come between the load and the store.
+define void @full_atomic_self_copy(ptr %d) {
+  %v = load atomic i64, ptr %d seq_cst, align 8
+  store atomic i64 %v, ptr %d seq_cst, align 8
+  ret void
+}
+
 ; A stack slot takes no barrier (volatile: the store is kept).
 define void @none_alloca_long(i64 %v) {
   %s = alloca i64

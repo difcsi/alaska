@@ -373,7 +373,7 @@ inline bool isAlaskaTranslate(const llvm::CallBase *cb) {
 //
 // SOUND and conservative (a wrong "yes" drops a net decrement -> premature free, or a
 // net increment -> leak). We restrict to the case that is locally provable:
-//   (1) the stored value is a non-volatile load L;
+//   (1) the stored value is a non-volatile, non-atomic load L, and S is neither;
 //   (2) L and S are in the SAME basic block, L before S -- the "window" between them is
 //       then exactly the straight-line instructions, with no control flow or loop
 //       back-edge to reason about (cross-block self-copies are left instrumented);
@@ -388,10 +388,11 @@ inline bool isAlaskaTranslate(const llvm::CallBase *cb) {
 inline bool storeIsRedundantSelfCopy(llvm::StoreInst *S, const llvm::DataLayout &DL) {
   using namespace llvm;
 
-  // (1) value being stored is a non-volatile load.
+  // (1) value being stored is a non-volatile load. Not an atomic one either: another
+  // thread's exchange between L and S decs the value L read, which S then stores uncounted.
   auto *L = dyn_cast<LoadInst>(S->getValueOperand()->stripPointerCasts());
   if (!L) return false;
-  if (L->isVolatile() || S->isVolatile()) return false;
+  if (L->isVolatile() || S->isVolatile() || L->isAtomic() || S->isAtomic()) return false;
 
   // (2) same basic block, L before S.
   if (L->getParent() != S->getParent()) return false;
