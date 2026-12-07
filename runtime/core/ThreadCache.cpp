@@ -22,7 +22,7 @@
 // Drop a freed handle from the GC's zero-refcount nullcount set (defined in
 // rt/refcount.cpp, which is only linked into libalaska -- the reverse of the
 // core->rt dependency -- so it is weak and the call is address-guarded, mirroring
-// CycleCollector.cpp's use of alaska_nullcount_add). Lets hfree keep the nullcount
+// CycleCollector.cpp's weak bridges). Lets hfree keep the nullcount
 // set in step with slot reuse.
 extern "C" void alaska_nullcount_forget(void *handle) __attribute__((weak));
 
@@ -45,6 +45,8 @@ extern "C" void alaska_dec_refcount(void *handle) __attribute__((weak));
 // ThreadCache::drain_inc calls it when a deferred (possibly coalesced) increment lifts a
 // handle back off refcount 0, mirroring the eager inc fast path in translate.cpp.
 extern "C" void alaska_inc_refcount_nullcount(void *handle) __attribute__((weak));
+// Record a handle as zero-refcount (rt/refcount.cpp; weak + address-guarded likewise).
+extern "C" void alaska_nullcount_add(void *handle) __attribute__((weak));
 #endif
 
 // Number of bytes to reserve at the END of every sized backing allocation for a
@@ -631,10 +633,12 @@ namespace alaska {
       }
       deferred_frees.clear_with_capacity();
       deferred_bytes = 0;
-      // Barriers that keep failing leave these slots in the quarantine: said once.
+      // Barriers that keep failing leave these slots in the quarantine: said once, and only
+      // after one has failed since the last rotation (a fast free loop fills it between two).
       static constexpr size_t kQuarantineWarn = 1 << 20;
       static int said = 0;
       if ((size_t)quarantine_cur.size() >= kQuarantineWarn &&
+          this->runtime.barrier_manager->failed_count != quarantine_fails &&
           !__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
         fprintf(stderr,
             "alaska: over %zu freed handle slots wait for a barrier to reuse them, and none has "
@@ -670,6 +674,7 @@ namespace alaska {
     for (auto *m : quarantine_cur)
       quarantine_prev.push(m);
     quarantine_cur.clear_with_capacity();
+    quarantine_fails = this->runtime.barrier_manager->failed_count;
   }
 
   // Apply this thread's deferred increments (see ThreadCache::defer_inc) in FIFO order. CALLER
@@ -695,11 +700,18 @@ namespace alaska {
 #endif
       int new_count = m->add_refcount(1);
 #if ALASKA_ENABLE_CYCLE_COLLECTION
-      // Resurrection fixup (mirrors the eager inc fast path in translate.cpp): a deferred
-      // increment that lifts a handle off refcount 0 must drop it from the nullcount set so the
-      // barrier reclaim does not free a now-live handle.
-      if (new_count >= 1 && m->is_on_nullcount() && &alaska_inc_refcount_nullcount)
-        alaska_inc_refcount_nullcount(m->to_handle());
+      // Decrements are eager, so one may have run before an increment logged ahead of it. Put
+      // the GC's sets right as that decrement would have left them in program order: brought
+      // back to 0 (the decrement wrapped the count), the handle goes on the nullcount set;
+      // lifted off 0 (the decrement landed on 0, not above), it leaves the set -- so the reclaim
+      // does not free a live handle -- and becomes a cycle candidate. In a barrier this takes a
+      // candidate shard's lock, which no parked mutator holds (NoStop.h).
+      if (new_count == 0) {
+        if (&alaska_nullcount_add) alaska_nullcount_add(m->to_handle());
+      } else if (m->is_on_nullcount()) {
+        if (&alaska_inc_refcount_nullcount) alaska_inc_refcount_nullcount(m->to_handle());
+        runtime.cycle_collector.register_candidate(m);
+      }
 #else
       (void)new_count;
 #endif

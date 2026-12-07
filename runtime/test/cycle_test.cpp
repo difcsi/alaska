@@ -31,6 +31,8 @@ namespace {
     // to's reference count (see CycleTest::link).
     std::map<alaska::Mapping *, std::vector<alaska::Mapping *>> edges;
     std::set<alaska::Mapping *> freed;
+    // Leave proven members to the default reclaim, which lists them in `proven`.
+    bool keep_proven = false;
 
    protected:
     void visit_children(alaska::ThreadCache &, alaska::Mapping *m,
@@ -46,7 +48,10 @@ namespace {
       return m != nullptr && freed.find(m) == freed.end();
     }
 
-    void reclaim(alaska::ThreadCache &, alaska::Mapping *m) override { freed.insert(m); }
+    void reclaim(alaska::ThreadCache &tc, alaska::Mapping *m) override {
+      if (keep_proven) alaska::CycleCollector::reclaim(tc, m);
+      else freed.insert(m);
+    }
   };
 
 }  // namespace
@@ -111,6 +116,34 @@ TEST_F(CycleTest, GarbageCycleIsCollected) {
   ASSERT_TRUE(is_freed(b));
   ASSERT_EQ(coll->candidate_count(), 0u);
   ASSERT_EQ(coll->total_collected(), 2u);
+}
+
+
+// A proven member's out-edges are gone after collection, even the one to a live
+// object (so its reclaim must not drop them again), and restore_proven puts every
+// one of them back.
+TEST_F(CycleTest, ProvenMembersRestore) {
+  auto *a = node();
+  auto *b = node();
+  auto *l = node();
+  link(a, b);
+  link(b, a);
+  link(b, l);
+  l->inc_refcount();  // l is also held from outside
+  coll->keep_proven = true;
+  coll->register_candidate(a);
+
+  ASSERT_EQ(coll->collect(*tc), 2u);
+  ASSERT_EQ(coll->proven.size(), 2);
+  ASSERT_EQ(a->get_refcount(), 0u);
+  ASSERT_EQ(b->get_refcount(), 0u);
+  ASSERT_EQ(l->get_refcount(), 1u);
+
+  coll->restore_proven(*tc);
+  ASSERT_EQ(coll->proven.size(), 0);
+  ASSERT_EQ(a->get_refcount(), 1u);
+  ASSERT_EQ(b->get_refcount(), 1u);
+  ASSERT_EQ(l->get_refcount(), 2u);
 }
 
 
@@ -349,3 +382,18 @@ TEST_F(CycleTest, ForgottenHandleIsDropped) {
   ASSERT_EQ(reclaimed, 0u);
   ASSERT_FALSE(is_freed(a));
 }
+
+
+#if ALASKA_ENABLE_DEFER_RC
+// A logged increment that lifts a handle off 0 makes it a cycle candidate: the
+// (eager) decrement it precedes in program order landed on 0 instead of above it,
+// and so registered none.
+TEST_F(CycleTest, DrainLiftingOffZeroRegistersCandidate) {
+  auto *a = node();
+  a->set_on_nullcount(true);
+  ASSERT_TRUE(tc->defer_inc(a));
+  tc->drain_inc();
+  EXPECT_EQ(a->get_refcount(), 1u);
+  EXPECT_EQ(runtime.cycle_collector.candidate_count(), 1u);
+}
+#endif

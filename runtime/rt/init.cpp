@@ -201,8 +201,15 @@ static void *barrier_thread_func(void *) {
       // walk the object graph with the world stopped, so Anchorage does them in
       // the same barrier. Collect cycles less often than we compact -- tracing
       // is more expensive and only worthwhile once candidates have accumulated.
-      // A cycle root that a pin alone kept is a candidate again once this barrier's
-      // pins no longer hold it.
+      //
+      // First add the globals to the present set: each participant marked its own stack +
+      // registers when it parked, but no one scans the data/BSS segment, so a handle rooted only
+      // in a global would be reclaimed below, and the collector would take a cycle member held
+      // there for garbage. World-stopped, so these marks are committed before either reads them
+      // (and present was cleared at the top of this tick).
+      alaska_gc_scan_globals_present();
+      // A cycle root that a pin or a global alone kept is a candidate again once this
+      // barrier's roots no longer hold it.
       if (!no_gc_free) rt.cycle_collector.recheck_roots();
       if (!no_gc_free && tick % 20 == 0 && rt.cycle_collector.candidate_count() > 0) {
         rt.cycle_collector.collect(*tc);
@@ -219,12 +226,6 @@ static void *barrier_thread_func(void *) {
       // refcount / refcount-anchorage build does pure reference counting and never
       // reclaims here, so it also skips maintaining the nullcount map (see
       // alaska_inc_refcount/alaska_dec_refcount).
-      //
-      // First add the globals to the present set: each participant marked its own stack +
-      // registers when it parked, but no one scans the data/BSS segment, so a handle rooted only
-      // in a global would be reclaimed here. World-stopped, so these marks are committed before
-      // the scan below (and present was cleared at the top of this tick).
-      alaska_gc_scan_globals_present();
       alaska::reclaim_dead_handles(*tc);
 #endif
     });
@@ -250,19 +251,69 @@ static void alaska_stop_barrier_thread(void) {
   barrier_thread_should_stop = 1;
   // Not when the barrier thread itself ends the process (only_a_dead_main_left).
   if (!pthread_equal(pthread_self(), barrier_thread)) pthread_join(barrier_thread, NULL);
-#if ALASKA_ENABLE_REFCOUNT
+#if ALASKA_ENABLE_DEFER_RC
   // Final flush of the deferred-RC increment logs now that the periodic barrier is gone, so the
   // exit-time event dump / handle census reflect every increment -- otherwise the last <=1 epoch
   // of logged-but-undrained increments would undercount refcounts in deferred mode (skewing
-  // handles_nonzero_rc and incref). Best-effort: at process shutdown this thread is effectively
-  // alone (same reasoning as the quiesce above) and add_refcount is atomic. A no-op in eager
-  // mode (every inc_log is empty).
+  // handles_nonzero_rc and incref). In a barrier, like every drain: the other threads may still
+  // be running and appending to their logs, which an unstopped drain would race (dropping the
+  // entries appended after it read a head, which it then resets).
+  // The barrier thread ends the process only once it is alone, with a main that cannot stop.
   auto &rt = alaska::Runtime::get();
-  for (auto *tcx : rt.tcs)
-    tcx->drain_inc();
+  bool drained = false;
+  auto drain = [&]() {
+    for (auto *tcx : rt.tcs)
+      tcx->drain_inc();
+    drained = true;
+  };
+  if (pthread_equal(pthread_self(), barrier_thread))
+    drain();
+  else
+    rt.with_barrier(drain, /*force=*/true);
+  if (!drained)
+    fprintf(stderr, "alaska: could not stop the world at exit; the last deferred increments "
+                    "stay unapplied, so the exit-time counts are low\n");
 #endif
 }
 #endif  // ALASKA_BARRIER_THREAD_ENABLED
+
+#if ALASKA_BARRIER_THREAD_ENABLED
+static bool barrier_thread_started = false;  // fork_child makes it again
+#endif
+
+// fork(): every lock of the runtime is taken before the fork, in the order code
+// nests them (a barrier's order first, so a fork waits for a barrier to end and
+// none starts across it), and released after it, in the parent and the child
+// alike, so the child finds every structure whole and no lock held by a thread it
+// does not have. The child's other threads are gone: the registry keeps the
+// calling thread alone, and the barrier thread, if the parent had one, is made
+// again. Their caches stay, as a stopped thread's do: the child's barriers drain
+// their queues. glibc runs no handler for vfork or posix_spawn, whose child shares
+// the parent's memory till it execs.
+static void fork_prepare(void) {
+  auto &rt = alaska::Runtime::get();
+  rt.fork_lock_thread_caches();
+  alaska::barrier::fork_prepare();
+  rt.fork_lock_allocators();
+}
+
+static void fork_parent(void) {
+  auto &rt = alaska::Runtime::get();
+  rt.fork_unlock_allocators();
+  alaska::barrier::fork_parent();
+  rt.fork_unlock_thread_caches();
+}
+
+static void fork_child(void) {
+  auto &rt = alaska::Runtime::get();
+  rt.fork_unlock_allocators();
+  alaska::barrier::fork_child();
+  rt.fork_unlock_thread_caches();
+#if ALASKA_BARRIER_THREAD_ENABLED
+  if (barrier_thread_started && !barrier_thread_should_stop)
+    pthread_create(&barrier_thread, NULL, barrier_thread_func, NULL);
+#endif
+}
 
 void __attribute__((constructor(102))) alaska_init(void) {
   // Allocate the runtime simply by creating a new instance of it. Everywhere
@@ -288,8 +339,10 @@ void __attribute__((constructor(102))) alaska_init(void) {
   // running, unpinned main thread's objects -- the intermittent startup binarytrees crash.
   alaska_barrier_register_self();
   pthread_create(&barrier_thread, NULL, barrier_thread_func, NULL);
+  barrier_thread_started = true;
   atexit(alaska_stop_barrier_thread);
 #endif
+  pthread_atfork(fork_prepare, fork_parent, fork_child);
 }
 
 void __attribute__((destructor)) alaska_deinit(void) {}

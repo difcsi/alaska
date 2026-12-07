@@ -76,6 +76,10 @@ namespace alaska {
 
     inline uint64_t get_allocated_page_count(void) const { return alloc_count; }
 
+    // fork(): held across it, so the child finds the free list whole.
+    void fork_lock(void) { lock.lock(); }
+    void fork_unlock(void) { lock.unlock(); }
+
    private:
     struct FreePage {
       FreePage *next;
@@ -173,6 +177,17 @@ namespace alaska {
     long compact_locality_pages(void);
 
     long jumble();
+
+    // fork(): held across it, so the child finds the heap whole (the heap's lock
+    // before the page manager's, as a page is found under it).
+    void fork_lock(void) {
+      lock.lock();
+      pm.fork_lock();
+    }
+    void fork_unlock(void) {
+      pm.fork_unlock();
+      lock.unlock();
+    }
 
    private:
     template <typename T, typename Fn>

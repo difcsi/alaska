@@ -128,8 +128,12 @@ extern "C" int pthread_create(pthread_t* __restrict thread, const pthread_attr_t
   return rc;
 }
 
+// Main too: one that called pthread_exit is a zombie until the process ends,
+// and would hold up every barrier for a second, which then fails.
 static void __attribute__((constructor(102))) __thread_tracking_init(void) {
+  pthread_once(&alaska_leave_once, alaska_leave_key_init);
   alaska::thread_tracking::join();
+  pthread_setspecific(alaska_leave_key, (void*)1);
 }
 
 static void __attribute__((destructor)) __alaska_tracking_deinit(void) {
