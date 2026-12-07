@@ -63,6 +63,14 @@ namespace alaska {
   extern long translation_hits;
   extern long translation_misses;
 
+  // The barrier's holds: one bit per handle-table slot, set for every handle a
+  // stopped thread has (see HandleTable::hold). Kept apart from the mapping's
+  // pinned bit, which is the program's own (alaska_pin), so that a barrier
+  // letting go of its handles never takes a program's pin away.
+  extern uint64_t *barrier_holds;
+  extern uintptr_t barrier_holds_base;
+  extern size_t barrier_holds_slots;
+
   using handle_id_t = uint64_t;
 
 
@@ -173,10 +181,17 @@ namespace alaska {
     bool is_free(void) const { return alt.invl; }
 
 
+    // Pinned by the program, or held by a barrier: either keeps it in place.
     bool is_pinned(void) const {
       uint64_t w = __atomic_load_n(
           reinterpret_cast<uint64_t *>(const_cast<Mapping *>(this)), __ATOMIC_ACQUIRE);
-      return (w & kPinnedBit) != 0;
+      return (w & kPinnedBit) != 0 || is_held();
+    }
+    bool is_held(void) const {
+      uint64_t *bm = __atomic_load_n(&barrier_holds, __ATOMIC_ACQUIRE);
+      size_t i = ((uintptr_t)this - barrier_holds_base) / sizeof(Mapping);
+      if (bm == nullptr || i >= barrier_holds_slots) return false;
+      return (__atomic_load_n(&bm[i / 64], __ATOMIC_ACQUIRE) >> (i % 64)) & 1;
     }
     void set_pinned(bool to) {
       auto *w = reinterpret_cast<uint64_t *>(this);
