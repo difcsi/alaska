@@ -130,6 +130,21 @@ namespace alaska {
     __atomic_fetch_add(&total_buffered, 1, __ATOMIC_RELAXED);
   }
 
+  // register_candidate from inside a barrier: a mutator parked mid-register_candidate
+  // may hold the shard's lock, so never wait for it (as collect() does not). False if
+  // it is held; the caller tries again at the next barrier.
+  bool CycleCollector::try_register_candidate(alaska::Mapping *m) {
+    auto &sh = shard_for(m);
+    if (sh.lock.try_lock() != 0) return false;
+    if (not sh.buffered.contains(m)) {
+      sh.buffered.add(m);
+      sh.roots.push(m);
+      __atomic_fetch_add(&total_buffered, 1, __ATOMIC_RELAXED);
+    }
+    sh.lock.unlock();
+    return true;
+  }
+
   void CycleCollector::forget(alaska::Mapping *m) {
     if (m == nullptr) return;
     // Fast path: nothing is buffered anywhere, so there is nothing to forget. Keeps
@@ -176,7 +191,10 @@ namespace alaska {
       // from a thread stack, which the barrier marked for us. Stack references
       // are not counted in the refcount (deferred reference counting, cf.
       // Deutsch & Bobrow), so pinning is how we see them here.
-      if (s->get_refcount() > 0 || s->is_pinned()) {
+      if (s->get_refcount() > 0 || is_root(s)) {
+        // Live only by a root the count does not see: nothing tells the collector
+        // when that root goes, so it is watched (see recheck_roots).
+        if (s->get_refcount() == 0) uncounted_roots.push(s);
         scan_black(tc, s);
       } else {
         set_color(s, Color::White);
@@ -186,6 +204,24 @@ namespace alaska {
           trace_stack.push(t);
       }
     }
+  }
+
+  bool CycleCollector::is_root(alaska::Mapping *m) { return m->is_pinned(); }
+
+  void CycleCollector::recheck_roots(void) {
+    ck::vec<alaska::Mapping *> gone;
+    for (auto *s : watched_roots) {
+      // Freed, recycled or at 0 (the zero-refcount set has it then), or still a
+      // root: done with it, or not yet. A recycled slot made a candidate is only
+      // a wasted trace.
+      if (!is_collectable(s) || s->get_refcount() == 0) {
+        gone.push(s);
+      } else if (!is_root(s) && try_register_candidate(s)) {
+        gone.push(s);
+      }
+    }
+    for (auto *s : gone)
+      watched_roots.remove(s);
   }
 
   // ScanBlack(S), iterative. Restores the refcounts that mark_gray subtracted
@@ -231,6 +267,7 @@ namespace alaska {
 
   size_t CycleCollector::collect(alaska::ThreadCache &tc) {
     ck::vec<alaska::Mapping *> to_free;
+    uncounted_roots.clear_with_capacity();
 
     {
       // Drain the per-handle candidate shards into the working buffer. The world is
@@ -281,6 +318,11 @@ namespace alaska {
         collect_white(tc, s, to_free);
       }
     }
+
+    // A cycle that only a pin kept alive this time is garbage once the pin goes,
+    // with no count changing to make it a candidate again: watch its root.
+    for (auto *s : uncounted_roots)
+      if (s->get_refcount() > 0) watched_roots.add(s);
 
     // Hand the reclaimed handles to the stackscan reclaim path. reclaim() takes the
     // (separate) nullcount lock; we are still inside the barrier, so the world
