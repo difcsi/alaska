@@ -94,9 +94,10 @@ namespace alaska {
     HandleTable(const alaska::Configuration &config);
     ~HandleTable(void);
 
-    // Allocate a fresh slab, resizing the table if necessary.
+    // Allocate a fresh slab, resizing the table if necessary. Null if it cannot grow.
     alaska::HandleSlab *fresh_slab(ThreadCache *new_owner);
     // Get *some* unowned slab, the amount of free entries currently doesn't really matter.
+    // Null if there is none and the table cannot grow.
     alaska::HandleSlab *new_slab(ThreadCache *new_owner);
     alaska::HandleSlab *get_slab(slabidx_t idx);
     // Given a mapping, return the index of the slab it belongs to.
@@ -176,7 +177,7 @@ namespace alaska {
 
 
    private:
-    void grow();
+    bool grow();
     bool do_mlock = false;
 
     // A lock for the handle table
