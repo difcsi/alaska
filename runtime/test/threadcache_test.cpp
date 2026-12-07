@@ -8,6 +8,7 @@
 
 #include <alaska/ThreadCache.hpp>
 #include <alaska/Runtime.hpp>
+#include <sys/mman.h>
 
 class ThreadCacheTest : public ::testing::Test {
  public:
@@ -220,5 +221,37 @@ TEST_F(ThreadCacheTest, FullHeapFails) {
   EXPECT_EQ(t1->hrealloc(huge, 2000), nullptr);
   EXPECT_EQ(((unsigned char *)huge)[alaska::huge_object_thresh + 4095], 0x5a);
   EXPECT_NE(t1->halloc(16), nullptr);
+  t1->hfree(huge);
+}
+
+// With every slot of a table that cannot grow in use, an allocation fails and leaves what it was
+// given as it was, instead of aborting; a freed slot can be used again.
+TEST_F(ThreadCacheTest, FullHandleTableFails) {
+  size_t big = alaska::huge_object_thresh + 4096;
+  void *huge = t1->halloc(big);
+  ASSERT_NE(huge, nullptr);
+  memset(huge, 0x5a, big);
+  auto &ht = rt.handle_table;
+  void *past = (char *)ht.get_base() + ht.capacity() * alaska::HandleTable::slab_size;
+  void *block = mmap(past, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  ASSERT_EQ(block, past);
+
+  std::vector<void *> hs;
+  void *h;
+  while ((h = t1->halloc(16)) != nullptr) {
+    hs.push_back(h);
+    ASSERT_LE(hs.size(), ht.capacity() * alaska::HandleTable::slab_capacity);
+  }
+  EXPECT_EQ(t1->halloc(16, true), nullptr);
+  EXPECT_EQ(t1->hrealloc(huge, 16), nullptr);
+  EXPECT_EQ(((unsigned char *)huge)[big - 1], 0x5a);
+
+  t1->hfree(hs.back());
+  hs.pop_back();
+  EXPECT_NE((h = t1->halloc(16)), nullptr);
+  hs.push_back(h);
+
+  munmap(block, 4096);
+  for (void *x : hs) t1->hfree(x);
   t1->hfree(huge);
 }
