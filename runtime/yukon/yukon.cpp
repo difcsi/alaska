@@ -104,8 +104,11 @@ static void setup_signal_handlers(void) {
   // Go to the `barrier_signal_handler`
   sa.sa_sigaction = yukon_signal_handler;
   // Attach this action on two signals:
-  assert(sigaction(SIGSEGV, &sa, NULL) == 0);
-  assert(sigaction(SIGUSR2, &sa, NULL) == 0);
+  // Not in an assert: a build with NDEBUG would drop the calls along with the check.
+  if (sigaction(SIGSEGV, &sa, NULL) != 0 || sigaction(SIGUSR2, &sa, NULL) != 0) {
+    perror("yukon: sigaction");
+    abort();
+  }
 
 
   int dump_interval_ms = 10;

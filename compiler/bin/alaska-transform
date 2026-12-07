@@ -55,6 +55,16 @@ parser.add_argument('--no-keep-raw', dest='no_keep_raw', action='store_true',
 
 args = parser.parse_args()
 
+# Pin tracking and the safepoints (alaska-tracking) are what keep an object a
+# translation still points into from being freed by the refcount collector, or
+# moved: without them, a refcount build frees objects in use.
+if args.disable_tracking and @ALASKA_ENABLE_REFCOUNT_PY@ and not args.baseline:
+  sys.stderr.write(
+    "alaska-transform: --disable-tracking is refused on this refcount build: without pin "
+    "tracking and safepoints the collector can free an object compiled code still uses. "
+    "Drop the flag, or use a build without ALASKA_ENABLE_REFCOUNT (the noservice preset).\n")
+  sys.exit(1)
+
 # The stack-promote pass reads these from the environment (inherited by opt).
 if args.heap_hints is not None:
   os.environ['ALASKA_HEAP_HINTS'] = os.path.realpath(args.heap_hints)
@@ -170,8 +180,10 @@ if not args.baseline:
   # even if earlier passes introduced new alaska.* markers.
   passes.append('alaska-lower')
 
-  # Inlining messes up reference counting (for now), so skip it
-  if not args.disable_inlining and False:
+  # Inline the translate/refcount fast paths last: the refcount passes look
+  # through alaska_translate() calls to tell stack and sret slots from heap ones,
+  # and an inlined translation hides them.
+  if not args.disable_inlining:
     passes.append('alaska-inline')
 
 

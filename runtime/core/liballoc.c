@@ -1,4 +1,5 @@
 #include <alaska/liballoc.h>
+#include <alaska/NoStop.h>
 #include <pthread.h>
 #include <sys/mman.h>
 
@@ -63,6 +64,9 @@
 
 static pthread_mutex_t liballoc_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+// Defined here, in the core's first user: see NoStop.h.
+__attribute__((tls_model("initial-exec"))) __thread int alaska_no_stop_depth = 0;
+
 
 /** This function is supposed to lock the memory data structures. It
  * could be as simple as disabling interrupts or acquiring a spinlock.
@@ -72,6 +76,8 @@ static pthread_mutex_t liballoc_mutex = PTHREAD_MUTEX_INITIALIZER;
  * failure.
  */
 static int liballoc_lock() {
+  // The barrier callback allocates too: never stop a thread holding the lock.
+  alaska_no_stop_enter();
   pthread_mutex_lock(&liballoc_mutex);
   return 0;
 }
@@ -84,6 +90,7 @@ static int liballoc_lock() {
  */
 static int liballoc_unlock() {
   pthread_mutex_unlock(&liballoc_mutex);
+  alaska_no_stop_leave();
   return 0;
 }
 
