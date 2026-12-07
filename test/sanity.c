@@ -15,6 +15,8 @@ int main() {
   printf("&x=0x%zx, refcount=%lu\n", (uintptr_t)x, SANITY_REFCOUNT(x));
   if (hcalloc(SIZE_MAX / 2 + 2, 2) != NULL) {
     printf("hcalloc did not catch an overflowing size\n");
+    return 1;
+  }
   if (!alaska_is_handle(x)) {
     printf("x is not a handle\n");
     return 1;
