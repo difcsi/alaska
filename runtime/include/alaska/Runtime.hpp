@@ -92,7 +92,15 @@ namespace alaska {
     int handle_fault(uint64_t handle);
 
 
-    // `force` skips the minimum interval between barriers.
+    // fork(): every thread cache's lock, as a barrier takes them, so a fork waits
+    // for a barrier to end and none starts across it.
+    void fork_lock_thread_caches(void) { lock_all_thread_caches(); }
+    void fork_unlock_thread_caches(void) { unlock_all_thread_caches(); }
+    // fork(): the allocators' locks, after the thread caches' and the barrier's,
+    // held across it so the child finds them whole; released in both processes.
+    void fork_lock_allocators(void);
+    void fork_unlock_allocators(void);
+
     template <typename Fn>
     bool with_barrier(Fn &&cb, bool force = false) {
       auto now = alaska_timestamp();
@@ -110,6 +118,7 @@ namespace alaska {
         barrier_manager->end();
       } else {
         // The barrier manager says why, on stderr, once.
+        barrier_manager->failed_count++;
         barrier_manager->end();
       }
       unlock_all_thread_caches();

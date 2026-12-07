@@ -22,7 +22,7 @@
 // Drop a freed handle from the GC's zero-refcount nullcount set (defined in
 // rt/refcount.cpp, which is only linked into libalaska -- the reverse of the
 // core->rt dependency -- so it is weak and the call is address-guarded, mirroring
-// CycleCollector.cpp's use of alaska_nullcount_add). Lets hfree keep the nullcount
+// CycleCollector.cpp's weak bridges). Lets hfree keep the nullcount
 // set in step with slot reuse.
 extern "C" void alaska_nullcount_forget(void *handle) __attribute__((weak));
 
@@ -628,10 +628,12 @@ namespace alaska {
       }
       deferred_frees.clear_with_capacity();
       deferred_bytes = 0;
-      // Barriers that keep failing leave these slots in the quarantine: said once.
+      // Barriers that keep failing leave these slots in the quarantine: said once, and only
+      // after one has failed since the last rotation (a fast free loop fills it between two).
       static constexpr size_t kQuarantineWarn = 1 << 20;
       static int said = 0;
       if ((size_t)quarantine_cur.size() >= kQuarantineWarn &&
+          this->runtime.barrier_manager->failed_count != quarantine_fails &&
           !__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
         fprintf(stderr,
             "alaska: over %zu freed handle slots wait for a barrier to reuse them, and none has "
@@ -667,6 +669,7 @@ namespace alaska {
     for (auto *m : quarantine_cur)
       quarantine_prev.push(m);
     quarantine_cur.clear_with_capacity();
+    quarantine_fails = this->runtime.barrier_manager->failed_count;
   }
 
   // Apply this thread's deferred increments (see ThreadCache::defer_inc) in FIFO order. CALLER
