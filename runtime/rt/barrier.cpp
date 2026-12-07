@@ -41,6 +41,7 @@
 #include <sys/signal.h>
 #include <sys/mman.h>
 #include <string.h>
+#include <errno.h>
 #include <assert.h>
 #include <stdlib.h>
 
@@ -857,6 +858,18 @@ static void record_stack_top(void) {
   pthread_attr_destroy(&attr);
 }
 
+// The runtime cannot work without its handlers (the default action of SIGUSR2 kills the process at
+// the first barrier), so a sigaction that fails is fatal. Not an assert: a build with NDEBUG drops
+// the call along with the check. Also called from the handler: no stdio.
+static void sigaction_or_die(int sig, const struct sigaction* sa) {
+  if (sigaction(sig, sa, NULL) == 0) return;
+  char msg[160];
+  int n = snprintf(msg, sizeof(msg), "alaska: sigaction(%d) for the barrier failed: %s\n", sig,
+      strerror(errno));
+  if (n > 0) (void)!write(STDERR_FILENO, msg, n);
+  abort();
+}
+
 static void setup_signal_handlers(void) {
   record_stack_top();
 
@@ -874,8 +887,8 @@ static void setup_signal_handlers(void) {
   // Go to the `barrier_signal_handler`
   sa.sa_sigaction = alaska_barrier_signal_handler;
   // Attach this action on two signals:
-  assert(sigaction(SIGILL, &sa, NULL) == 0);
-  assert(sigaction(SIGUSR2, &sa, NULL) == 0);
+  sigaction_or_die(SIGILL, &sa);
+  sigaction_or_die(SIGUSR2, &sa);
 }
 
 
@@ -891,7 +904,7 @@ static void clear_pending_signals(void) {
   // discard a real syscall trap. (When liballocs is absent this is still correct:
   // a stray pending SIGILL there would be a genuine fault we should not swallow.)
   sa.sa_handler = SIG_IGN;
-  assert(sigaction(SIGUSR2, &sa, NULL) == 0);
+  sigaction_or_die(SIGUSR2, &sa);
   // Now, set the handlers up again.
   setup_signal_handlers();
 }
