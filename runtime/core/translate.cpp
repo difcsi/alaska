@@ -51,7 +51,8 @@ extern "C" void *alaska_translate_uncond(void *ptr) {
 }
 
 // Pin/unpin a handle so the relocating GC will not move its backing object.
-// `set_pinned` is consulted by the barrier (see rt/barrier.cpp). Both are
+// The pin stays until alaska_unpin: a barrier holds the handles it finds on
+// stopped threads apart from it (HandleTable::hold). Both are
 // no-ops on non-handles (from_handle_safe returns null), so callers may pass an
 // arbitrary pointer. Exposed as C symbols so header-only consumers can bind
 // them weakly (see stackscan handle_query.h: ss_pin/ss_unpin).

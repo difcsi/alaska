@@ -66,7 +66,7 @@ jobs:
         run: >
           cmake --build --preset $PRESET --target
           sanity heap-promote keep-raw refcount-collect refcount-collect-mt refcount-collect-cycle
-          refcount-reclaim-reuse refcount-elision refcount-huge-children refcount-thread-exit refcount-reclaim-notify barrier-stderr barrier-quiet barrier-restart disable-tracking driver-status computed-goto own-libc transform-status transform-tempdir pinned-cycle main-exit driver-leftovers
+          refcount-reclaim-reuse refcount-elision refcount-huge-children refcount-thread-exit refcount-reclaim-notify barrier-stderr barrier-quiet barrier-restart disable-tracking driver-status computed-goto own-libc transform-status transform-tempdir pinned-cycle main-exit driver-leftovers barrier-keeps-pin
 
       - name: Run GCC Tests
         run: cmake --build --preset $PRESET --target unit

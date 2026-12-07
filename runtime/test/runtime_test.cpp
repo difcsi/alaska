@@ -324,6 +324,40 @@ TEST_F(RuntimeTest, HandleSlabQueueRemoveEnd) {
 }
 
 
+// A barrier holds the handles it finds on stopped threads and lets go of them after: that must
+// leave a pin the program set with alaska_pin (the mapping's pinned bit) as it was.
+TEST_F(RuntimeTest, BarrierHoldKeepsProgramPin) {
+  auto* slab = runtime.handle_table.fresh_slab(DUMMY_THREADCACHE);
+  auto* m = slab->alloc();
+  m->reset();
+
+  runtime.handle_table.hold(m, true);
+  ASSERT_TRUE(m->is_pinned());
+  runtime.handle_table.hold(m, false);
+  ASSERT_FALSE(m->is_pinned());
+
+  m->set_pinned(true);
+  runtime.handle_table.hold(m, true);
+  runtime.handle_table.hold(m, false);
+  ASSERT_TRUE(m->is_pinned());
+  m->set_pinned(false);
+  ASSERT_FALSE(m->is_pinned());
+}
+
+// A handle freed while held (the barrier's own frees) does not pass the hold to the next handle
+// in its slot.
+TEST_F(RuntimeTest, FreedHeldSlotStartsUnheld) {
+  auto* slab = runtime.handle_table.fresh_slab(DUMMY_THREADCACHE);
+  auto* m = slab->alloc();
+  m->reset();
+  runtime.handle_table.hold(m, true);
+  runtime.handle_table.put(m, DUMMY_THREADCACHE);
+  auto* again = slab->alloc();
+  ASSERT_EQ(again, m);
+  again->reset();
+  ASSERT_FALSE(again->is_pinned());
+}
+
 // A table the kernel will not let grow (here something is mapped just past it) gives no slab,
 // instead of aborting; once there is room it grows again.
 TEST_F(RuntimeTest, TableThatCannotGrowGivesNoSlab) {
