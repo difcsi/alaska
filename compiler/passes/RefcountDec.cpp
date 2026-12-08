@@ -215,6 +215,7 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
     if (isa<AllocaInst>(underlying)) return;
     if (auto *arg = dyn_cast<Argument>(underlying))
       if (arg->hasStructRetAttr()) return;
+    if (alaska::mayBeKeptRaw(m->ptr)) return;
     maskedToInstrument.push_back({&I, *m});
   }
 
@@ -255,6 +256,10 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
     // localPinSet special-case.
     auto *underlying = underlyingThroughTranslate(pointerOperand);
     if (isa<AllocaInst>(underlying)) {
+      return;
+    }
+    // A region keep-raw left on libc takes no handles (see alaska::mayBeKeptRaw).
+    if (alaska::mayBeKeptRaw(pointerOperand)) {
       return;
     }
     // An sret return slot is a caller-stack temporary the callee only sees as a

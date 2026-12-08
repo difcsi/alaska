@@ -237,6 +237,60 @@ inline llvm::Value *underlyingThroughTranslate(llvm::Value *p) {
   return u;
 }
 
+// Tier 1: true if `v` provably cannot be a live heap handle at runtime, so
+// alaska_inc_refcount(v) is a guaranteed no-op (from_handle_safe -> nullptr; see
+// runtime/core/translate.cpp) and the increment barrier can be elided. Handles
+// originate only from halloc/hcalloc and always have the top (sign) bit set; globals,
+// stack addresses, null, and non-negative integer constants all have it clear. There is
+// no dec-side concern: the decrement barrier acts on the slot's *old* value, not on this
+// one. Conservative -- anything that could carry a handle (a load, phi, select, argument,
+// or any call result other than a recognized address derivation) returns false.
+inline bool valueIsNeverHandle(llvm::Value *v) {
+  using namespace llvm;
+  Value *u = underlyingThroughTranslate(v);  // strips casts / const GEPs / translate.
+  if (isa<ConstantPointerNull>(u)) return true;
+  if (isa<GlobalValue>(u)) return true;  // global variable / function address.
+  if (isa<AllocaInst>(u)) return true;   // stack address.
+  // inttoptr of a provably non-negative constant: top (handle) bit clear.
+  u = u->stripPointerCasts();
+  if (auto *i2p = dyn_cast<IntToPtrInst>(u)) {
+    if (auto *ci = dyn_cast<ConstantInt>(i2p->getOperand(0))) return !ci->isNegative();
+    return false;
+  }
+  if (auto *ce = dyn_cast<ConstantExpr>(u)) {
+    if (ce->getOpcode() == Instruction::IntToPtr) {
+      if (auto *ci = dyn_cast<ConstantInt>(ce->getOperand(0))) return !ci->isNegative();
+    }
+  }
+  return false;
+}
+
+// Can the store `st` put a live handle into memory? It is a barrier site
+// (storeMayHoldHandle, so under countIntStores any integer that can hold a word) and
+// its value is not provably a non-handle: a pointer valueIsNeverHandle, or a zero.
+inline bool storeMayPutHandle(llvm::StoreInst *st) {
+  using namespace llvm;
+  Value *v = st->getValueOperand();
+  if (!storeMayHoldHandle(st, v->getType())) return false;
+  if (v->getType()->isPointerTy()) return !valueIsNeverHandle(v);
+  if (auto *c = dyn_cast<Constant>(v)) return !c->isNullValue();
+  return true;
+}
+
+// True if `p` may point into a region keep-raw left on the libc allocator (a producer
+// tagged !alaska.keepraw, see Replacement.cpp). On refcount builds keep-raw only keeps
+// a region no handle can be stored into, so the barriers skip it: the dec would read
+// what libc left in the slot.
+inline bool mayBeKeptRaw(llvm::Value *p) {
+  using namespace llvm;
+  SmallVector<const Value *, 4> objs;
+  getUnderlyingObjects(p, objs);
+  for (const Value *o : objs)
+    if (auto *call = dyn_cast<CallInst>(o))
+      if (call->getMetadata("alaska.keepraw")) return true;
+  return false;
+}
+
 // Like underlyingThroughTranslate, but also accumulates the *constant byte offset* from
 // the base (so two stores to the same field can be recognized as the same slot). Strips
 // constant-offset GEPs/bitcasts and alaska_translate wrappers in a loop; stops at the
