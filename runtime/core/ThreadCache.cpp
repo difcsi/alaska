@@ -499,6 +499,11 @@ namespace alaska {
   static constexpr size_t kDeferredMaxCount = 8192;
   static constexpr size_t kDeferredMaxBytes = 8 * 1024 * 1024;  // 8 MiB queued backing
   static constexpr size_t kDeferredHugeBytes = 256 * 1024;      // >= this: free inline
+  // No handle reaches defer_free's large bypass (handles stop below huge_object_thresh). It
+  // frees the slot unquarantined outside the defer build: quarantine it there before raising
+  // the threshold.
+  static_assert(kDeferredHugeBytes > 2 * alaska::huge_object_thresh,
+                "defer_free's large bypass would free handle slots without the quarantine");
 
   // A/B selector for how the deferred queue is drained (read once, cached).
   //   DEFAULT (B): RECORD-at-enqueue -- defer_free captures the live child handles while the
