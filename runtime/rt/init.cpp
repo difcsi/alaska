@@ -55,7 +55,7 @@ extern "C" void alaska_barrier_register_self(void);
 #if ALASKA_ENABLE_REFCOUNT
 // Stackscan reclamation, run inside the barrier (rt/refcount.cpp); present-bitmap
 // control (rt/gc_bitmaps.cpp) + the in-barrier present-scan flag (rt/barrier.cpp).
-namespace alaska { size_t reclaim_dead_handles(alaska::ThreadCache &tc); }
+namespace alaska { size_t reclaim_dead_handles(alaska::ThreadCache &tc, size_t *cycle_freed); }
 extern "C" void alaska_gc_present_clear(void);
 extern "C" void alaska_gc_present_scan_set(int on);
 // Mark handle roots held in the main image's globals (data+BSS) present. Globals are a root
@@ -118,12 +118,141 @@ static bool only_a_dead_main_left(void) {
   return n == 2 && known == 2;
 }
 
+namespace alaska {
+  // One round of the world-stopped services, as the periodic barrier thread runs it and
+  // alaska_collect_cycles forces it: the logged counts applied and the deferred frees drained,
+  // this round's roots marked, then the cycle collection (`collect`), compaction (`compact`) and
+  // the reclaim, which frees what the collection proved garbage or puts its edges back before
+  // the world runs again. `tc` is the caller's raw thread cache, made before any barrier (lazily
+  // making one needs locks with_barrier holds); `force` takes the barrier within its min
+  // interval. Returns the cycle members the reclaim freed.
+  size_t gc_barrier(alaska::ThreadCache &tc, bool collect, bool compact, bool force);
+}
+
+// One round at a time: the present scan is armed and disarmed around a round's barrier, so a
+// round on another thread must not start (clearing the marks) or end (disarming) inside it.
+static pthread_mutex_t gc_lock = PTHREAD_MUTEX_INITIALIZER;
+
+size_t alaska::gc_barrier(alaska::ThreadCache &tc, bool collect, bool compact, bool force) {
+  auto &rt = alaska::Runtime::get();
+  size_t cycle_freed = 0;
+  (void)collect;
+  (void)compact;
+  pthread_mutex_lock(&gc_lock);
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+  // Stackscan: arm the in-barrier conservative present-scan and start from a
+  // clean present bitmap, so each participating thread marks its stack handles
+  // present during the barrier below. (with_barrier throttles actual barriers to
+  // its min interval, so most of these are cheap no-ops.) Reclamation runs each
+  // barrier.
+  // Gated on the GC macro (not ALASKA_ENABLE_REFCOUNT) because the present marks
+  // it produces are consumed solely by reclaim_dead_handles below; a plain
+  // refcount build runs no reclaim, so it must not pay for the scan either.
+  alaska_gc_present_clear();
+  alaska_gc_present_scan_set(1);
+#endif
+
+  rt.with_barrier([&]() {
+#if ALASKA_ENABLE_REFCOUNT
+    // Apply every thread's deferred reference-count increments FIRST -- before dec-on-free
+    // and before any reclaim/cycle decision below. The Levanoni-Petrank INV-LIVE linchpin: a
+    // child carrying a pending (logged) inc must be back at full count before drain_deferred's
+    // dec-on-free or reclaim_dead_handles reads it, or a still-live handle could be
+    // undercounted to 0 and freed. World stopped + all tc locks held, so every committed log
+    // entry is visible; a no-op unless ALASKA_DEFER_RC is set.
+    for (auto *tcx : rt.tcs)
+      tcx->drain_inc();
+#if ALASKA_ENABLE_DEFER_RC
+    // Then every thread's deferred decrements, only now: with every increment in, a count never
+    // dips below its references mid-drain (no spurious 0 for the nullcount set). Before
+    // dec-on-free and reclaim, which read the counts; decrements made from here on, in this
+    // barrier, are applied at once (alaska_defer_dec).
+    for (auto *tcx : rt.tcs)
+      tcx->drain_dec();
+#endif
+    // Drain program-deferred frees first (deferred dec-on-free is the default). For every handle the
+    // mutators queued via ThreadCache::defer_free, run the dec-children scan + backing
+    // free here, with the world stopped and all tc locks held by with_barrier -- the same
+    // invariant reclaim_dead_handles relies on. Doing it BEFORE reclaim lets children
+    // decremented to 0 here be reclaimed this same cycle. Iterating rt.tcs is safe:
+    // lock_all_thread_caches() holds tcs_lock for the whole callback. A no-op (empty
+    // queues) unless deferred mode is enabled.
+    for (auto *tcx : rt.tcs)
+      tcx->drain_deferred();
+    // Roll the handle-slot quarantine AFTER every queue has drained: release the slots
+    // withheld a full epoch ago and promote this epoch's. Draining first guarantees any
+    // parent that still referenced a to-be-released slot has already run dec-on-free and
+    // skipped it (its backing is null), so recycling the slot now is safe. See
+    // ThreadCache::quarantine_rotate / hfree_impl (the binarytrees dec-on-free reuse race).
+    for (auto *tcx : rt.tcs)
+      tcx->quarantine_rotate();
+    // Flush every thread's Perceus reuse-cache stash BEFORE the heap walks below. A stashed
+    // entry keeps its mapping pointing at a backing that is still marked allocated in its page
+    // but is held out of the freelist (reuse limbo); compaction would then relocate/free that
+    // backing while reuse still hands out the stale old address -- corrupting the backing and
+    // handle freelists (observed as a 100% SIGSEGV in ShardedFreeList::pop with anchorage on).
+    // A stash is meant to live only until the freeing thread's next alloc, so flushing it at the
+    // barrier almost never discards a useful entry. World-stopped, all tc locks held.
+    for (auto *tcx : rt.tcs)
+      tcx->flush_reuse_cache();
+    // The caches of threads that have ended, once the drains above have left them nothing.
+    rt.reap_threadcaches();
+#endif
+    // DIAGNOSTIC subsystem kill-switches (read once). Isolate which world-stopped GC subsystem
+    // is the source of a premature free: turn each off independently and see which makes the
+    // crash vanish. ALASKA_NO_GC_FREE gates BOTH the cycle collector here and reclaim_dead_handles
+    // (refcount.cpp); ALASKA_NO_COMPACT gates compaction.
+    static int no_gc_free = -1, no_compact = -1;
+    if (no_gc_free < 0) no_gc_free = (getenv("ALASKA_NO_GC_FREE") != nullptr) ? 1 : 0;
+    if (no_compact < 0) no_compact = (getenv("ALASKA_NO_COMPACT") != nullptr) ? 1 : 0;
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    // Heap compaction and cycle collection are duals (Deutsch & Bobrow): both
+    // walk the object graph with the world stopped, so Anchorage does them in
+    // the same barrier. Collect cycles less often than we compact -- tracing
+    // is more expensive and only worthwhile once candidates have accumulated.
+    //
+    // First add the globals to the present set: each participant marked its own stack +
+    // registers when it parked, but no one scans the data/BSS segment, so a handle rooted only
+    // in a global would be reclaimed below, and the collector would take a cycle member held
+    // there for garbage. World-stopped, so these marks are committed before either reads them
+    // (and present was cleared at the top of this round).
+    alaska_gc_scan_globals_present();
+    // A cycle root that a pin or a global alone kept is a candidate again once this
+    // barrier's roots no longer hold it.
+    if (!no_gc_free) rt.cycle_collector.recheck_roots();
+    if (!no_gc_free && collect && rt.cycle_collector.candidate_count() > 0) {
+      rt.cycle_collector.collect(tc);
+    }
+#endif
+#if ALASKA_ENABLE_ANCHORAGE
+    if (compact && !no_compact) rt.heap.compact_sizedpages();
+#endif
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+    // Stackscan: free zero-refcount handles not marked present (not on any
+    // thread's stack). World stopped; the zero-refcount set is a lock-free bitmap.
+    // This is the zero-refcount GARBAGE COLLECTOR, so it is gated on the GC macro
+    // (ALASKA_ENABLE_CYCLE_COLLECTION), NOT ALASKA_ENABLE_REFCOUNT: a plain
+    // refcount / refcount-anchorage build does pure reference counting and never
+    // reclaims here, so it also skips maintaining the nullcount map (see
+    // alaska_inc_refcount/alaska_dec_refcount).
+    alaska::reclaim_dead_handles(tc, &cycle_freed);
+#endif
+  }, force);
+
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+  // Disarm the present-scan (paired with the arm above); GC-gated for the same
+  // reason -- it only matters for the stackscan reclaim.
+  alaska_gc_present_scan_set(0);
+#endif
+  pthread_mutex_unlock(&gc_lock);
+  return cycle_freed;
+}
+
 static void *barrier_thread_func(void *) {
   // Make sure this thread owns a thread cache before it ever enters a barrier:
   // lazily creating one needs locks that with_barrier already holds. The cycle
   // collector also uses it to size and free reclaimed objects.
   auto *tc = get_tc_r();
-  (void)tc;
 
   unsigned long tick = 0;
   while (!barrier_thread_should_stop) {
@@ -136,113 +265,8 @@ static void *barrier_thread_func(void *) {
       barrier_thread_should_stop = 1;
       exit(0);
     }
-    auto &rt = alaska::Runtime::get();
-
-#if ALASKA_ENABLE_CYCLE_COLLECTION
-    // Stackscan: arm the in-barrier conservative present-scan and start from a
-    // clean present bitmap, so each participating thread marks its stack handles
-    // present during the barrier below. (with_barrier throttles actual barriers to
-    // its min interval, so most of these are cheap no-ops.) RECLAIM cadence can be
-    // tuned by gating this on `tick`; for now reclamation runs each barrier.
-    // Gated on the GC macro (not ALASKA_ENABLE_REFCOUNT) because the present marks
-    // it produces are consumed solely by reclaim_dead_handles below; a plain
-    // refcount build runs no reclaim, so it must not pay for the scan either.
-    alaska_gc_present_clear();
-    alaska_gc_present_scan_set(1);
-#endif
-
-    rt.with_barrier([&]() {
-#if ALASKA_ENABLE_REFCOUNT
-      // Apply every thread's deferred reference-count increments FIRST -- before dec-on-free
-      // and before any reclaim/cycle decision below. The Levanoni-Petrank INV-LIVE linchpin: a
-      // child carrying a pending (logged) inc must be back at full count before drain_deferred's
-      // dec-on-free or reclaim_dead_handles reads it, or a still-live handle could be
-      // undercounted to 0 and freed. World stopped + all tc locks held, so every committed log
-      // entry is visible; a no-op unless ALASKA_DEFER_RC is set.
-      for (auto *tcx : rt.tcs)
-        tcx->drain_inc();
-#if ALASKA_ENABLE_DEFER_RC
-      // Then every thread's deferred decrements, only now: with every increment in, a count never
-      // dips below its references mid-drain (no spurious 0 for the nullcount set). Before
-      // dec-on-free and reclaim, which read the counts; decrements made from here on, in this
-      // barrier, are applied at once (alaska_defer_dec).
-      for (auto *tcx : rt.tcs)
-        tcx->drain_dec();
-#endif
-      // Drain program-deferred frees first (deferred dec-on-free is the default). For every handle the
-      // mutators queued via ThreadCache::defer_free, run the dec-children scan + backing
-      // free here, with the world stopped and all tc locks held by with_barrier -- the same
-      // invariant reclaim_dead_handles relies on. Doing it BEFORE reclaim lets children
-      // decremented to 0 here be reclaimed this same cycle. Iterating rt.tcs is safe:
-      // lock_all_thread_caches() holds tcs_lock for the whole callback. A no-op (empty
-      // queues) unless deferred mode is enabled.
-      for (auto *tcx : rt.tcs)
-        tcx->drain_deferred();
-      // Roll the handle-slot quarantine AFTER every queue has drained: release the slots
-      // withheld a full epoch ago and promote this epoch's. Draining first guarantees any
-      // parent that still referenced a to-be-released slot has already run dec-on-free and
-      // skipped it (its backing is null), so recycling the slot now is safe. See
-      // ThreadCache::quarantine_rotate / hfree_impl (the binarytrees dec-on-free reuse race).
-      for (auto *tcx : rt.tcs)
-        tcx->quarantine_rotate();
-      // Flush every thread's Perceus reuse-cache stash BEFORE the heap walks below. A stashed
-      // entry keeps its mapping pointing at a backing that is still marked allocated in its page
-      // but is held out of the freelist (reuse limbo); compaction would then relocate/free that
-      // backing while reuse still hands out the stale old address -- corrupting the backing and
-      // handle freelists (observed as a 100% SIGSEGV in ShardedFreeList::pop with anchorage on).
-      // A stash is meant to live only until the freeing thread's next alloc, so flushing it at the
-      // barrier almost never discards a useful entry. World-stopped, all tc locks held.
-      for (auto *tcx : rt.tcs)
-        tcx->flush_reuse_cache();
-      // The caches of threads that have ended, once the drains above have left them nothing.
-      rt.reap_threadcaches();
-#endif
-      // DIAGNOSTIC subsystem kill-switches (read once). Isolate which world-stopped GC subsystem
-      // is the source of a premature free: turn each off independently and see which makes the
-      // crash vanish. ALASKA_NO_GC_FREE gates BOTH the cycle collector here and reclaim_dead_handles
-      // (refcount.cpp); ALASKA_NO_COMPACT gates compaction.
-      static int no_gc_free = -1, no_compact = -1;
-      if (no_gc_free < 0) no_gc_free = (getenv("ALASKA_NO_GC_FREE") != nullptr) ? 1 : 0;
-      if (no_compact < 0) no_compact = (getenv("ALASKA_NO_COMPACT") != nullptr) ? 1 : 0;
-#if ALASKA_ENABLE_CYCLE_COLLECTION
-      // Heap compaction and cycle collection are duals (Deutsch & Bobrow): both
-      // walk the object graph with the world stopped, so Anchorage does them in
-      // the same barrier. Collect cycles less often than we compact -- tracing
-      // is more expensive and only worthwhile once candidates have accumulated.
-      //
-      // First add the globals to the present set: each participant marked its own stack +
-      // registers when it parked, but no one scans the data/BSS segment, so a handle rooted only
-      // in a global would be reclaimed below, and the collector would take a cycle member held
-      // there for garbage. World-stopped, so these marks are committed before either reads them
-      // (and present was cleared at the top of this tick).
-      alaska_gc_scan_globals_present();
-      // A cycle root that a pin or a global alone kept is a candidate again once this
-      // barrier's roots no longer hold it.
-      if (!no_gc_free) rt.cycle_collector.recheck_roots();
-      if (!no_gc_free && tick % 20 == 0 && rt.cycle_collector.candidate_count() > 0) {
-        rt.cycle_collector.collect(*tc);
-      }
-#endif
-#if ALASKA_ENABLE_ANCHORAGE
-      if (!no_compact) rt.heap.compact_sizedpages();
-#endif
-#if ALASKA_ENABLE_CYCLE_COLLECTION
-      // Stackscan: free zero-refcount handles not marked present (not on any
-      // thread's stack). World stopped; the zero-refcount set is a lock-free bitmap.
-      // This is the zero-refcount GARBAGE COLLECTOR, so it is gated on the GC macro
-      // (ALASKA_ENABLE_CYCLE_COLLECTION), NOT ALASKA_ENABLE_REFCOUNT: a plain
-      // refcount / refcount-anchorage build does pure reference counting and never
-      // reclaims here, so it also skips maintaining the nullcount map (see
-      // alaska_inc_refcount/alaska_dec_refcount).
-      alaska::reclaim_dead_handles(*tc);
-#endif
-    });
-
-#if ALASKA_ENABLE_CYCLE_COLLECTION
-    // Disarm the present-scan (paired with the arm above); GC-gated for the same
-    // reason -- it only matters for the stackscan reclaim.
-    alaska_gc_present_scan_set(0);
-#endif
+    // Cycles are traced every 20th tick, the heap compacted every one.
+    alaska::gc_barrier(*tc, tick % 20 == 0, /*compact=*/true, /*force=*/false);
     tick++;
   }
 
@@ -302,6 +326,9 @@ static bool barrier_thread_started = false;  // fork_child makes it again
 // the parent's memory till it execs.
 static void fork_prepare(void) {
   auto &rt = alaska::Runtime::get();
+#if ALASKA_BARRIER_THREAD_ENABLED
+  pthread_mutex_lock(&gc_lock);
+#endif
   rt.fork_lock_thread_caches();
   alaska::barrier::fork_prepare();
   rt.fork_lock_allocators();
@@ -312,6 +339,9 @@ static void fork_parent(void) {
   rt.fork_unlock_allocators();
   alaska::barrier::fork_parent();
   rt.fork_unlock_thread_caches();
+#if ALASKA_BARRIER_THREAD_ENABLED
+  pthread_mutex_unlock(&gc_lock);
+#endif
 }
 
 static void fork_child(void) {
@@ -320,6 +350,7 @@ static void fork_child(void) {
   alaska::barrier::fork_child();
   rt.fork_unlock_thread_caches();
 #if ALASKA_BARRIER_THREAD_ENABLED
+  pthread_mutex_unlock(&gc_lock);
   if (barrier_thread_started && !barrier_thread_should_stop)
     pthread_create(&barrier_thread, NULL, barrier_thread_func, NULL);
 #endif

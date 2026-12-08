@@ -559,6 +559,9 @@ __attribute__((noinline)) static bool mark_own_roots(bool marked) {
   void* sp_lo = __builtin_alloca(2 * sizeof(void*));
   if (!on_registered_stack(sp_lo)) return false;
   mark_conservative_range(sp_lo, sp_hi, marked);
+  // And present, as a participant marks its stack when it parks: a mutator that orchestrates
+  // (alaska_collect_cycles) runs the reclaim, which frees what no present mark keeps.
+  if (marked) present_scan_self(sp_lo, nullptr, /*from_systrap=*/true);
   return true;
 }
 
