@@ -55,8 +55,12 @@ extern "C" {
   
   For some reason, the refcount operations themselves can trigger refcount operations (e.g. if we need to read/write a handle's metadata).
   This shouldn't really happen as alaska functions are supposed to be escaped
+
+  Initial-exec, like alaska_no_stop_depth: read on every dec-on-free and slow-path inc/dec,
+  and libalaska's TLS is static already (DF_STATIC_TLS), so this costs a %fs load, not a
+  __tls_get_addr call.
 */
-static thread_local bool in_refcount_operation = false;
+static __attribute__((tls_model("initial-exec"))) thread_local bool in_refcount_operation = false;
 
 /**
  * alaska_inc_refcount_nullcount - Slow path of the increment barrier.
