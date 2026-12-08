@@ -337,6 +337,77 @@ inline bool laneFailsHandlePrefilter(llvm::Value *v, unsigned k, const llvm::Dat
   return knownBitsFailHandlePrefilter(computeKnownBits(v, APInt::getOneBitSet(n, k), DL));
 }
 
+// Do all the words handleWords takes from `v` provably fail the handle prefilter?
+// Judged from `v` itself, emitting no IR: a pointer by valueIsNeverHandle, an integer
+// or integer vector by its known bits, a pointer vector or aggregate only if constant.
+inline bool wordsFailHandlePrefilter(llvm::Value *v, const llvm::DataLayout &DL) {
+  using namespace llvm;
+  Type *t = v->getType();
+  if (t->isPointerTy()) return valueIsNeverHandle(v);
+  if (t->isIntOrIntVectorTy()) {
+    KnownBits k;
+    if (auto *vt = dyn_cast<FixedVectorType>(t)) {
+      unsigned n = vt->getNumElements();
+      k = computeKnownBits(v, APInt::getOneBitSet(n, n - 1), DL);
+      for (unsigned j = n - 1; j-- > 0;)
+        k = k.concat(computeKnownBits(v, APInt::getOneBitSet(n, j), DL));
+    } else {
+      k = computeKnownBits(v, DL);
+    }
+    for (unsigned w = 0; w + 64 <= k.getBitWidth(); w += 64)
+      if (!knownBitsFailHandlePrefilter(k.extractBits(64, w))) return false;
+    return true;
+  }
+  auto *c = dyn_cast<Constant>(v);
+  if (!c) return false;
+  unsigned n = 0;
+  if (auto *vt = dyn_cast<FixedVectorType>(t)) n = vt->getNumElements();
+  else if (auto *st = dyn_cast<StructType>(t)) n = st->getNumElements();
+  else if (auto *at = dyn_cast<ArrayType>(t)) n = at->getNumElements();
+  for (unsigned k = 0; k < n; k++) {
+    Constant *e = c->getAggregateElement(k);
+    if (!e) return false;
+    if (typeMayHoldHandle(e->getType()) && !wordsFailHandlePrefilter(e, DL)) return false;
+  }
+  return true;
+}
+
+// Can the store `st` put a live handle into memory? It takes a barrier (storeBarrier,
+// increment-only too) and not every word of its value provably fails the prefilter.
+inline bool storeMayPutHandle(llvm::StoreInst *st) {
+  llvm::Value *v = st->getValueOperand();
+  return storeBarrier(st, v->getType()) != StoreBarrier::None &&
+         !wordsFailHandlePrefilter(v, st->getModule()->getDataLayout());
+}
+
+// The same for a masked store (maskedStore).
+inline bool maskedStoreMayPutHandle(llvm::Instruction *I) {
+  auto m = maskedStore(I);
+  return m && !wordsFailHandlePrefilter(m->val, I->getModule()->getDataLayout());
+}
+
+// True if `p` may point into a region keep-raw left on the libc allocator (a producer
+// tagged !alaska.keepraw, see Replacement.cpp), looking through alaska_translate (a phi
+// or select of the region is translated). On refcount builds keep-raw only keeps a
+// region no handle can be stored into and no phi or select merges with another
+// pointer, so the barriers skip it: the dec would read what libc left in the slot.
+inline bool mayBeKeptRaw(llvm::Value *p) {
+  using namespace llvm;
+  SmallVector<const Value *, 4> objs;
+  SmallPtrSet<const Value *, 4> translates;
+  getUnderlyingObjects(p, objs, nullptr, 0);
+  for (unsigned k = 0; k < objs.size(); k++) {
+    auto *call = dyn_cast<CallInst>(objs[k]);
+    if (!call) continue;
+    if (call->getMetadata("alaska.keepraw")) return true;
+    auto *callee = call->getCalledFunction();
+    if (callee && callee->getName() == "alaska_translate" && call->arg_size() == 1 &&
+        translates.insert(call).second)
+      getUnderlyingObjects(call->getArgOperand(0), objs, nullptr, 0);
+  }
+  return false;
+}
+
 // Like underlyingThroughTranslate, but also accumulates the *constant byte offset* from
 // the base (so two stores to the same field can be recognized as the same slot). Strips
 // constant-offset GEPs/bitcasts and alaska_translate wrappers in a loop; stops at the

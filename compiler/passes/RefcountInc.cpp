@@ -47,13 +47,14 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
 
   RefcountIncVisitor(llvm::Module *M) : M(M) {}
 
-  // A stack slot or an sret temporary takes no barrier (see visitStoreInst).
+  // A stack slot, an sret temporary or a kept-raw region takes no barrier (see
+  // visitStoreInst).
   static bool skipSlot(Value *ptr) {
     auto *underlying = underlyingThroughTranslate(ptr);
     if (isa<AllocaInst>(underlying)) return true;
     if (auto *arg = dyn_cast<Argument>(underlying))
       if (arg->hasStructRetAttr()) return true;
-    return false;
+    return alaska::mayBeKeptRaw(ptr);
   }
 
   // Record a byte copy for instrumentation unless its destination is a stack
@@ -65,6 +66,7 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     if (auto *arg = dyn_cast<Argument>(underlying)) {
       if (arg->hasStructRetAttr()) return;
     }
+    if (alaska::mayBeKeptRaw(dest)) return;
     copiesToInstrument.push_back({&I, dest, src, len, translate});
   }
 
@@ -125,6 +127,10 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     // GEPs/bitcasts) and subsumes the old localPinSet special-case.
     auto *underlying = underlyingThroughTranslate(pointerOperand);
     if (isa<AllocaInst>(underlying)) {
+      return;
+    }
+    // A region keep-raw left on libc takes no handles (see alaska::mayBeKeptRaw).
+    if (alaska::mayBeKeptRaw(pointerOperand)) {
       return;
     }
     // An sret return slot is a caller-stack temporary (see RefcountDec for the
