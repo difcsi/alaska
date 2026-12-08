@@ -120,10 +120,10 @@ class SimpleFunctionPass : public llvm::PassInfoMixin<SimpleFunctionPass> {
 
       for (auto &BB : F) {
         for (auto &I : BB) {
-          if (auto *call = dyn_cast<CallInst>(&I)) {
+          if (auto *call = dyn_cast<CallBase>(&I)) {
             auto *calledFunction = call->getCalledFunction();
             // Is it an intrinsic?
-            if (calledFunction->getName().startswith("llvm.")) continue;
+            if (calledFunction and calledFunction->getName().startswith("llvm.")) continue;
 
             hasProblematicCalls = true;
           }

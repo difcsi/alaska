@@ -54,6 +54,8 @@ SECTIONS
     *(.text.hot .text.hot.*)
     *(SORT(.text.sorted.*))
 
+    PROVIDE_HIDDEN (__alaska_untracked_text_start = .);
+    *(.text.alaska.untracked)
     PROVIDE_HIDDEN (__alaska_text_start = .);
     *(.text.alaska)
     PROVIDE_HIDDEN (__alaska_text_end = .);

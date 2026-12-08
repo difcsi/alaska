@@ -85,6 +85,13 @@ GetElementPtrInst *CreateGEP(LLVMContext &Context, IRBuilder<> &B, Type *Ty, Val
   return dyn_cast<GetElementPtrInst>(Val);
 }
 
+// The verifier refuses a gc.statepoint wrapping a varargs callee that returns a value
+// (printf, snprintf, open, ioctl, ...), so such calls stay plain calls.
+static bool wrapsNonVoidVarArg(CallBase *call) {
+  auto targetFuncType = call->getFunctionType();
+  return targetFuncType->isVarArg() and not targetFuncType->getReturnType()->isVoidTy();
+}
+
 PreservedAnalyses PinTrackingPass::run(Module &M, ModuleAnalysisManager &AM) {
   for (auto &F : M) {
     // Ignore functions with no bodies
@@ -105,6 +112,9 @@ PreservedAnalyses PinTrackingPass::run(Module &M, ModuleAnalysisManager &AM) {
     std::set<alaska::Translation *> mustTrack;
     // A set of all
     std::set<CallBase *> statepointCalls;
+    // Calls that cannot be statepoints (see wrapsNonVoidVarArg), but whose live translations
+    // still need their handles in a pin cell while the callee runs: the barrier scans the stack.
+    std::set<CallBase *> pinOnlyCalls;
 
 
     for (auto &BB : F) {
@@ -114,29 +124,25 @@ PreservedAnalyses PinTrackingPass::run(Module &M, ModuleAnalysisManager &AM) {
         }
         if (auto *call = dyn_cast<CallInst>(&I)) {
           if (call->isInlineAsm()) continue;
-          auto targetFuncType = call->getFunctionType();
-          if (targetFuncType->isVarArg()) {
-            // TODO: Remove this limitation
-            //       This is a restriction of the backend, I think.
-            if (not targetFuncType->getReturnType()->isVoidTy()) continue;
-          }
           if (auto func = call->getCalledFunction(); func != nullptr) {
             if (func->getName().startswith("alaska.")) continue;
             if (func->getName() == "alaska_do_handle_fault_check") continue;
+          }
+          if (wrapsNonVoidVarArg(call)) {
+            pinOnlyCalls.insert(call);
+            continue;
           }
           statepointCalls.insert(call);
         }
 
         if (auto *invoke = dyn_cast<InvokeInst>(&I)) {
           if (invoke->isInlineAsm()) continue;
-          auto targetFuncType = invoke->getFunctionType();
-          if (targetFuncType->isVarArg()) {
-            // TODO: Remove this limitation
-            //       This is a restriction of the backend, I think.
-            if (not targetFuncType->getReturnType()->isVoidTy()) continue;
-          }
           if (auto func = invoke->getCalledFunction(); func != nullptr) {
             if (func->getName().startswith("alaska.")) continue;
+          }
+          if (wrapsNonVoidVarArg(invoke)) {
+            pinOnlyCalls.insert(invoke);
+            continue;
           }
           statepointCalls.insert(invoke);
         }
@@ -144,11 +150,23 @@ PreservedAnalyses PinTrackingPass::run(Module &M, ModuleAnalysisManager &AM) {
     }
 
 
+    // Translations live across a pin-only call: their cells are read by nothing in the IR.
+    std::set<alaska::Translation *> pinOnly;
     for (auto &tr : translations) {
       for (auto &sp : statepointCalls) {
         if (tr->isLive(sp)) {
           mustTrack.insert(tr.get());
           break;
+        }
+      }
+      for (auto &call : pinOnlyCalls) {
+        if (tr->isLive(call)) {
+          mustTrack.insert(tr.get());
+          pinOnly.insert(tr.get());
+          // A sibling call would pop the frame, and the cell with it, before the callee runs.
+          if (auto *CI = dyn_cast<CallInst>(call); CI and CI->getTailCallKind() == CallInst::TCK_Tail) {
+            CI->setTailCallKind(CallInst::TCK_None);
+          }
         }
       }
     }
@@ -216,7 +234,9 @@ PreservedAnalyses PinTrackingPass::run(Module &M, ModuleAnalysisManager &AM) {
       IRBuilder<> b(tr->translation);
       auto cell = CreateGEP(M.getContext(), b, arrayType, trackSet, ind, "");
       auto handle = tr->getHandle();
-      b.CreateStore(handle, cell, false);
+      // Only the barrier's stack scan reads a cell at a pin-only call, so keep the store
+      // (with no statepoint the alloca does not even escape).
+      b.CreateStore(handle, cell, pinOnly.count(tr) != 0);
     }
 
 
