@@ -4,6 +4,7 @@
 #include <alaska/ThreadCache.hpp>
 #include <alaska/gc_bitmaps.hpp>
 #include <alaska/EventCounters.hpp>
+#include <alaska/NoStop.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -139,15 +140,25 @@ void alaska_defer_inc(alaska::Mapping *m) {
 __attribute__((section("$__ALASKA__refcount")))
 void alaska_dec_refcount_slow(void *ptr, int new_count) {
 #if ALASKA_ENABLE_CYCLE_COLLECTION
+  // A barrier can stop the thread between the fast path's decrement and here (this is unmanaged
+  // code), and its deferred-free drain frees a handle that decrement took to 0 and puts the slot
+  // back on the handle free list. Recheck the handle where no barrier comes in: set on a free
+  // slot, the nullcount hint (bit 63) corrupts the free list's link and the next allocation but
+  // one crashes in ShardedFreeList::pop.
+  alaska::NoStopRegion ns;
+  auto *m = alaska::Mapping::from_handle_safe(ptr);
+  if (m == nullptr || !alaska::Runtime::get().handle_table.is_live_handle(m)) {
+    in_refcount_operation = false;
+    return;
+  }
   if (new_count == 0) {
     // Record as a zero-refcount handle for the stackscan reclaim to consider.
-    nullcount_update(ptr, /*add=*/true);
+    if (m->get_refcount() == 0) nullcount_update(ptr, /*add=*/true);
   } else {
     // The refcount dropped but is still non-zero -- the only situation in which the
     // handle can become the root of a garbage *cycle*, so hand it to the cycle
     // collector as a candidate root (Bacon & Rajan "purple").
-    auto *m = alaska::Mapping::from_handle_safe(ptr);
-    if (m) alaska::Runtime::get().cycle_collector.register_candidate(m);
+    alaska::Runtime::get().cycle_collector.register_candidate(m);
   }
   in_refcount_operation = false;
 #endif
