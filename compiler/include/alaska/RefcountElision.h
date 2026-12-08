@@ -5,6 +5,7 @@
 // statepoint insertion, and localPinSet pinning), so a store's pointer/value is
 // typically wrapped in alaska_translate() and constant-offset GEPs/bitcasts.
 
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
@@ -54,16 +55,18 @@ inline bool typeMayHoldHandle(llvm::Type *t) {
   return false;
 }
 
-// Does the !tbaa tag of `I` allow a pointer? Its access type is "any pointer" or below
-// it (-fpointer-tbaa's "p1 int"), or the char type every type may alias (unions, char
-// access), or it has no tag (-O0, a tag an optimisation dropped). A non-pointer scalar
-// ("long", "int") is not. Clang's struct-path tag is {base, access, offset}, an old
-// scalar tag is the access type itself; a type node is {name, parent, ...}, or
-// {parent, size, name, ...} in the new format.
-inline bool tbaaMayHoldPointer(const llvm::Instruction *I) {
+// What the !tbaa tag of `I` says about pointers. Its access type is "any pointer" or
+// below it (-fpointer-tbaa's "p1 int"): Pointer. A non-pointer scalar ("long", "int"):
+// Scalar. The char type every type may alias (unions, char access), or no tag (-O0, a
+// tag an optimisation dropped): Unknown. Clang's struct-path tag is {base, access,
+// offset}, an old scalar tag is the access type itself; a type node is {name, parent,
+// ...}, or {parent, size, name, ...} in the new format.
+enum class TbaaKind { Unknown, Pointer, Scalar };
+
+inline TbaaKind tbaaKind(const llvm::Instruction *I) {
   using namespace llvm;
   auto *tag = I->getMetadata(LLVMContext::MD_tbaa);
-  if (!tag || tag->getNumOperands() < 2) return true;
+  if (!tag || tag->getNumOperands() < 2) return TbaaKind::Unknown;
   auto *t = isa<MDNode>(tag->getOperand(0)) ? dyn_cast<MDNode>(tag->getOperand(1)) : tag;
   auto parent = [](const MDNode *n) -> const MDNode * {
     if (n->getNumOperands() < 2) return nullptr;
@@ -74,10 +77,10 @@ inline bool tbaaMayHoldPointer(const llvm::Instruction *I) {
     auto *s = n->getNumOperands() > k ? dyn_cast<MDString>(n->getOperand(k)) : nullptr;
     return s ? s->getString() : "";
   };
-  if (!t || !parent(t) || !parent(parent(t))) return true;  // the root, or char under it.
+  if (!t || !parent(t) || !parent(parent(t))) return TbaaKind::Unknown;  // the root, or char.
   for (const MDNode *n = t; n; n = parent(n))
-    if (name(n) == "any pointer") return true;
-  return false;
+    if (name(n) == "any pointer") return TbaaKind::Pointer;
+  return TbaaKind::Scalar;
 }
 
 // ALASKA_REFCOUNT_INT_STORES (alaska --refcount-int-stores) counts every integer store
@@ -88,15 +91,84 @@ inline bool countIntStores() {
   return set;
 }
 
+// Can no 64-bit word of constant `c` (an integer or integer vector) be a live handle?
+// Handles have the top bit set, so a word without it is not one.
+inline bool constantHoldsNoHandle(const llvm::Constant *c) {
+  using namespace llvm;
+  if (isa<UndefValue>(c) || c->isNullValue()) return true;
+  APInt bits;
+  if (auto *ci = dyn_cast<ConstantInt>(c)) {
+    bits = ci->getValue();
+  } else if (auto *vt = dyn_cast<FixedVectorType>(c->getType())) {
+    unsigned w = vt->getScalarSizeInBits(), n = vt->getNumElements();
+    if (!vt->getElementType()->isIntegerTy()) return false;
+    bits = APInt(w * n, 0);
+    for (unsigned k = 0; k < n; k++) {
+      const Constant *e = c->getAggregateElement(k);
+      if (e && isa<UndefValue>(e)) continue;
+      auto *ei = dyn_cast_or_null<ConstantInt>(e);
+      if (!ei) return false;
+      bits.insertBits(ei->getValue(), k * w);
+    }
+  } else {
+    return false;
+  }
+  for (unsigned k = 63; k < bits.getBitWidth(); k += 64)
+    if (bits[k]) return false;
+  return true;
+}
+
+// Is `v` built only from integers narrower than 64 bits, loads whose !tbaa names a
+// non-pointer scalar, and constants that cannot be live handles, through casts,
+// arithmetic, vector and aggregate inserts and extracts, selects and phis? Then it is
+// no copy of a handle. A handle rebuilt from narrower integers is a handle kept in an
+// integer, which is not counted either (see countIntStores).
+inline bool builtFromNonHandles(const llvm::Value *v,
+                                llvm::SmallPtrSetImpl<const llvm::Value *> &seen,
+                                unsigned depth = 0) {
+  using namespace llvm;
+  if (auto *it = dyn_cast<IntegerType>(v->getType()))
+    if (it->getBitWidth() < 64) return true;
+  if (auto *c = dyn_cast<Constant>(v)) return constantHoldsNoHandle(c);
+  if (v->getType()->isPtrOrPtrVectorTy() || depth > 12) return false;
+  if (!seen.insert(v).second) return true;  // a phi cycle: its other inputs decide.
+  auto from = [&](const Value *o) { return builtFromNonHandles(o, seen, depth + 1); };
+  if (auto *ld = dyn_cast<LoadInst>(v)) return tbaaKind(ld) == TbaaKind::Scalar;
+  if (isa<PtrToIntInst>(v)) return false;
+  if (isa<CastInst>(v) || isa<FreezeInst>(v) || isa<ExtractElementInst>(v))
+    return from(cast<User>(v)->getOperand(0));
+  if (isa<BinaryOperator>(v) || isa<InsertElementInst>(v) || isa<ShuffleVectorInst>(v) ||
+      isa<InsertValueInst>(v))
+    return from(cast<User>(v)->getOperand(0)) && from(cast<User>(v)->getOperand(1));
+  if (auto *ev = dyn_cast<ExtractValueInst>(v)) return from(ev->getAggregateOperand());
+  if (auto *sel = dyn_cast<SelectInst>(v)) return from(sel->getTrueValue()) && from(sel->getFalseValue());
+  if (auto *phi = dyn_cast<PHINode>(v)) return all_of(phi->incoming_values(), from);
+  return false;
+}
+
 // Is a store `I` of a value of type `t` a refcount barrier site? A pointer or a vector
 // of pointers always is. An integer, integer vector or aggregate that can hold a 64-bit
-// word is unless its !tbaa says it holds no pointer (see tbaaMayHoldPointer): a handle
-// copied as an i64 keeps the pointer tag of the copy it came from. Under
-// countIntStores it always is.
+// word is if its !tbaa allows a pointer (see tbaaKind): a handle copied as an i64 keeps
+// the pointer tag of the copy it came from. An untagged or char-tagged one is not if its
+// value is built from non-handles (see builtFromNonHandles), such as a pair of int packed
+// into an i64. Under countIntStores it always is. The value is a store's, or a masked
+// store's first argument.
 inline bool storeMayHoldHandle(const llvm::Instruction *I, llvm::Type *t) {
+  using namespace llvm;
   if (!typeMayHoldHandle(t)) return false;
-  if (t->isPtrOrPtrVectorTy()) return true;
-  return countIntStores() || tbaaMayHoldPointer(I);
+  if (t->isPtrOrPtrVectorTy() || countIntStores()) return true;
+  switch (tbaaKind(I)) {
+    case TbaaKind::Pointer:
+      return true;
+    case TbaaKind::Scalar:
+      return false;
+    case TbaaKind::Unknown:
+      break;
+  }
+  const Value *v = isa<StoreInst>(I) ? cast<StoreInst>(I)->getValueOperand()
+                                     : cast<CallBase>(I)->getArgOperand(0);
+  SmallPtrSet<const Value *, 16> seen;
+  return !builtFromNonHandles(v, seen);
 }
 
 // The 64-bit words of `v` (a typeMayHoldHandle value) that can be handles, as pointers,
