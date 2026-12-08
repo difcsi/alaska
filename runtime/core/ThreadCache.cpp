@@ -423,6 +423,14 @@ namespace alaska {
     if(unlikely(count_current && m->get_refcount() > 1 )){
       alaska::printf("Warning: Freeing handle %p with a > 1 refcount %lu\n", handle, m->get_refcount());
     }
+    // A count left means the handle is still stored somewhere (free(p->x) before p->x = y): that
+    // store decrements it when overwritten, after this free. Recycled now, the slot can be the
+    // next allocation's -- often y itself -- and that decrement lands on it. Hold the slot back
+    // (quarantine_rotate releases it), as the deferred drain does, and don't stash it for reuse.
+    if (count_current && m->get_refcount() > 0) {
+      quarantine_slot = true;
+      allow_reuse = false;
+    }
 #endif
 #if ALASKA_ENABLE_CYCLE_COLLECTION
     // Drop this handle from the cycle collector before its slot can be recycled,
@@ -648,8 +656,9 @@ namespace alaska {
       for (auto *h : deferred_frees) {
         alaska::Mapping *m = alaska::Mapping::from_handle_safe(h);
         if (m != nullptr && m->is_free()) continue;  // already reclaimed elsewhere; drop
-        // In a barrier, recycle the slot immediately: every queue drains in it, so every
-        // decrement recorded for this handle is replayed before anything allocates again.
+        // In a barrier, recycle the slot immediately (unless still stored, see hfree_impl): every
+        // queue drains in it, so every decrement recorded for this handle is replayed before
+        // anything allocates again.
         // Outside one, another thread's queue may still hold such a decrement (its parent
         // was freed there first): the slot is quarantined (no longer live, so that decrement
         // lands nowhere) until quarantine_rotate releases it, after barriers have drained every queue.
