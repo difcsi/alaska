@@ -11,8 +11,24 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Intrinsics.h>
+#include <optional>
 
 namespace alaska {
+
+// The libc copy functions, by name: which arguments are the destination, the source
+// and the length (bcopy takes the source first). A call to one is a byte copy, as
+// llvm.memcpy / llvm.memmove are.
+struct CopyCallArgs {
+  unsigned dst, src, len;
+};
+
+inline std::optional<CopyCallArgs> copyCallArgs(llvm::StringRef n) {
+  if (n == "memcpy" || n == "memmove" || n == "mempcpy" || n == "__memcpy_chk" ||
+      n == "__memmove_chk" || n == "__mempcpy_chk")
+    return CopyCallArgs{0, 1, 2};
+  if (n == "bcopy") return CopyCallArgs{1, 0, 2};
+  return std::nullopt;
+}
 
 // Metadata kind attached by RefcountInc to a store whose INCREMENT barrier it elided
 // as a redundant self-copy (Tier 2). RefcountDec elides the matching DECREMENT barrier

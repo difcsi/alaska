@@ -8,6 +8,8 @@
 #include <llvm/IR/Metadata.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InlineAsm.h>
+#include <llvm/IR/Statepoint.h>
 
 using namespace llvm;
 using alaska::underlyingThroughTranslate;
@@ -49,40 +51,63 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
  public:
   llvm::Module *M;
   std::vector<std::pair<StoreInst *, Value *>> toInstrument;
-  // Byte copies to instrument: {copy instruction, {dest pointer, length}}. A
-  // memcpy/memmove of handle-containing memory deposits new heap references that
-  // the pointer-typed store barrier never sees, so we scan the destination range
-  // at runtime and inc each handle (see alaska_inc_handles_in_range).
-  std::vector<std::pair<Instruction *, std::pair<Value *, Value *>>> copiesToInstrument;
+  // Byte copies to instrument. A memcpy/memmove of handle-containing memory deposits
+  // new heap references that the store barrier never sees, and drops the ones the
+  // destination held. Before the copy, each handle about to land on the destination
+  // is inc'd (__alaska_inc_copied_handles), then the destination's old words are
+  // dec'd (__alaska_dec_handles_in_range); counting the source first keeps a handle
+  // in both ranges (memmove) above zero throughout. Both scans walk the destination's
+  // 8-byte grid, the words dec-on-free sees, wherever the copy starts (a copy from
+  // offset 4 moves the handle at offset 8). Both ends' handles are kept
+  // live past the copy, so a barrier during it finds them on the stack or in
+  // registers and frees neither object under the scan or the copy.
+  struct Copy {
+    Instruction *inst;
+    Value *dst, *src, *len;
+    bool translate;  // the operands may be handles: translate them for the scans
+  };
+  std::vector<Copy> copiesToInstrument;
 
   RefcountIncVisitor(llvm::Module *M) : M(M) {}
 
   // Record a byte copy for instrumentation unless its destination is a stack
   // slot / sret temporary -- mirroring the heap-only rule for stores, since the
   // matching dec only ever runs on heap objects (alaska_hfree_dec_children).
-  void recordCopy(Instruction &I, Value *dest, Value *len) {
+  void recordCopy(Instruction &I, Value *dest, Value *src, Value *len, bool translate = false) {
     auto *underlying = underlyingThroughTranslate(dest);
     if (isa<AllocaInst>(underlying)) return;
     if (auto *arg = dyn_cast<Argument>(underlying)) {
       if (arg->hasStructRetAttr()) return;
     }
-    copiesToInstrument.push_back({&I, {dest, len}});
+    copiesToInstrument.push_back({&I, dest, src, len, translate});
   }
 
   // llvm.memcpy / llvm.memmove intrinsics (what clang emits for most struct and
   // container copies).
   void visitMemTransferInst(llvm::MemTransferInst &I) {
-    recordCopy(I, I.getRawDest(), I.getLength());
+    recordCopy(I, I.getRawDest(), I.getRawSource(), I.getLength());
   }
 
-  // Explicit calls to the libc memcpy / memmove symbols.
+  // Calls to the libc copy functions (alaska::copyCallArgs). PinTracking has
+  // already wrapped every call in a gc.statepoint, so the callee and the arguments
+  // are the statepoint's. The stub's memcpy, or the program's own, is defined in the
+  // module and takes handles: the operands are translated for the scans (a raw
+  // pointer translates to itself).
   void visitCallInst(llvm::CallInst &I) {
-    auto *callee = I.getCalledFunction();
-    if (callee == nullptr) return;
-    auto name = callee->getName();
-    if ((name == "memcpy" || name == "memmove") && I.arg_size() >= 3) {
-      recordCopy(I, I.getArgOperand(0), I.getArgOperand(2));
+    Function *callee = I.getCalledFunction();
+    SmallVector<Value *, 4> args(I.args());
+    if (auto *sp = dyn_cast<GCStatepointInst>(&I)) {
+      callee = sp->getActualCalledFunction();
+      args.assign(sp->actual_arg_begin(), sp->actual_arg_end());
     }
+    if (callee == nullptr) return;
+    auto a = alaska::copyCallArgs(callee->getName());
+    if (!a || args.size() <= std::max({a->dst, a->src, a->len})) return;
+    // A program may declare its own `memcpy` with other types (gcc's builtins-69.c).
+    if (!args[a->dst]->getType()->isPointerTy() || !args[a->src]->getType()->isPointerTy() ||
+        !args[a->len]->getType()->isIntegerTy())
+      return;
+    recordCopy(I, args[a->dst], args[a->src], args[a->len], /*translate=*/true);
   }
 
   void visitStoreInst(llvm::StoreInst &I) {
@@ -158,18 +183,100 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     }
 
     if (!copiesToInstrument.empty()) {
-      // void alaska_inc_handles_in_range(void *dest, size_t bytes)
-      auto incRangeType = FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
-      auto incRangeFunc = M->getOrInsertFunction("alaska_inc_handles_in_range", incRangeType);
+      Function *incRangeFunc = getGridScan(/*inc=*/true);
+      Function *decRangeFunc = getGridScan(/*inc=*/false);
+      auto keepType = FunctionType::get(voidTy, {ptrTy}, false);
+      auto keep = InlineAsm::get(keepType, "", "r", /*hasSideEffects=*/true);
 
-      for (auto &[copyInst, destLen] : copiesToInstrument) {
-        // Inc the handles in the destination *after* the copy populates it.
-        IRBuilder<> builder(copyInst->getNextNode());
-        Value *len = destLen.second;
+      for (auto &c : copiesToInstrument) {
+        IRBuilder<> builder(c.inst);
+        // A call into a defined function needs a location where the caller has debug
+        // info; a statepoint may have none.
+        if (!c.inst->getDebugLoc())
+          if (auto *sp = c.inst->getFunction()->getSubprogram())
+            builder.SetCurrentDebugLocation(DILocation::get(M->getContext(), 0, 0, sp));
+        Value *len = c.len;
         if (len->getType() != i64Ty) len = builder.CreateZExtOrTrunc(len, i64Ty);
-        builder.CreateCall(incRangeFunc, {destLen.first, len});
+        Value *src = c.src, *dst = c.dst;
+        if (c.translate) {
+          auto translate =
+              M->getOrInsertFunction("alaska_translate", FunctionType::get(ptrTy, {ptrTy}, false));
+          src = builder.CreateCall(translate, {src});
+          dst = builder.CreateCall(translate, {dst});
+        }
+        builder.CreateCall(incRangeFunc, {dst, src, len});
+        builder.CreateCall(decRangeFunc, {dst, dst, len});
+        // Keep both ends' handles live past the copy.
+        builder.SetInsertPoint(c.inst->getNextNode());
+        for (Value *end : {c.dst, c.src}) {
+          Value *h = handleOf(end);
+          if (isa<Instruction>(h) || isa<Argument>(h)) builder.CreateCall(keep, {h});
+        }
       }
     }
+  }
+
+  // The handle a (translated) copy operand points into: the alaska_translate under
+  // its GEPs and casts, else the operand itself.
+  static Value *handleOf(Value *p) {
+    Value *u = p;
+    while (true) {
+      u = u->stripPointerCasts();
+      if (auto *gep = dyn_cast<GEPOperator>(u)) {
+        u = gep->getPointerOperand();
+        continue;
+      }
+      break;
+    }
+    if (auto *call = dyn_cast<CallInst>(u))
+      if (alaska::isAlaskaTranslate(call)) return call->getArgOperand(0);
+    return p;
+  }
+
+  // The copy scans, defined here, internal to the module (the runtime has none that
+  // takes the destination's grid). Both walk the 8-byte-aligned words of [dst, dst +
+  // bytes), those dec-on-free sees:
+  //   void __alaska_inc_copied_handles(void *dst, void *src, size_t bytes)
+  //     incs the source word that will land on each (alaska_inc_refcount);
+  //   void __alaska_dec_handles_in_range(void *dst, void *dst_again, size_t bytes)
+  //     decs each (alaska_dec_refcount).
+  // Both ignore what is not a live handle. A source misaligned against the
+  // destination puts its handles off the grid, where dec-on-free does not see them
+  // either. They hold no store and no copy, so the barrier passes, which visit them,
+  // add nothing to them.
+  Function *getGridScan(bool inc) {
+    const char *name = inc ? "__alaska_inc_copied_handles" : "__alaska_dec_handles_in_range";
+    if (auto *f = M->getFunction(name)) return f;
+    auto &ctx = M->getContext();
+    auto ptrTy = PointerType::getUnqual(ctx);
+    auto i64Ty = Type::getInt64Ty(ctx);
+    auto voidTy = Type::getVoidTy(ctx);
+    auto *f = Function::Create(FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false),
+                               GlobalValue::InternalLinkage, name, M);
+    auto barrier = M->getOrInsertFunction(inc ? "alaska_inc_refcount" : "alaska_dec_refcount",
+                                          FunctionType::get(voidTy, {ptrTy}, false));
+    auto *entry = BasicBlock::Create(ctx, "entry", f);
+    auto *loop = BasicBlock::Create(ctx, "loop", f);
+    auto *exit = BasicBlock::Create(ctx, "exit", f);
+    IRBuilder<> b(entry);
+    Value *dst = b.CreatePtrToInt(f->getArg(0), i64Ty);
+    Value *first = b.CreateAnd(b.CreateAdd(dst, b.getInt64(7)), b.getInt64(~7ULL));
+    Value *last = b.CreateAnd(b.CreateAdd(dst, f->getArg(2)), b.getInt64(~7ULL));
+    // The source word landing on `first`: src + (first - dst).
+    Value *base = b.CreateGEP(b.getInt8Ty(), f->getArg(1), b.CreateSub(first, dst));
+    b.CreateCondBr(b.CreateICmpULT(first, last), loop, exit);
+    b.SetInsertPoint(loop);
+    auto *i = b.CreatePHI(i64Ty, 2);
+    i->addIncoming(b.getInt64(0), entry);
+    Value *slot = b.CreateGEP(ptrTy, base, i);
+    b.CreateCall(barrier, {b.CreateAlignedLoad(ptrTy, slot, Align(1))});
+    Value *next = b.CreateAdd(i, b.getInt64(1));
+    i->addIncoming(next, loop);
+    Value *at = b.CreateAdd(first, b.CreateShl(next, 3));
+    b.CreateCondBr(b.CreateICmpULT(at, last), loop, exit);
+    b.SetInsertPoint(exit);
+    b.CreateRetVoid();
+    return f;
   }
 };
 
@@ -182,6 +289,9 @@ llvm::PreservedAnalyses RefcountIncPass::run(llvm::Module &M, llvm::ModuleAnalys
     if (section.starts_with("$__ALASKA__")) {
       continue;
     }
+    // A copy function's calls are counted where they are made (visitCallInst); its
+    // own stores would count the copy again.
+    if (alaska::copyCallArgs(F.getName())) continue;
 
     RefcountIncVisitor visitor(&M);
     visitor.visit(F);
