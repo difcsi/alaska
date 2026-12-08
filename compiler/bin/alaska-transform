@@ -53,6 +53,11 @@ promote_free.add_argument('--no-promote-free', dest='promote_free', action='stor
 parser.add_argument('--no-keep-raw', dest='no_keep_raw', action='store_true',
     help='Disable the keep-raw optimization (promote every malloc/calloc to a handle).')
 
+# The program was built with -fno-strict-aliasing: its !tbaa (kept for the refcount
+# barriers) must not be used to optimise.
+parser.add_argument('--no-tbaa', dest='no_tbaa', action='store_true',
+    help='Do not use !tbaa for alias analysis.')
+
 args = parser.parse_args()
 
 # Pin tracking and the safepoints (alaska-tracking) are what keep an object a
@@ -121,12 +126,14 @@ else:
   if args.input != bitcode:
     shutil.copy(args.input, bitcode)
 
+opt_flags = '-enable-tbaa=false' if args.no_tbaa else ''
+
 def run_passes(passes):
   for p in passes:
     before = f'{tempdir}/before-{p}.bc'
     after = f'{tempdir}/after-{p}.bc'
     shutil.copy(bitcode, before)
-    exec(f'{opt_bin} --load-pass-plugin={local}/lib/Alaska.so --passes={p} {before} -o {after}')
+    exec(f'{opt_bin} {opt_flags} --load-pass-plugin={local}/lib/Alaska.so --passes={p} {before} -o {after}')
     shutil.copy(after, bitcode)
 
 
@@ -135,7 +142,7 @@ passes = []
 
 # exec(f'opt {bitcode} -o {bitcode} -O3')
 # exec(f'opt {bitcode} -o {bitcode} -basic-aa -mergereturn --break-crit-edges -loop-simplify -lcssa -indvars -mem2reg -simplifycfg-sink-common=false -licm -instnamer')
-exec(f'{opt_bin} {bitcode} -o {bitcode} -passes=mergereturn,break-crit-edges,loop-simplify,lcssa,indvars,mem2reg,instnamer')
+exec(f'{opt_bin} {opt_flags} {bitcode} -o {bitcode} -passes=mergereturn,break-crit-edges,loop-simplify,lcssa,indvars,mem2reg,instnamer')
 
 
 run_passes(['alaska-prepare'])
