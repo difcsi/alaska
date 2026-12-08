@@ -43,7 +43,7 @@ extern alaska::ThreadCache *get_tc_r(void);
 
 // The inc/dec barrier fast paths now live in core/translate.cpp (so they inline at
 // each store site instead of being a cross-library call); declare them for the few
-// in-library callers below (alaska_inc_handles_in_range / alaska_hfree_dec_children).
+// in-library callers below (alaska_hfree_dec_children).
 extern "C" void alaska_inc_refcount(void *ptr);
 extern "C" void alaska_dec_refcount(void *ptr);
 
@@ -55,8 +55,12 @@ extern "C" {
   
   For some reason, the refcount operations themselves can trigger refcount operations (e.g. if we need to read/write a handle's metadata).
   This shouldn't really happen as alaska functions are supposed to be escaped
+
+  Initial-exec, like alaska_no_stop_depth: read on every dec-on-free and slow-path inc/dec,
+  and libalaska's TLS is static already (DF_STATIC_TLS), so this costs a %fs load, not a
+  __tls_get_addr call.
 */
-static thread_local bool in_refcount_operation = false;
+static __attribute__((tls_model("initial-exec"))) thread_local bool in_refcount_operation = false;
 
 /**
  * alaska_inc_refcount_nullcount - Slow path of the increment barrier.
@@ -220,7 +224,7 @@ void alaska_hfree_dec_children(void *ptr) {
   // DEFAULT ON (opt out with ALASKA_NO_FREE_DEC=1): dropping an aggregate's outgoing
   // handle references on free is required for refcounts to actually reach 0 and be
   // reclaimed (a stored-once handle is otherwise inc'd but never dec'd). It is paired
-  // with copy-inc (alaska_inc_handles_in_range, also default on) so memcpy'd references
+  // with the compiler's copy scans (__alaska_inc_copied_handles) so memcpy'd references
   // stay balanced. CAVEAT: conservative dec-on-free is UNSOUND for programs that manage
   // memory explicitly with self-referential structures -- an undercounted reference (a
   // missed inc, a conservative false positive) can drive a still-referenced node to 0
@@ -253,57 +257,11 @@ void alaska_hfree_dec_children(void *ptr) {
   for (size_t i = 0; i < n; i++) {
     if (words[i] != nullptr && word_is_live_handle(words[i])) alaska_dec_refcount(words[i]);
   }
-  // `words` is ptr's raw backing, held live across this whole scan. Today every caller runs
-  // world-stopped (the deferred drain) or under this->lock (the huge bypass), where a barrier
-  // cannot land -- so this is defense-in-depth: keep ptr's handle pinned so that if a caller ever
-  // runs this lock-free, compaction still cannot relocate the object out from under `words`.
+  // `words` is ptr's raw backing, held live across this whole scan. The deferred drain and the
+  // in-barrier reclaim run world-stopped and defer_free's bypasses hold the tc lock, so no barrier
+  // lands; the inline free (ALASKA_NO_FREE_DEC_DEFER=1) holds no lock, and there keeping ptr's
+  // handle live is what stops compaction moving the object out from under `words`.
   ALASKA_KEEP_HANDLE_ALIVE(ptr);
-}
-
-/**
- * alaska_inc_handles_in_range - Inc the handles a byte copy deposited.
- *
- * The store barrier (RefcountInc) only increments on pointer-*typed* stores, so a
- * memcpy/memmove of handle-containing memory creates new heap references to those
- * handles WITHOUT incrementing them. They would then be decremented on free
- * (alaska_hfree_dec_children) with no matching inc -- an underflow that could free
- * a live object. The compiler instruments every byte copy with a call to this
- * function over the destination range, keeping inc/dec balanced.
- *
- * Conservative word scan, exactly mirroring alaska_hfree_dec_children: a word that
- * decodes to a live handle is inc'd (alaska_inc_refcount ignores everything else).
- * `base` is the raw destination pointer, `bytes` the copy length.
- */
-void alaska_inc_handles_in_range(void *base, size_t bytes) {
-  // DEFAULT ON (opt out with ALASKA_NO_COPY_INC=1): inc-side partner of dec-on-free
-  // (alaska_hfree_dec_children). A byte copy of handle-containing memory creates new heap
-  // references without firing the store barrier; this re-balances them so the matching
-  // dec-on-free does not underflow and free a live object. Kept in lockstep with
-  // dec-on-free's default so the two stay balanced.
-  static int enabled = -1;
-  if (enabled < 0) enabled = (getenv("ALASKA_NO_COPY_INC") != nullptr) ? 0 : 1;
-  if (!enabled) return;
-  if (base == nullptr || bytes < sizeof(void *)) return;
-  if (in_refcount_operation) return;
-  void **words = (void **)base;
-  // This is the one heap scan that runs on a mutator with NO tc lock held (the compiler calls it
-  // inline at a byte copy), so a stop-the-world barrier CAN fire mid-scan. `base` is a raw backing
-  // pointer with no handle in hand, so recover the destination object's handle once -- a single
-  // page-table read, not per-word (walk() only allocates on a miss, and a live backing's entry is
-  // always present) -- and keep it live across the scan so compaction cannot relocate the copy
-  // destination and leave `words` dangling. See ALASKA_KEEP_HANDLE_ALIVE.
-  void *dest_handle = nullptr;
-  if (auto *hp = alaska::Runtime::get().heap.pt.get_unaligned(base)) {
-    if (auto *dm = hp->mapping_of(base)) dest_handle = dm->to_handle();
-  }
-  // Only increment validated live handles. This scans arbitrary copied bytes, so
-  // a raw word with the handle bit set is NOT safe to hand to inc_refcount without
-  // the bounds check in word_is_live_handle (see there).
-  size_t n = bytes / sizeof(void *);
-  for (size_t i = 0; i < n; i++) {
-    if (words[i] != nullptr && word_is_live_handle(words[i])) alaska_inc_refcount(words[i]);
-  }
-  if (dest_handle) ALASKA_KEEP_HANDLE_ALIVE(dest_handle);
 }
 
 /**
