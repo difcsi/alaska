@@ -13,7 +13,14 @@
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Operator.h>
+#include <llvm/Support/KnownBits.h>
+#include <config.h>
 #include <optional>
+
+#if !defined(ALASKA_SIZE_BITS) || !defined(ALASKA_SQUEEZE_BITS)
+#error "the refcount barriers' handle prefilter needs ALASKA_SIZE_BITS and ALASKA_SQUEEZE_BITS"
+#endif
 
 namespace alaska {
 
@@ -269,6 +276,54 @@ inline llvm::Value *underlyingThroughTranslate(llvm::Value *p) {
     }
   }
   return u;
+}
+
+// Tier 1: true if `v` provably cannot be a live heap handle at runtime, so
+// alaska_inc_refcount(v) is a guaranteed no-op (from_handle_safe -> nullptr; see
+// runtime/core/translate.cpp) and the increment barrier can be elided. Handles
+// originate only from halloc/hcalloc and always have the top (sign) bit set; globals,
+// stack addresses, null, and non-negative integer constants all have it clear. There is
+// no dec-side concern: the decrement barrier acts on the slot's *old* value, not on this
+// one. Conservative -- anything that could carry a handle (a load, phi, select, argument,
+// or any call result other than a recognized address derivation) returns false.
+inline bool valueIsNeverHandle(llvm::Value *v) {
+  using namespace llvm;
+  Value *u = underlyingThroughTranslate(v);  // strips casts / const GEPs / translate.
+  if (isa<ConstantPointerNull>(u)) return true;
+  if (isa<GlobalValue>(u)) return true;  // global variable / function address.
+  if (isa<AllocaInst>(u)) return true;   // stack address.
+  // inttoptr of a provably non-negative constant: top (handle) bit clear.
+  u = u->stripPointerCasts();
+  if (auto *i2p = dyn_cast<IntToPtrInst>(u)) {
+    if (auto *ci = dyn_cast<ConstantInt>(i2p->getOperand(0))) return !ci->isNegative();
+    return false;
+  }
+  if (auto *ce = dyn_cast<ConstantExpr>(u)) {
+    if (ce->getOpcode() == Instruction::IntToPtr) {
+      if (auto *ci = dyn_cast<ConstantInt>(ce->getOperand(0))) return !ci->isNegative();
+    }
+  }
+  return false;
+}
+
+// The mask of the runtime's handle prefilter (Mapping::could_be_aligned_handle): a word
+// `w` may be a handle iff (w & mask) == 1 << 63, its sign bit set and the bits that
+// decode to a Mapping's low (alignment) bits, sizeof(Mapping) - 1 = 7, clear.
+constexpr uint64_t handlePrefilterMask() {
+  return (1ULL << 63) | (7ULL << (ALASKA_SIZE_BITS - ALASKA_SQUEEZE_BITS));
+}
+
+// Does the word `w` (from handleWords) provably fail the handle prefilter, so that
+// alaska_inc_refcount(w) is a no-op? An integer word is judged by its known bits.
+inline bool wordFailsHandlePrefilter(llvm::Value *w, const llvm::DataLayout &DL) {
+  using namespace llvm;
+  Value *v = w;
+  if (auto *op = dyn_cast<Operator>(w); op && op->getOpcode() == Instruction::IntToPtr)
+    v = op->getOperand(0);
+  if (v->getType()->isPointerTy()) return valueIsNeverHandle(v);
+  if (!v->getType()->isIntegerTy(64)) return false;
+  KnownBits k = computeKnownBits(v, DL);
+  return k.Zero[63] || !(k.One & APInt(64, handlePrefilterMask() & ~(1ULL << 63))).isZero();
 }
 
 // Like underlyingThroughTranslate, but also accumulates the *constant byte offset* from

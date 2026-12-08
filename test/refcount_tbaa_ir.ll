@@ -1,7 +1,8 @@
 ; Input to refcount_tbaa_ir.sh: an integer store into the heap increments what it
 ; stores, and decrements what it overwrites unless its !tbaa names a non-pointer scalar.
 ; The functions named full_* must get both barriers, inc_* only the increment (both
-; under --refcount-int-stores), none_* neither.
+; under --refcount-int-stores), elide_* neither (only the decrement under
+; --refcount-int-stores), none_* neither.
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
 
@@ -68,6 +69,30 @@ define void @none_alloca_long(i64 %v) {
 ; A pointer is counted whatever its tag.
 define void @full_ptr_long(ptr %d, ptr %v) {
   store ptr %v, ptr %d, align 8, !tbaa !10
+  ret void
+}
+
+; A word whose known bits fail the handle prefilter takes no increment: bit 63 clear,
+; or one of bits 29-31 set.
+define void @elide_zext_i32(ptr %d, i32 %x) {
+  %v = zext i32 %x to i64
+  store i64 %v, ptr %d, align 8, !tbaa !10
+  ret void
+}
+
+define void @elide_or_bit30(ptr %d, i64 %u) {
+  %v = or i64 %u, 1073741824
+  store i64 %v, ptr %d, align 8, !tbaa !10
+  ret void
+}
+
+; Two i32s packed in an i64: bit 63 and bits 29-31 are unknown.
+define void @inc_packed_pair(ptr %d, i32 %a, i32 %b) {
+  %ha = zext i32 %a to i64
+  %hs = shl i64 %ha, 32
+  %lb = zext i32 %b to i64
+  %v = or i64 %hs, %lb
+  store i64 %v, ptr %d, align 8, !tbaa !10
   ret void
 }
 
