@@ -335,7 +335,7 @@ template <typename Fn>
 static void walk_structure(void *ptr, size_t max_depth, Fn fn) {
   auto &rt = alaska::Runtime::get();
   auto *tc = get_tc_r();
-  ck::queue<void *> todo(max_depth);
+  ck::queue<void *> todo;
 
   auto schedule_pointer = [&](void *h, alaska::Mapping *m) {
     // is_live_handle, not valid_handle + !is_free: a slot on the allocator free list keeps
