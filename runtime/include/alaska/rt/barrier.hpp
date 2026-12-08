@@ -31,6 +31,8 @@ struct AlaskaThreadState {
   // interrupted while parked inside a liballocs/systrap syscall emulation
   // (where unwinding across the nested handler frames is unsafe). 0 if unknown.
   void *stack_top;
+  // Lowest address of the same stack, 0 if unknown.
+  void *stack_bottom;
 #define ALASKA_JOIN_REASON_NOT_JOINED -1        // This thread has not joined the barrier.
 #define ALASKA_JOIN_REASON_SIGNAL 0        // This thread was signalled.
 #define ALASKA_JOIN_REASON_SAFEPOINT 1     // This thread was at a safepoint
