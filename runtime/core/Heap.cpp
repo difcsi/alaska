@@ -144,7 +144,7 @@ namespace alaska {
     // Extrac the page number (just an index into the page table structure)
     off_t page_number = page_off >> alaska::page_shift_factor;
 
-    if (unlikely((uint64_t)page_number > (uint64_t)(1LU << (bits_per_pt_level * 2)))) {
+    if (unlikely((uint64_t)page_number >= (uint64_t)(1LU << (bits_per_pt_level * 2)))) {
       return NULL;
     }
 

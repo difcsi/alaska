@@ -49,6 +49,21 @@ TEST_F(HeapTest, HeapPageTable) {
 }
 
 
+// The page just past the heap's end is outside the table, and must not alias page 0's entry.
+TEST_F(HeapTest, HeapPageTablePastEnd) {
+  auto start = (uintptr_t)heap.pm.get_start();
+  auto first = reinterpret_cast<alaska::HeapPage*>(0x1000);
+  auto last = reinterpret_cast<alaska::HeapPage*>(0x2000);
+  heap.pt.set((void*)start, first);
+  heap.pt.set((void*)(start + alaska::heap_size - alaska::page_size), last);
+
+  ASSERT_EQ(heap.pt.get((void*)start), first);
+  ASSERT_EQ(heap.pt.get_unaligned((void*)(start + alaska::heap_size - 1)), last);
+  ASSERT_EQ(heap.pt.get((void*)(start + alaska::heap_size)), nullptr);
+  ASSERT_EQ(heap.pt.get_unaligned((void*)(start + alaska::heap_size + 16)), nullptr);
+}
+
+
 
 TEST_F(HeapTest, SizedPageGet) {
   auto sp = heap.get_sizedpage(16);
