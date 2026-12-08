@@ -225,10 +225,10 @@ void alaska_hfree_dec_children(void *ptr) {
   for (size_t i = 0; i < n; i++) {
     if (words[i] != nullptr && word_is_live_handle(words[i])) alaska_dec_refcount(words[i]);
   }
-  // `words` is ptr's raw backing, held live across this whole scan. Today every caller runs
-  // world-stopped (the deferred drain) or under this->lock (the huge bypass), where a barrier
-  // cannot land -- so this is defense-in-depth: keep ptr's handle pinned so that if a caller ever
-  // runs this lock-free, compaction still cannot relocate the object out from under `words`.
+  // `words` is ptr's raw backing, held live across this whole scan. The deferred drain and the
+  // in-barrier reclaim run world-stopped and defer_free's bypasses hold the tc lock, so no barrier
+  // lands; the inline free (ALASKA_NO_FREE_DEC_DEFER=1) holds no lock, and there keeping ptr's
+  // handle live is what stops compaction moving the object out from under `words`.
   ALASKA_KEEP_HANDLE_ALIVE(ptr);
 }
 
