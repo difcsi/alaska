@@ -244,9 +244,10 @@ void alaska_hfree_dec_children(void *ptr) {
  *
  * Conservative word scan, exactly mirroring alaska_hfree_dec_children: a word that
  * decodes to a live handle is inc'd (alaska_inc_refcount ignores everything else).
- * `base` is the raw destination pointer, `bytes` the copy length.
+ * `base` is the raw destination pointer, `bytes` the copy length, `handle` the handle
+ * `base` was translated from (null if the compiler found none).
  */
-void alaska_inc_handles_in_range(void *base, size_t bytes) {
+void alaska_inc_handles_in_range(void *base, size_t bytes, void *handle) {
   // DEFAULT ON (opt out with ALASKA_NO_COPY_INC=1): inc-side partner of dec-on-free
   // (alaska_hfree_dec_children). A byte copy of handle-containing memory creates new heap
   // references without firing the store barrier; this re-balances them so the matching
@@ -259,14 +260,15 @@ void alaska_inc_handles_in_range(void *base, size_t bytes) {
   if (in_refcount_operation) return;
   void **words = (void **)base;
   // This is the one heap scan that runs on a mutator with NO tc lock held (the compiler calls it
-  // inline at a byte copy), so a stop-the-world barrier CAN fire mid-scan. `base` is a raw backing
-  // pointer with no handle in hand, so recover the destination object's handle once -- a single
-  // page-table read, not per-word (walk() only allocates on a miss, and a live backing's entry is
-  // always present) -- and keep it live across the scan so compaction cannot relocate the copy
-  // destination and leave `words` dangling. See ALASKA_KEEP_HANDLE_ALIVE.
-  void *dest_handle = nullptr;
-  if (auto *hp = alaska::Runtime::get().heap.pt.get_unaligned(base)) {
-    if (auto *dm = hp->mapping_of(base)) dest_handle = dm->to_handle();
+  // inline at a byte copy), so a stop-the-world barrier CAN fire mid-scan. Keep the destination
+  // object's handle live across the scan so compaction cannot relocate it and leave `words`
+  // dangling (see ALASKA_KEEP_HANDLE_ALIVE). The compiler passes that handle; without one, recover
+  // it from `base` with a page-table read.
+  void *dest_handle = handle;
+  if (dest_handle == nullptr) {
+    if (auto *hp = alaska::Runtime::get().heap.pt.get_unaligned(base)) {
+      if (auto *dm = hp->mapping_of(base)) dest_handle = dm->to_handle();
+    }
   }
   // Only increment validated live handles. This scans arbitrary copied bytes, so
   // a raw word with the handle bit set is NOT safe to hand to inc_refcount without

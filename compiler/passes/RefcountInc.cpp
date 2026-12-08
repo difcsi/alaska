@@ -158,8 +158,8 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     }
 
     if (!copiesToInstrument.empty()) {
-      // void alaska_inc_handles_in_range(void *dest, size_t bytes)
-      auto incRangeType = FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
+      // void alaska_inc_handles_in_range(void *dest, size_t bytes, void *dest_handle)
+      auto incRangeType = FunctionType::get(voidTy, {ptrTy, i64Ty, ptrTy}, false);
       auto incRangeFunc = M->getOrInsertFunction("alaska_inc_handles_in_range", incRangeType);
 
       for (auto &[copyInst, destLen] : copiesToInstrument) {
@@ -167,7 +167,15 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
         IRBuilder<> builder(copyInst->getNextNode());
         Value *len = destLen.second;
         if (len->getType() != i64Ty) len = builder.CreateZExtOrTrunc(len, i64Ty);
-        builder.CreateCall(incRangeFunc, {destLen.first, len});
+        // The handle dest was translated from, so the runtime keeps the object in place while
+        // it scans, with no lookup. Null if there is no translation under dest (phi, argument).
+        Value *h = ConstantPointerNull::get(ptrTy);
+        if (auto *call = dyn_cast<CallInst>(getUnderlyingObject(destLen.first))) {
+          Value *arg = alaska::isAlaskaTranslate(call) ? call->getArgOperand(0) : nullptr;
+          if (arg && arg->getType()->isPointerTy())
+            h = builder.CreatePointerBitCastOrAddrSpaceCast(arg, ptrTy);
+        }
+        builder.CreateCall(incRangeFunc, {destLen.first, len, h});
       }
     }
   }
