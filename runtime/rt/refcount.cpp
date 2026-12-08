@@ -263,11 +263,15 @@ void alaska_inc_handles_in_range(void *base, size_t bytes, void *handle) {
   // inline at a byte copy), so a stop-the-world barrier CAN fire mid-scan. Keep the destination
   // object's handle live across the scan so compaction cannot relocate it and leave `words`
   // dangling (see ALASKA_KEEP_HANDLE_ALIVE). The compiler passes that handle; without one, recover
-  // it from `base` with a page-table read.
+  // it from `base` with a page-table read. A `base` outside the heap (a global, a huge object) has
+  // no handle and never moves, so a range compare skips the lookup there.
   void *dest_handle = handle;
   if (dest_handle == nullptr) {
-    if (auto *hp = alaska::Runtime::get().heap.pt.get_unaligned(base)) {
-      if (auto *dm = hp->mapping_of(base)) dest_handle = dm->to_handle();
+    auto &heap = alaska::Runtime::get().heap;
+    if ((uintptr_t)base - (uintptr_t)heap.pm.get_start() < alaska::heap_size) {
+      if (auto *hp = heap.pt.get_unaligned(base)) {
+        if (auto *dm = hp->mapping_of(base)) dest_handle = dm->to_handle();
+      }
     }
   }
   // Only increment validated live handles. This scans arbitrary copied bytes, so
