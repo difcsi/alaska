@@ -142,9 +142,27 @@ class AlaskaArgumentTracePass : public llvm::PassInfoMixin<AlaskaArgumentTracePa
 
 #if ALASKA_ENABLE_REFCOUNT
 /**
- * RefcountIncPass - Increment refcount when a handle is written to memory.
- * This pass instruments stores of pointer values to insert calls to
- * alaska_inc_refcount, ensuring proper reference counting for handles.
+ * RefcountMarkPass - Put a marker before each heap pointer store and byte copy,
+ * before the optimizer runs (see alaska/RefcountMarkers.h). RefcountInc and
+ * RefcountDec lower the markers.
+ */
+class RefcountMarkPass : public llvm::PassInfoMixin<RefcountMarkPass> {
+ public:
+  llvm::PreservedAnalyses run(llvm::Module &M, llvm::ModuleAnalysisManager &AM);
+};
+
+/**
+ * RefcountPrunePass - Drop the markers inlining has shown to aim at stack slots,
+ * at the optimizer's peephole points, so SROA can take the allocas apart.
+ */
+class RefcountPrunePass : public llvm::PassInfoMixin<RefcountPrunePass> {
+ public:
+  llvm::PreservedAnalyses run(llvm::Function &F, llvm::FunctionAnalysisManager &AM);
+};
+
+/**
+ * RefcountIncPass - Lower the refcount markers' increments (alaska_inc_refcount of
+ * the value stored) and their byte copies (the copy scans).
  */
 class RefcountIncPass : public llvm::PassInfoMixin<RefcountIncPass> {
  public:
@@ -152,10 +170,8 @@ class RefcountIncPass : public llvm::PassInfoMixin<RefcountIncPass> {
 };
 
 /**
- * RefcountDecPass - Decrement refcount when a handle is overwritten.
- * This pass instruments stores of pointer values to insert calls to
- * alaska_dec_refcount for the old value being replaced, ensuring proper
- * reference counting when handles are overwritten.
+ * RefcountDecPass - Lower the refcount markers' decrements (alaska_dec_refcount of
+ * the value overwritten), after RefcountInc, and drop the markers.
  */
 class RefcountDecPass : public llvm::PassInfoMixin<RefcountDecPass> {
  public:

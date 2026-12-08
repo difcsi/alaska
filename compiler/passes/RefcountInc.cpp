@@ -1,15 +1,17 @@
 #include <alaska/Passes.h>
 #include <alaska/RefcountElision.h>
+#include <alaska/RefcountMarkers.h>
 #include <alaska/Translations.h>
 #include <alaska/Utils.h>
 #include <llvm/Analysis/ValueTracking.h>
-#include <llvm/IR/InstVisitor.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Statepoint.h>
+#include <llvm/Transforms/Utils/ModuleUtils.h>
 
 using namespace llvm;
 using alaska::underlyingThroughTranslate;
@@ -42,178 +44,202 @@ static bool incValueIsNeverHandle(Value *v) {
 }
 
 /**
- * RefcountIncPass - Inserts calls to increment the refcount when a handle
- * is written to memory. This ensures that handles that are stored maintain
- * proper reference counts for lifetime tracking.
+ * RefcountIncPass - Lowers the refcount markers alaska-refcount-mark put in before
+ * the optimizer (alaska/RefcountMarkers.h): a store or field marker's increment of
+ * the value stored (RefcountDec then lowers its decrement), and a copy marker's
+ * scans. It counts nothing the markers do not name: every store and copy of the
+ * program was marked before -O3, and those -O3 made are copies of them.
  */
 
-class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
+class RefcountIncLowering {
  public:
   llvm::Module *M;
-  std::vector<std::pair<StoreInst *, Value *>> toInstrument;
-  // Byte copies to instrument. A memcpy/memmove of handle-containing memory deposits
-  // new heap references that the store barrier never sees, and drops the ones the
-  // destination held. Before the copy, each handle about to land on the destination
-  // is inc'd (__alaska_inc_copied_handles), then the destination's old words are
-  // dec'd (__alaska_dec_handles_in_range); counting the source first keeps a handle
-  // in both ranges (memmove) above zero throughout. Both scans walk the destination's
-  // 8-byte grid, the words dec-on-free sees, wherever the copy starts (a copy from
-  // offset 4 moves the handle at offset 8). Both ends' handles are kept
-  // live past the copy, so a barrier during it finds them on the stack or in
-  // registers and frees neither object under the scan or the copy.
-  struct Copy {
-    Instruction *inst;
-    Value *dst, *src, *len;
-    bool translate;  // the operands may be handles: translate them for the scans
-  };
-  std::vector<Copy> copiesToInstrument;
+  RefcountIncLowering(llvm::Module *M) : M(M) {}
 
-  RefcountIncVisitor(llvm::Module *M) : M(M) {}
-
-  // Record a byte copy for instrumentation unless its destination is a stack
-  // slot / sret temporary -- mirroring the heap-only rule for stores, since the
-  // matching dec only ever runs on heap objects (alaska_hfree_dec_children).
-  void recordCopy(Instruction &I, Value *dest, Value *src, Value *len, bool translate = false) {
-    auto *underlying = underlyingThroughTranslate(dest);
-    if (isa<AllocaInst>(underlying)) return;
-    if (auto *arg = dyn_cast<Argument>(underlying)) {
-      if (arg->hasStructRetAttr()) return;
-    }
-    copiesToInstrument.push_back({&I, dest, src, len, translate});
+  // A call into a defined function needs a location where the caller has debug
+  // info; a statepoint, or a call the vectoriser made, may have none.
+  static void locate(IRBuilder<> &b, Instruction *at) {
+    if (at->getDebugLoc()) return;
+    if (auto *sp = at->getFunction()->getSubprogram())
+      b.SetCurrentDebugLocation(DILocation::get(at->getContext(), 0, 0, sp));
   }
 
-  // llvm.memcpy / llvm.memmove intrinsics (what clang emits for most struct and
-  // container copies).
-  void visitMemTransferInst(llvm::MemTransferInst &I) {
-    recordCopy(I, I.getRawDest(), I.getRawSource(), I.getLength());
-  }
-
-  // Calls to the libc copy functions (alaska::copyCallArgs). PinTracking has
-  // already wrapped every call in a gc.statepoint, so the callee and the arguments
-  // are the statepoint's. The stub's memcpy, or the program's own, is defined in the
-  // module and takes handles: the operands are translated for the scans (a raw
-  // pointer translates to itself).
-  void visitCallInst(llvm::CallInst &I) {
-    Function *callee = I.getCalledFunction();
-    SmallVector<Value *, 4> args(I.args());
-    if (auto *sp = dyn_cast<GCStatepointInst>(&I)) {
-      callee = sp->getActualCalledFunction();
-      args.assign(sp->actual_arg_begin(), sp->actual_arg_end());
-    }
-    if (callee == nullptr) return;
-    auto a = alaska::copyCallArgs(callee->getName());
-    if (!a || args.size() <= std::max({a->dst, a->src, a->len})) return;
-    // A program may declare its own `memcpy` with other types (gcc's builtins-69.c).
-    if (!args[a->dst]->getType()->isPointerTy() || !args[a->src]->getType()->isPointerTy() ||
-        !args[a->len]->getType()->isIntegerTy())
-      return;
-    recordCopy(I, args[a->dst], args[a->src], args[a->len], /*translate=*/true);
-  }
-
-  void visitStoreInst(llvm::StoreInst &I) {
-    auto valueOperand = I.getValueOperand();
-    auto pointerOperand = I.getPointerOperand();
-
-    // Check if we're storing a pointer type (potential handle)
-    if (!valueOperand->getType()->isPointerTy()) {
-      return;
-    }
-
-    // Check if the pointer operand is also a pointer (handle to handle store)
-    if (!pointerOperand->getType()->isPointerTy()) {
-     // return;
-    }
-
-    // Only instrument stores into *heap* memory, mirroring RefcountDec: a handle
-    // stored into a stack slot is a new root, kept alive by the conservative stack
-    // scan (runtime/rt/barrier.cpp), not by a heap refcount. Were we to inc here
-    // while RefcountDec (correctly) skips the matching stack store, the handle's
-    // refcount would ratchet up with no balancing dec and never be reclaimed.
-    // underlyingThroughTranslate sees through alaska_translate() (and
-    // GEPs/bitcasts) and subsumes the old localPinSet special-case.
-    auto *underlying = underlyingThroughTranslate(pointerOperand);
-    if (isa<AllocaInst>(underlying)) {
-      return;
-    }
-    // An sret return slot is a caller-stack temporary (see RefcountDec for the
-    // full rationale). Skip it here too, so inc/dec stay balanced: RefcountDec
-    // skips the matching store, and an inc with no balancing dec would leak the
-    // refcount and prevent reclamation.
-    if (auto *arg = dyn_cast<Argument>(underlying)) {
-      if (arg->hasStructRetAttr()) {
-        return;
+  // A vector marker: a scalar one per lane, an off lane storing null over null.
+  void scalarise(CallInst *c, bool masked) {
+    if (!alaska::rcStackSlot(c->getArgOperand(0))) {
+      IRBuilder<> b(c);
+      auto *null = ConstantPointerNull::get(PointerType::getUnqual(M->getContext()));
+      auto n = cast<FixedVectorType>(c->getArgOperand(0)->getType())->getNumElements();
+      for (unsigned i = 0; i < n; i++) {
+        Value *slot = b.CreateExtractElement(c->getArgOperand(0), i);
+        Value *old = b.CreateExtractElement(c->getArgOperand(1), i);
+        Value *nw = b.CreateExtractElement(c->getArgOperand(2), i);
+        if (masked) {
+          Value *on = b.CreateExtractElement(c->getArgOperand(3), i);
+          old = b.CreateSelect(on, old, null);
+          nw = b.CreateSelect(on, nw, null);
+        }
+        b.CreateCall(alaska::rcStoreMarker(*M), {slot, old, nw});
       }
     }
-
-    // Tier 1: the value being stored provably is not a live handle, so the inc would
-    // no-op at runtime. Elide it. (The matching dec is independent -- it acts on the
-    // old value at the slot, which may well be a real handle -- so we leave it alone.)
-    if (incValueIsNeverHandle(valueOperand)) {
-      return;
-    }
-
-    // Tier 2: a redundant self-copy (*P = *P) -- inc(new) and dec(old==new) cancel.
-    // Elide the inc here and tag the store so RefcountDec elides the matching dec
-    // (see alaska/RefcountElision.h). RefcountInc is the sole decider/writer of the tag.
-    if (alaska::storeIsRedundantSelfCopy(&I, M->getDataLayout())) {
-      I.setMetadata(alaska::kRefcountElidedMD, MDNode::get(M->getContext(), {}));
-      return;
-    }
-
-    // Mark this store for instrumentation
-    toInstrument.push_back({&I, valueOperand});
+    c->eraseFromParent();
   }
 
-  void instrument() {
-    if (toInstrument.empty() && copiesToInstrument.empty()) return;
+  // A store marker: inc the value stored. Dropped whole when its slot is a stack
+  // slot or sret temporary (a root, kept by the conservative stack scan, never
+  // counted; the matching dec-on-free only runs on heap objects), when the value is
+  // the one it overwrites (*p = *p: the inc and the dec cancel), and when the value
+  // is undefined (the optimizer drops a store of undef: the slot keeps its old
+  // value, and its count).
+  void lowerStore(CallInst *c) {
+    Value *slot = c->getArgOperand(0), *old = c->getArgOperand(1), *nw = c->getArgOperand(2);
+    if (alaska::rcStackSlot(slot) || isa<UndefValue>(nw) ||
+        old->stripPointerCasts() == nw->stripPointerCasts()) {
+      c->eraseFromParent();
+      return;
+    }
+    // Tier 1: the value stored provably is not a live handle, so the inc would no-op
+    // at runtime. (The dec acts on the old value, which may well be one.)
+    if (incValueIsNeverHandle(nw)) return;
+    IRBuilder<> b(c);
+    locate(b, c);
+    auto incType = FunctionType::get(b.getVoidTy(), {b.getPtrTy()}, false);
+    b.CreateCall(M->getOrInsertFunction("alaska_inc_refcount", incType), {nw});
+  }
 
+  // A field marker: inc the pointer a struct copy put in the slot, read back from
+  // it (RefcountDec decs the old one).
+  void lowerField(CallInst *c) {
+    Value *slot = c->getArgOperand(0);
+    if (alaska::rcStackSlot(slot)) {
+      c->eraseFromParent();
+      return;
+    }
+    IRBuilder<> b(c);
+    locate(b, c);
+    auto ptrTy = b.getPtrTy();
+    auto translate = M->getOrInsertFunction("alaska_translate", FunctionType::get(ptrTy, {ptrTy}, false));
+    Value *nw = b.CreateAlignedLoad(ptrTy, b.CreateCall(translate, {slot}), Align(1), "rc.new");
+    auto incType = FunctionType::get(b.getVoidTy(), {ptrTy}, false);
+    b.CreateCall(M->getOrInsertFunction("alaska_inc_refcount", incType), {nw});
+  }
+
+  // The copy a copy marker was put before, if -O3 left it whole: the next copy in
+  // the block onto the same place, from the same place, of as many bytes.
+  // (llvm.memcpy's operands are translated by now; a libc call's, wrapped in a
+  // statepoint, are not.)
+  struct Copy {
+    Instruction *inst = nullptr;
+    Value *dst, *src, *len;
+    bool translate;
+  };
+  Copy followingCopy(CallInst *c) {
+    auto &DL = M->getDataLayout();
+    auto same = [&](Value *a, Value *b) {
+      APInt oa(DL.getIndexTypeSizeInBits(a->getType()), 0), ob(DL.getIndexTypeSizeInBits(b->getType()), 0);
+      return alaska::baseAndConstOffset(a, DL, oa) == alaska::baseAndConstOffset(b, DL, ob) && oa == ob;
+    };
+    for (Instruction *I = c->getNextNode(); I; I = I->getNextNode()) {
+      Copy k;
+      if (auto *mt = dyn_cast<MemTransferInst>(I)) {
+        k = {I, mt->getRawDest(), mt->getRawSource(), mt->getLength(), false};
+      } else if (auto *call = dyn_cast<CallBase>(I)) {
+        Function *callee = call->getCalledFunction();
+        SmallVector<Value *, 4> args(call->args());
+        if (auto *sp = dyn_cast<GCStatepointInst>(call)) {
+          callee = sp->getActualCalledFunction();
+          args.assign(sp->actual_arg_begin(), sp->actual_arg_end());
+        }
+        auto a = callee ? alaska::copyCallArgs(callee->getName()) : std::nullopt;
+        if (!a || args.size() <= std::max({a->dst, a->src, a->len})) continue;
+        k = {I, args[a->dst], args[a->src], args[a->len], true};
+      } else {
+        continue;
+      }
+      if (same(k.dst, c->getArgOperand(0)) && same(k.src, c->getArgOperand(1)) &&
+          k.len->getType()->isIntegerTy())
+        return k;
+    }
+    return Copy{};
+  }
+
+  // A byte copy onto heap memory deposits new heap references that no store barrier
+  // sees, and drops the ones the destination held. Before the copy, each handle
+  // about to land on the destination is inc'd (__alaska_inc_copied_handles), then
+  // the destination's old words are dec'd (__alaska_dec_handles_in_range); counting
+  // the source first keeps a handle in both ranges (memmove) above zero throughout.
+  // Both scans walk the destination's 8-byte grid, the words dec-on-free sees,
+  // wherever the copy starts (a copy from offset 4 moves the handle at offset 8).
+  // Both ends' handles are kept live past the copy, to its copied marker, so a
+  // barrier during it finds them on the stack or in registers and frees neither
+  // object under the scan or the copy.
+  void lowerCopy(CallInst *c) {
     auto &ctx = M->getContext();
-    auto voidTy = Type::getVoidTy(ctx);
     auto ptrTy = PointerType::getUnqual(ctx);
     auto i64Ty = Type::getInt64Ty(ctx);
-
-    // void alaska_inc_refcount(void *handle)
-    auto incRefcountType = FunctionType::get(voidTy, {ptrTy}, false);
-    auto incRefcountFunc = M->getOrInsertFunction("alaska_inc_refcount", incRefcountType);
-
-    for (auto [storeInst, value] : toInstrument) {
-      IRBuilder<> builder(storeInst);
-      // Insert a call to alaska_inc_refcount before the store
-      builder.CreateCall(incRefcountFunc, {value});
+    if (alaska::rcStackSlot(c->getArgOperand(0))) {
+      c->eraseFromParent();
+      return;
     }
-
-    if (!copiesToInstrument.empty()) {
-      Function *incRangeFunc = getGridScan(/*inc=*/true);
-      Function *decRangeFunc = getGridScan(/*inc=*/false);
-      auto keepType = FunctionType::get(voidTy, {ptrTy}, false);
-      auto keep = InlineAsm::get(keepType, "", "r", /*hasSideEffects=*/true);
-
-      for (auto &c : copiesToInstrument) {
-        IRBuilder<> builder(c.inst);
-        // A call into a defined function needs a location where the caller has debug
-        // info; a statepoint may have none.
-        if (!c.inst->getDebugLoc())
-          if (auto *sp = c.inst->getFunction()->getSubprogram())
-            builder.SetCurrentDebugLocation(DILocation::get(M->getContext(), 0, 0, sp));
-        Value *len = c.len;
-        if (len->getType() != i64Ty) len = builder.CreateZExtOrTrunc(len, i64Ty);
-        Value *src = c.src, *dst = c.dst;
-        if (c.translate) {
-          auto translate =
-              M->getOrInsertFunction("alaska_translate", FunctionType::get(ptrTy, {ptrTy}, false));
-          src = builder.CreateCall(translate, {src});
-          dst = builder.CreateCall(translate, {dst});
-        }
-        builder.CreateCall(incRangeFunc, {dst, src, len});
-        builder.CreateCall(decRangeFunc, {dst, dst, len});
-        // Keep both ends' handles live past the copy.
-        builder.SetInsertPoint(c.inst->getNextNode());
-        for (Value *end : {c.dst, c.src}) {
-          Value *h = handleOf(end);
-          if (isa<Instruction>(h) || isa<Argument>(h)) builder.CreateCall(keep, {h});
-        }
-      }
+    // Counted just before the copy, if it is still there (its operands, translated
+    // since, may not reach the marker; -O3 kept the copy's ends' memory as it was
+    // at the marker), else at the marker.
+    Copy k = followingCopy(c);
+    if (!k.inst) k = {nullptr, c->getArgOperand(0), c->getArgOperand(1), c->getArgOperand(2), true};
+    Instruction *at = k.inst ? k.inst : c;
+    IRBuilder<> b(at);
+    locate(b, at);
+    Value *len = k.len;
+    if (len->getType() != i64Ty) len = b.CreateZExtOrTrunc(len, i64Ty);
+    Value *src = k.src, *dst = k.dst;
+    if (k.translate) {
+      // A raw pointer translates to itself.
+      auto translate = M->getOrInsertFunction("alaska_translate", FunctionType::get(ptrTy, {ptrTy}, false));
+      src = b.CreateCall(translate, {src});
+      dst = b.CreateCall(translate, {dst});
     }
+    b.CreateCall(getGridScan(/*inc=*/true), {dst, src, len});
+    b.CreateCall(getGridScan(/*inc=*/false), {dst, dst, len});
+    // Keep both ends' handles live past the copy: to the copied marker, else to just
+    // after the copy or the scans.
+    auto keepType = FunctionType::get(Type::getVoidTy(ctx), {ptrTy}, false);
+    auto keep = InlineAsm::get(keepType, "", "r", /*hasSideEffects=*/true);
+    Instruction *past = k.inst ? k.inst->getNextNode() : c->getNextNode();
+    for (Instruction *I = c->getNextNode(); I; I = I->getNextNode())
+      if (auto *m = dyn_cast<CallInst>(I))
+        if (alaska::rcMarkerKind(m) == alaska::RcMarker::Copied && m->getArgOperand(0) == c->getArgOperand(0) &&
+            m->getArgOperand(1) == c->getArgOperand(1)) {
+          past = m;
+          break;
+        }
+    b.SetInsertPoint(past);
+    for (Value *end : {k.dst, k.src}) {
+      Value *h = handleOf(end);
+      if (isa<Instruction>(h) || isa<Argument>(h)) b.CreateCall(keep, {h});
+    }
+    c->eraseFromParent();
+  }
+
+  void lower(Function &F) {
+    std::vector<std::pair<CallInst *, alaska::RcMarker>> markers;
+    for (auto &I : instructions(F))
+      if (auto *c = dyn_cast<CallInst>(&I))
+        if (auto kind = alaska::rcMarkerKind(c); kind != alaska::RcMarker::None) markers.push_back({c, kind});
+    for (auto [c, kind] : markers) {
+      if (kind == alaska::RcMarker::VectorStore || kind == alaska::RcMarker::MaskedStore)
+        scalarise(c, kind == alaska::RcMarker::MaskedStore);
+      else if (kind == alaska::RcMarker::Copy)
+        lowerCopy(c);
+      else if (kind == alaska::RcMarker::Field)
+        lowerField(c);
+    }
+    for (auto [c, kind] : markers)
+      if (kind == alaska::RcMarker::Copied) c->eraseFromParent();
+    std::vector<CallInst *> stores;
+    for (auto &I : instructions(F))
+      if (auto *c = dyn_cast<CallInst>(&I))
+        if (alaska::rcMarkerKind(c) == alaska::RcMarker::Store) stores.push_back(c);
+    for (auto *c : stores) lowerStore(c);
   }
 
   // The handle a (translated) copy operand points into: the alaska_translate under
@@ -281,22 +307,24 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
 };
 
 llvm::PreservedAnalyses RefcountIncPass::run(llvm::Module &M, llvm::ModuleAnalysisManager &AM) {
-  for (auto &F : M) {
-    if (F.empty()) continue;
-    
-    // Skip Alaska runtime functions
-    auto section = F.getSection();
-    if (section.starts_with("$__ALASKA__")) {
-      continue;
-    }
-    // A copy function's calls are counted where they are made (visitCallInst); its
-    // own stores would count the copy again.
-    if (alaska::copyCallArgs(F.getName())) continue;
+  RefcountIncLowering lowering(&M);
+  for (auto &F : M)
+    if (!F.empty()) lowering.lower(F);
 
-    RefcountIncVisitor visitor(&M);
-    visitor.visit(F);
-    visitor.instrument();
+  // The vector forms are all called no more; they were kept for the vectoriser.
+  removeFromUsedLists(M, [](Constant *c) {
+    auto *f = dyn_cast<Function>(c);
+    return f && (f->getName().startswith(alaska::kRcStoreVector) || f->getName().startswith(alaska::kRcStoreMasked));
+  });
+  for (auto &F : make_early_inc_range(M)) {
+    if (!F.getName().startswith(alaska::kRcStoreVector) && !F.getName().startswith(alaska::kRcStoreMasked))
+      continue;
+    F.removeDeadConstantUsers();
+    if (F.use_empty()) F.eraseFromParent();
   }
+  for (auto *name : {alaska::kRcCopy, alaska::kRcCopied})
+    if (auto *f = M.getFunction(name))
+      if (f->use_empty()) f->eraseFromParent();
 
   return PreservedAnalyses::none();
 }

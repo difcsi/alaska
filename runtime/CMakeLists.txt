@@ -208,15 +208,28 @@ endif(ALASKA_HTLB_SIM)
   function(add_bitcode name)
     cmake_parse_arguments(
       SRC        # prefix of output variables
-      ""         # Boolean arguments
+      "MARK"     # Boolean arguments
       ""         # Single value arguments
       "SOURCES"  # multi value arguments
       ${ARGN}    # arguments of the function to parse, here we take the all original ones
     )
 
+    # MARK: code alaska-transform counts the stores of, as the program's. The
+    # refcount markers go in before it is optimized, as the driver puts them in a
+    # program's (compiler/include/alaska/RefcountMarkers.h): compiled unoptimized,
+    # optimized once linked. The library itself is not linked anywhere.
+    set(mark OFF)
+    if(SRC_MARK AND ALASKA_ENABLE_REFCOUNT AND ALASKA_ENABLE_COMPILER)
+      set(mark ON)
+    endif()
+
     add_library(${name}_native STATIC ${SRC_SOURCES})
 
-    target_compile_options(${name}_native PRIVATE -O3)
+    if(mark)
+      target_compile_options(${name}_native PRIVATE -O1 -Xclang -disable-llvm-passes)
+    else()
+      target_compile_options(${name}_native PRIVATE -O3)
+    endif()
     target_include_directories(${name}_native PUBLIC include/)
     set_target_properties(${name}_native
       PROPERTIES LINKER_LANGUAGE C
@@ -226,14 +239,28 @@ endif(ALASKA_HTLB_SIM)
       llvmir_attach_bc_target(
           TARGET  ${name}_bitcodes
           DEPENDS ${name}_native)
-      llvmir_attach_link_target(
-          TARGET  ${name}
-          DEPENDS ${name}_bitcodes
-          OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR})
+      if(mark)
+        llvmir_attach_link_target(
+            TARGET  ${name}_unmarked
+            DEPENDS ${name}_bitcodes
+            OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR})
+        add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${name}.bc
+          COMMAND ${LLVMIR_OPT} --load-pass-plugin=$<TARGET_FILE:Alaska>
+            "-passes=alaska-refcount-mark,default<O3>"
+            ${CMAKE_CURRENT_BINARY_DIR}/${name}_unmarked.bc -o ${CMAKE_CURRENT_BINARY_DIR}/${name}.bc
+          DEPENDS ${name}_unmarked Alaska ${CMAKE_CURRENT_BINARY_DIR}/${name}_unmarked.bc
+          COMMENT "Marking and optimizing ${name}.bc"
+          VERBATIM)
+        add_custom_target(${name} ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${name}.bc)
+      else()
+        llvmir_attach_link_target(
+            TARGET  ${name}
+            DEPENDS ${name}_bitcodes
+            OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR})
+        set_property(TARGET ${name} PROPERTY EXCLUDE_FROM_ALL OFF)
+      endif()
 
       install(FILES ${CMAKE_CURRENT_BINARY_DIR}/${name}.bc DESTINATION ${CMAKE_INSTALL_LIBDIR})
-
-      set_property(TARGET ${name} PROPERTY EXCLUDE_FROM_ALL OFF)
     endif(ALASKA_ENABLE_COMPILER)
   endfunction(add_bitcode)
 
@@ -245,7 +272,7 @@ endif(ALASKA_HTLB_SIM)
 
   add_bitcode(alaska_translate SOURCES core/translate.cpp)
   add_bitcode(alaska_compat SOURCES rt/compat.c)
-  add_bitcode(alaska_stub SOURCES
+  add_bitcode(alaska_stub MARK SOURCES
       stub/net.c
       stub/dtoa.c
       stub/obstack.c

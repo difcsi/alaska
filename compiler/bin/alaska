@@ -344,12 +344,33 @@ else
 
 
   alaska-type-infer "${TMPFILE}"
-	"${OPT_BIN}" $OPT "${TMPFILE}" -o "${TMPFILE}"
+	# The baseline: the program as plain -O3 makes it, without refcount markers.
+	[ "$BASELINE" == "true" ] && "${OPT_BIN}" $OPT "${TMPFILE}" -o "${OUTFILE}.base.bc"
+	# On a refcount build the barriers go in now, as markers, in the same opt run
+	# as -O3 (alaska-transform lowers them): the copies -O3 makes of the program's
+	# pointer stores (vector stores, a struct copy's integer store) are counted as
+	# those stores were.
+	REFCOUNT="false"
+	for flag in "${ALASKA_CFG_FLAGS[@]}"; do
+		[ "$flag" == "-DALASKA_ENABLE_REFCOUNT=1" ] && REFCOUNT="true"
+	done
+	if [ "$REFCOUNT" == "true" ]; then
+		case "$OPT" in
+			-O0) LEVEL=O0 ;;
+			-O | -O1) LEVEL=O1 ;;
+			-O2) LEVEL=O2 ;;
+			-Os) LEVEL=Os ;;
+			-Oz) LEVEL=Oz ;;
+			*) LEVEL=O3 ;;
+		esac
+		"${OPT_BIN}" --load-pass-plugin="${PFX}/lib/Alaska.so" "-passes=alaska-refcount-mark,default<${LEVEL}>" "${TMPFILE}" -o "${TMPFILE}"
+	else
+		"${OPT_BIN}" $OPT "${TMPFILE}" -o "${TMPFILE}"
+	fi
 
 	if [ "$BASELINE" == "true" ]; then
 
 		mv "$OUTFILE" "$OUTFILE.base_input"
-		cp "${OUTFILE}.bc" "${OUTFILE}.base.bc"
 		BASETMPFILE="${OUTFILE}.base.bc"
 		"$PFX/bin/alaska-transform" --baseline "${BASETMPFILE}" "${OPT_ARGS[@]}"
 

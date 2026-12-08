@@ -1,12 +1,13 @@
 #include <alaska/Passes.h>
 #include <alaska/RefcountElision.h>
+#include <alaska/RefcountMarkers.h>
 #include <alaska/Translations.h>
 #include <alaska/Utils.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/Dominators.h>
-#include <llvm/IR/InstVisitor.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/IR/IRBuilder.h>
@@ -79,10 +80,11 @@ static bool isGCOnlyPinAlloca(Value *base) {
   return true;
 }
 
-// Is the dec barrier for store `S` provably redundant because the slot it
+// Is the dec barrier for a store provably redundant because the slot it
 // overwrites still holds the zero (null) a zeroing allocator left there -- i.e.
 // this is the first write to that slot? dec(null) is a guaranteed no-op, so the
-// barrier (translate + load of the old value + call) can be elided.
+// barrier (translate + load of the old value + call) can be elided. `S` is the
+// load of the old value, `ptr` the slot.
 //
 // SOUND and conservative: a wrong "yes" would drop a real decrement and leak (then
 // never reclaim) a handle, so every source of uncertainty returns false (keep the
@@ -99,11 +101,11 @@ static bool isGCOnlyPinAlloca(Value *base) {
 //       e.g. `node *n = halloc(); n->l = ...; return n;` escapes n via the return,
 //       but that return runs only AFTER the field stores, so it does not disqualify
 //       eliding their barriers.
-static bool decOverwritesFreshNull(StoreInst *S, const DataLayout &DL,
+static bool decOverwritesFreshNull(Instruction *S, Value *ptr, const DataLayout &DL,
                                    DominatorTree &DT, LoopInfo &LI) {
-  unsigned bits = DL.getIndexTypeSizeInBits(S->getPointerOperand()->getType());
+  unsigned bits = DL.getIndexTypeSizeInBits(ptr->getType());
   APInt off(bits, 0);
-  Value *base = baseAndConstOffset(S->getPointerOperand(), DL, off);
+  Value *base = baseAndConstOffset(ptr, DL, off);
   // Base must be the result of a zeroing fresh allocation (halloc/hcalloc), possibly
   // through a GC statepoint wrapper. (hrealloc preserves old contents -- excluded.)
   CallBase *alloc = zeroingAllocResult(base);
@@ -183,130 +185,51 @@ static bool decOverwritesFreshNull(StoreInst *S, const DataLayout &DL,
 }
 
 /**
- * RefcountDecPass - Inserts calls to decrement the refcount when a handle
- * is being overwritten. This ensures that when a memory location containing
- * a handle is replaced with a new value, the old handle's refcount is
- * properly decremented.
+ * RefcountDecPass - Lowers the store and field markers' decrements of the value
+ * overwritten (the marker's old value, loaded before the store), after RefcountInc
+ * lowered their increments: inc(new), then dec(old). RefcountInc dropped the markers whose
+ * barriers cancel or aim at stack slots. The markers go.
  */
-
-class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
- public:
-  llvm::Module *M;
-  const llvm::DataLayout &DL;
-  llvm::DominatorTree &DT;
-  llvm::LoopInfo &LI;
-  std::vector<std::pair<StoreInst *, Value *>> toInstrument;
-
-  RefcountDecVisitor(llvm::Module *M, const llvm::DataLayout &DL, llvm::DominatorTree &DT,
-                     llvm::LoopInfo &LI)
-      : M(M), DL(DL), DT(DT), LI(LI) {}
-
-  void visitStoreInst(llvm::StoreInst &I) {
-    auto valueOperand = I.getValueOperand();
-    auto pointerOperand = I.getPointerOperand();
-
-    // Check if we're storing a pointer type (potential handle)
-    if (!valueOperand->getType()->isPointerTy()) {
-      return;
-    }
-
-    // Check if the pointer operand is also a pointer (handle to handle store)
-    if (!pointerOperand->getType()->isPointerTy()) {
-      return;
-    }
-
-    // RefcountInc elided this store's INCREMENT as a redundant self-copy (Tier 2):
-    // inc(new) and dec(old==new) cancel, so the matching DECREMENT must be elided too --
-    // dropping only one side would leak (kept dec) or prematurely free (kept inc). Trust
-    // RefcountInc's tag; it is the sole decider and we never recompute the predicate.
-    if (I.getMetadata(alaska::kRefcountElidedMD)) {
-      return;
-    }
-
-    // Only instrument stores into *heap* memory. A store into a stack slot must
-    // not be dec-instrumented: refcounting tracks heap->heap references, while
-    // stack/register roots are accounted for separately by the conservative stack
-    // scan (see runtime/rt/barrier.cpp). Critically, the dec barrier reads the
-    // slot's *old* value (load before store) and hands it to alaska_dec_refcount;
-    // for the first store to a fresh alloca that load returns uninitialized stack
-    // garbage, which -- if its top bit happens to be set -- the runtime decodes as
-    // a bogus handle and faults on. underlyingThroughTranslate sees through
-    // alaska_translate() (and GEPs/bitcasts), so this also subsumes the old
-    // localPinSet special-case.
-    auto *underlying = underlyingThroughTranslate(pointerOperand);
-    if (isa<AllocaInst>(underlying)) {
-      return;
-    }
-    // An sret return slot is a caller-stack temporary the callee only sees as a
-    // hidden pointer argument, so getUnderlyingObject can't reach an alloca. It is
-    // likewise uninitialized on entry -- a constructor building the return value
-    // into it (e.g. NRVO of a returned pvector: `start_ = new T[n]`) does an
-    // *initializing* store with no prior handle. Reading that uninitialized slot is
-    // the same uninitialized-garbage fault as above (observed in GAP `tc`), so skip
-    // it too. As with stack allocas, such a return slot is really a stack temporary
-    // in the caller and is not refcount-tracked.
-    if (auto *arg = dyn_cast<Argument>(underlying)) {
-      if (arg->hasStructRetAttr()) {
-        return;
-      }
-    }
-
-    // Elide the barrier when the overwritten slot is provably still the null left
-    // by a zeroing allocator (first store into fresh halloc/hcalloc memory): the
-    // dec would load a guaranteed-null old value and no-op, so skip the load+call
-    // entirely. Conservative -- only fires when proven safe (see the helper).
-    if (decOverwritesFreshNull(&I, DL, DT, LI)) {
-      return;
-    }
-
-    // Mark this store for instrumentation - we need to decrement
-    // the refcount of whatever value is currently at the pointer location
-    toInstrument.push_back({&I, pointerOperand});
-  }
-
-  void instrument() {
-    if (toInstrument.empty()) return;
-
-    // Get or insert the runtime function: void alaska_dec_refcount(void *handle)
-    auto &ctx = M->getContext();
-    auto voidTy = Type::getVoidTy(ctx);
-    auto ptrTy = PointerType::getUnqual(ctx);
-    auto decRefcountType = FunctionType::get(voidTy, {ptrTy}, false);
-    auto decRefcountFunc = M->getOrInsertFunction("alaska_dec_refcount", decRefcountType);
-
-    for (auto [storeInst, pointer] : toInstrument) {
-      IRBuilder<> builder(storeInst);
-
-      // Load the old value from the pointer
-      auto oldValue = builder.CreateLoad(storeInst->getValueOperand()->getType(), pointer, "old_handle");
-
-      // Insert a call to alaska_dec_refcount before the store
-      builder.CreateCall(decRefcountFunc, {oldValue});
-    }
-  }
-};
 
 llvm::PreservedAnalyses RefcountDecPass::run(llvm::Module &M, llvm::ModuleAnalysisManager &AM) {
   const llvm::DataLayout &DL = M.getDataLayout();
+  auto &ctx = M.getContext();
+  auto ptrTy = PointerType::getUnqual(ctx);
+  auto decRefcountFunc =
+      M.getOrInsertFunction("alaska_dec_refcount", FunctionType::get(Type::getVoidTy(ctx), {ptrTy}, false));
   for (auto &F : M) {
     if (F.empty()) continue;
-
-    // Skip Alaska runtime functions
-    auto section = F.getSection();
-    if (section.starts_with("$__ALASKA__")) {
-      continue;
-    }
-    // A copy function's calls are counted where they are made (see RefcountInc).
-    if (alaska::copyCallArgs(F.getName())) continue;
+    std::vector<CallInst *> markers;
+    for (auto &I : instructions(F))
+      if (auto *c = dyn_cast<CallInst>(&I))
+        if (auto kind = alaska::rcMarkerKind(c); kind == alaska::RcMarker::Store || kind == alaska::RcMarker::Field)
+          markers.push_back(c);
+    if (markers.empty()) continue;
 
     // Per-function analyses for the first-store-into-fresh-allocation elision.
     llvm::DominatorTree DT(F);
     llvm::LoopInfo LI(DT);
 
-    RefcountDecVisitor visitor(&M, DL, DT, LI);
-    visitor.visit(F);
-    visitor.instrument();
+    for (auto *c : markers) {
+      Value *old = c->getArgOperand(1)->stripPointerCasts();
+      // The slot held nothing to dec: null (the optimizer saw the zeroing
+      // allocation, or the earlier store of null), undefined (memory nothing wrote),
+      // or provably the null a zeroing allocator left there.
+      bool none = isa<ConstantPointerNull>(old) || isa<UndefValue>(old);
+      if (auto *L = dyn_cast<LoadInst>(old))
+        none = none || decOverwritesFreshNull(L, L->getPointerOperand(), DL, DT, LI);
+      if (!none) {
+        IRBuilder<> b(c);
+        if (!c->getDebugLoc())
+          if (auto *sp = F.getSubprogram()) b.SetCurrentDebugLocation(DILocation::get(ctx, 0, 0, sp));
+        b.CreateCall(decRefcountFunc, {c->getArgOperand(1)});
+      }
+      c->eraseFromParent();
+    }
   }
+  for (auto *name : {alaska::kRcStore, alaska::kRcField})
+    if (auto *f = M.getFunction(name))
+      if (f->use_empty()) f->eraseFromParent();
 
   return PreservedAnalyses::none();
 }

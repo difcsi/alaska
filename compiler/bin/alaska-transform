@@ -96,6 +96,20 @@ atexit.register(shutil.rmtree, tempdir, True)
 
 exec(f'{opt_bin} --strip-debug {local}/lib/alaska_stub.bc -o {tempdir}/stub.bc')
 
+# Whether reference counting is compiled in is decided at configure time
+# (ALASKA_ENABLE_REFCOUNT); the value below is substituted by CMake. When the
+# feature is off its passes are not even registered in the plugin, so they must
+# not be requested here.
+ALASKA_ENABLE_REFCOUNT = @ALASKA_ENABLE_REFCOUNT_PY@
+
+# The refcount barriers go in as markers before the optimizer (the driver puts them
+# in, in its opt -O3 run; the stub has them from its build). Bitcode without them
+# (from clang, not the driver) gets them here; the refcount passes below lower them.
+program = args.input
+if ALASKA_ENABLE_REFCOUNT and not args.baseline:
+  program = f'{tempdir}/program.bc'
+  exec(f'{opt_bin} --load-pass-plugin={local}/lib/Alaska.so --passes=alaska-refcount-mark {args.input} -o {program}')
+
 def defined(bc):
   out = subprocess.run([str(llvm_nm_bin), '--defined-only', '--extern-only', '-j', bc], capture_output=True, text=True)
   if out.returncode != 0:
@@ -109,14 +123,14 @@ def defined(bc):
 # alaska names stay reserved: llvm-link refuses a second definition of those.
 if not args.baseline:
   stub_defs = defined(f'{tempdir}/stub.bc')
-  own = {n for n in stub_defs & defined(args.input) if 'alaska' not in n}
+  own = {n for n in stub_defs & defined(program) if 'alaska' not in n}
   if own:
     keep = ','.join(sorted(stub_defs - own))
     exec(f'{opt_bin} --passes=internalize --internalize-public-api-list={keep} {tempdir}/stub.bc -o {tempdir}/stub.bc')
 exec(f'{opt_bin} --strip-debug {local}/lib/alaska_translate.bc -o {tempdir}/translate.bc')
 
 if not args.baseline:
-  exec(f'{llvm_link_bin} {args.input} --internalize {tempdir}/stub.bc -o {bitcode}')
+  exec(f'{llvm_link_bin} {program} --internalize {tempdir}/stub.bc -o {bitcode}')
 else:
   if args.input != bitcode:
     shutil.copy(args.input, bitcode)
@@ -166,12 +180,8 @@ if not args.baseline:
 
   passes.append('alaska-lower')
 
-  # Add refcount passes after lowering (when pointers are converted to handles).
-  # Whether reference counting is compiled in is decided at configure time
-  # (ALASKA_ENABLE_REFCOUNT); the value below is substituted by CMake. When the
-  # feature is off these passes are not even registered in the plugin, so they
-  # must not be requested here.
-  ALASKA_ENABLE_REFCOUNT = @ALASKA_ENABLE_REFCOUNT_PY@
+  # Lower the refcount markers after lowering (when pointers are converted to
+  # handles).
   if ALASKA_ENABLE_REFCOUNT:
     passes.append('alaska-refcount-inc')
     passes.append('alaska-refcount-dec')

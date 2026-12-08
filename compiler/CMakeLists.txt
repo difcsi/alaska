@@ -12,6 +12,7 @@ include_directories(
 # when the feature is enabled (see ALASKA_ENABLE_REFCOUNT).
 if(ALASKA_ENABLE_REFCOUNT)
   set(ALASKA_REFCOUNT_PASS_SOURCES
+    passes/RefcountMark.cpp
     passes/RefcountInc.cpp
     passes/RefcountDec.cpp)
 else()

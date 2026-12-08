@@ -45,6 +45,9 @@
 #include <alaska/EscapeAnalysis.h>
 #include <alaska/Passes.h>
 #include <alaska/Utils.h>
+#if ALASKA_ENABLE_REFCOUNT
+#include <alaska/RefcountMarkers.h>
+#endif
 
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/IRBuilder.h>
@@ -165,6 +168,10 @@ PreservedAnalyses AlaskaStackPromotePass::run(Module &M, ModuleAnalysisManager &
       }
     }
 
+    // The promoted objects, whose stores the refcount markers (put in before -O3,
+    // when they were stack slots) left uncounted.
+    SmallPtrSet<Value *, 8> promotedHere;
+
     for (auto *AI : candidates) {
       // Over-aligned objects may exceed halloc's guarantee; skip them.
       if (AI->getAlign().value() > 16) continue;
@@ -179,6 +186,12 @@ PreservedAnalyses AlaskaStackPromotePass::run(Module &M, ModuleAnalysisManager &
       // Drop lifetime/invariant markers: meaningless for a heap object.
       for (auto *marker : esc.lifetimeMarkers) marker->eraseFromParent();
 
+#if ALASKA_ENABLE_REFCOUNT
+      // Markers aimed at it came from code inlined here: its stores are all
+      // marked below.
+      alaska::dropRcMarkersInto(F, AI);
+#endif
+
       IRBuilder<> b(AI);
       Value *count = b.CreateZExtOrTrunc(AI->getArraySize(), i64Ty);
       Value *size =
@@ -188,6 +201,7 @@ PreservedAnalyses AlaskaStackPromotePass::run(Module &M, ModuleAnalysisManager &
       AI->replaceAllUsesWith(h);
       AI->eraseFromParent();
       promoted++;
+      promotedHere.insert(h);
 
       // Free at every return, preserving stack lifetime -- except when the
       // address itself is returned (that free would be a use-after-free).
@@ -198,6 +212,9 @@ PreservedAnalyses AlaskaStackPromotePass::run(Module &M, ModuleAnalysisManager &
         }
       }
     }
+#if ALASKA_ENABLE_REFCOUNT
+    alaska::markRcStoresInto(F, promotedHere);
+#endif
   }
 
   if (promoted || hintsMode)

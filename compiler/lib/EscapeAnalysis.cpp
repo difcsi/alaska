@@ -144,6 +144,16 @@ EscapeInfo analyzeEscape(Value *root, const std::set<std::string> *hints,
           }
         }
 
+        // A refcount marker (alaska/RefcountMarkers.h) reads the slot or the copy's
+        // ends it is given, as the store or copy beside it does; a value it is given
+        // is stored by that store.
+        if (auto *callee = cb->getCalledFunction()) {
+          StringRef name = callee->getName();
+          if (name.startswith("alaska.rc.") &&
+              (argIdx == 0 || (argIdx == 1 && (name == "alaska.rc.copy" || name == "alaska.rc.copied"))))
+            continue;
+        }
+
         // Allocator-aware mode: a pointer consumed by a dealloc/size-query or
         // realloc routine at its pointer slot (arg 0) is not an escape.
         if (allocatorCallsAreUses && argIdx == 0) {

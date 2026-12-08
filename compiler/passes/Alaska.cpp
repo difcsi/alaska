@@ -171,6 +171,12 @@ static auto adapt(T &&fp) {
 extern "C" LLVM_ATTRIBUTE_WEAK ::llvm::PassPluginLibraryInfo llvmGetPassPluginInfo() {
   return {LLVM_PLUGIN_API_VERSION, "Alaska", LLVM_VERSION_STRING,  //
       [](PassBuilder &PB) {
+#if ALASKA_ENABLE_REFCOUNT
+        // The driver runs alaska-refcount-mark ahead of -O3 with this plugin loaded.
+        PB.registerPeepholeEPCallback([](FunctionPassManager &FPM, OptimizationLevel) {
+          FPM.addPass(RefcountPrunePass());
+        });
+#endif
         PB.registerPipelineParsingCallback([](StringRef name, ModulePassManager &MPM,
                                                ArrayRef<llvm::PassBuilder::PipelineElement>) {
           if (name == "alaska-type-infer") {
@@ -208,6 +214,7 @@ extern "C" LLVM_ATTRIBUTE_WEAK ::llvm::PassPluginLibraryInfo llvmGetPassPluginIn
           }
           REGISTER("alaska-inline", TranslationInlinePass);
 #if ALASKA_ENABLE_REFCOUNT
+          REGISTER("alaska-refcount-mark", RefcountMarkPass);
           REGISTER("alaska-refcount-inc", RefcountIncPass);
           REGISTER("alaska-refcount-dec", RefcountDecPass);
 #endif
