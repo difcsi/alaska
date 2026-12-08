@@ -172,8 +172,9 @@ namespace alaska {
       tc->lock.unlock();
       delete tc;
     }
-}
 #endif
+  }
+
   extern "C" void alaska_internal_fork_lock(void);
   extern "C" void alaska_internal_fork_unlock(void);
 
