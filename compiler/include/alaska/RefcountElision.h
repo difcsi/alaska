@@ -129,6 +129,80 @@ inline void handleWords(llvm::IRBuilder<> &b, llvm::Value *v,
   }
 }
 
+// A masked vector store: llvm.masked.store / scatter / compressstore, llvm.vp.store /
+// scatter. The vectorisers make them of conditional copies with AVX2 and later (and
+// alaska-config passes -march=native). `ptr` is the base, or the vector of pointers of
+// a scatter; `evl` is the vp explicit vector length.
+struct MaskedStore {
+  llvm::Intrinsic::ID id;
+  llvm::Value *val, *ptr, *mask, *evl;
+  llvm::Align align;
+};
+
+inline std::optional<MaskedStore> maskedStore(llvm::Instruction *I) {
+  using namespace llvm;
+  auto *ii = dyn_cast<IntrinsicInst>(I);
+  if (!ii) return std::nullopt;
+  Intrinsic::ID id = ii->getIntrinsicID();
+  auto paramAlign = [&](unsigned k) { return ii->getParamAlign(k).valueOrOne(); };
+  MaskedStore m{id, ii->getArgOperand(0), ii->getArgOperand(1), nullptr, nullptr, Align(1)};
+  switch (id) {
+    case Intrinsic::masked_store:
+    case Intrinsic::masked_scatter:
+      m.align = cast<ConstantInt>(ii->getArgOperand(2))->getAlignValue();
+      m.mask = ii->getArgOperand(3);
+      break;
+    case Intrinsic::masked_compressstore:
+      m.align = paramAlign(1);
+      m.mask = ii->getArgOperand(2);
+      break;
+    case Intrinsic::vp_store:
+    case Intrinsic::vp_scatter:
+      m.align = paramAlign(1);
+      m.mask = ii->getArgOperand(2);
+      m.evl = ii->getArgOperand(3);
+      break;
+    default:
+      return std::nullopt;
+  }
+  if (!isa<FixedVectorType>(m.val->getType()) || !storeMayHoldHandle(I, m.val->getType()))
+    return std::nullopt;
+  return m;
+}
+
+// The lanes of `m` that are written (vp: below the explicit vector length too).
+inline llvm::Value *maskedStoreLanes(llvm::IRBuilder<> &b, const MaskedStore &m) {
+  using namespace llvm;
+  if (!m.evl) return m.mask;
+  auto *mt = cast<FixedVectorType>(m.mask->getType());
+  Value *step = b.CreateStepVector(FixedVectorType::get(m.evl->getType(), mt->getNumElements()));
+  Value *below = b.CreateICmpULT(step, b.CreateVectorSplat(mt->getNumElements(), m.evl));
+  return b.CreateAnd(m.mask, below);
+}
+
+// The values `m` overwrites, loaded under the same lanes with null elsewhere. A
+// compress-store writes its selected lanes to the first popcount(mask) elements.
+inline llvm::Value *maskedStoreOld(llvm::IRBuilder<> &b, const MaskedStore &m) {
+  using namespace llvm;
+  Type *t = m.val->getType();
+  Value *zero = Constant::getNullValue(t);
+  Value *lanes = maskedStoreLanes(b, m);
+  switch (m.id) {
+    case Intrinsic::masked_scatter:
+    case Intrinsic::vp_scatter:
+      return b.CreateMaskedGather(t, m.ptr, m.align, lanes, zero, "old_handle");
+    case Intrinsic::masked_compressstore: {
+      unsigned n = cast<FixedVectorType>(t)->getNumElements();
+      Value *pop = b.CreateUnaryIntrinsic(Intrinsic::ctpop, b.CreateBitCast(lanes, b.getIntNTy(n)));
+      Value *step = b.CreateStepVector(FixedVectorType::get(b.getIntNTy(n), n));
+      Value *prefix = b.CreateICmpULT(step, b.CreateVectorSplat(n, pop));
+      return b.CreateMaskedLoad(t, m.ptr, m.align, prefix, zero, "old_handle");
+    }
+    default:
+      return b.CreateMaskedLoad(t, m.ptr, m.align, lanes, zero, "old_handle");
+  }
+}
+
 // Metadata kind attached by RefcountInc to a store whose INCREMENT barrier it elided
 // as a redundant self-copy (Tier 2). RefcountDec elides the matching DECREMENT barrier
 // iff this tag is present. RefcountInc is the sole decider/writer; RefcountDec only
