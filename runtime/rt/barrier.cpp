@@ -41,6 +41,7 @@
 #include <stdbool.h>
 #include <sys/signal.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <string.h>
 #include <errno.h>
 #include <assert.h>
@@ -176,12 +177,14 @@ static pthread_mutex_t rv_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  rv_cv  = PTHREAD_COND_INITIALIZER;
 static int             rv_parked   = 0;     // # participants currently parked (arrived, not released)
 static bool            rv_released = true;   // true between barriers: a late/stale arrival must NOT park
+static bool            rv_failed   = false;  // a participant parked having scanned nothing: the barrier fails
 
 // Orchestrator: open the rendezvous for a new stop-the-world (call before any
 // thread can be signalled). After this, arriving participants park.
 static void rv_begin(void) {
   pthread_mutex_lock(&rv_mtx);
   rv_released = false;
+  rv_failed = false;
   pthread_mutex_unlock(&rv_mtx);
 }
 
@@ -195,9 +198,14 @@ static void rv_begin(void) {
 // or a stale re-delivered signal. Parking now would wait for a release that has
 // already happened -- the lost-wakeup deadlock. Returning is safe: the world is
 // resuming anyway, and our roots were pinned/unpinned around this call.
-static void rv_park(void) {
+//
+// `failed`: the participant scanned nothing (see on_registered_stack), so the
+// barrier it parks in fails. Set under rv_mtx with the arrival, so it is the
+// barrier the thread is counted in that fails, not one already released.
+static void rv_park(bool failed = false) {
   pthread_mutex_lock(&rv_mtx);
   if (rv_released) { pthread_mutex_unlock(&rv_mtx); return; }
+  if (failed) rv_failed = true;
   rv_parked++;
   pthread_cond_broadcast(&rv_cv);  // notify orchestrator of arrival
   while (!rv_released) pthread_cond_wait(&rv_cv, &rv_mtx);
@@ -209,11 +217,14 @@ static void rv_park(void) {
 // Orchestrator: block until at least `expected` participants have parked. Called
 // after the signal loop has driven every participant into the handler, so the
 // count is stable; guarantees all participants have pinned their roots before
-// the callback (compaction/reclaim) runs.
-static void rv_wait_all_parked(int expected) {
+// the callback (compaction/reclaim) runs. False if one of them parked having
+// scanned nothing: the callback must not run.
+static bool rv_wait_all_parked(int expected) {
   pthread_mutex_lock(&rv_mtx);
   while (rv_parked < expected) pthread_cond_wait(&rv_cv, &rv_mtx);
+  bool ok = !rv_failed;
   pthread_mutex_unlock(&rv_mtx);
+  return ok;
 }
 
 // Orchestrator: release every parked participant and wait for them all to leave,
@@ -490,6 +501,31 @@ static inline void present_scan_self(void*, ucontext_t*, bool) {}
 #endif  // ALASKA_ENABLE_REFCOUNT
 
 
+// Is `sp` on the stack the calling thread registered with? Not on a stack it made
+// itself (a coroutine's, from makecontext; a sigaltstack): scanning from there up to
+// the registered top runs through unmapped memory (sp below) or scans nothing (sp
+// above), and its own stack, which still holds its caller's roots, is not found.
+// True when the stack's extent is not on record (scanned as before).
+static bool on_registered_stack(void* sp) {
+  void* lo = alaska::thread_tracking::my_state.stack_bottom;
+  void* hi = alaska::thread_tracking::my_state.stack_top;
+  return !lo || !hi || (sp >= lo && sp < hi);
+}
+
+// A thread on a stack of its own making fails every barrier it is in. Said once,
+// naming it. write(2), not stdio: also said from the signal handler.
+static void say_own_stack(void) {
+  static int said = 0;
+  if (__atomic_exchange_n(&said, 1, __ATOMIC_ACQ_REL)) return;
+  char msg[300];
+  int n = snprintf(msg, sizeof(msg),
+      "alaska: barrier abandoned: thread %ld stopped on a stack of its own making (a coroutine's, "
+      "a sigaltstack), from where its own stack cannot be scanned; the GC and compaction skip "
+      "every round while it is on one.\n",
+      (long)syscall(SYS_gettid));
+  if (n > 0) (void)!write(STDERR_FILENO, msg, n);
+}
+
 // Pin (marked) or unpin the calling thread's own roots: what the orchestrator does
 // for itself at either end of a barrier, the participants having done the same
 // for themselves in the signal handler. And done the same way, by a conservative
@@ -507,9 +543,12 @@ static inline void present_scan_self(void*, ucontext_t*, bool) {}
 //
 // A thread that is not a registered mutator has no stack top on record and no
 // roots; that is the periodic barrier thread, the usual orchestrator.
-__attribute__((noinline)) static void mark_own_roots(bool marked) {
+//
+// False, having scanned nothing, if the thread is off its stack (on_registered_stack):
+// the barrier fails.
+__attribute__((noinline)) static bool mark_own_roots(bool marked) {
   void* sp_hi = alaska::thread_tracking::my_state.stack_top;
-  if (!sp_hi) return;
+  if (!sp_hi) return true;
   // Callee-saved registers may hold a caller's handles: have them all spilled
   // into this frame, then scan from the bottom of it. The frames between here
   // and the caller of begin()/end() differ from one call to the other, but a
@@ -517,7 +556,9 @@ __attribute__((noinline)) static void mark_own_roots(bool marked) {
   // callee-saved register, and so is found both times.
   __builtin_unwind_init();
   void* sp_lo = __builtin_alloca(2 * sizeof(void*));
+  if (!on_registered_stack(sp_lo)) return false;
   mark_conservative_range(sp_lo, sp_hi, marked);
+  return true;
 }
 
 
@@ -657,8 +698,11 @@ bool alaska::barrier::begin(void) {
   // Pin the orchestrator's own roots, then wait until every joined participant
   // has parked (and therefore pinned its roots) before returning to the caller,
   // which runs the stop-the-world callback.
-  mark_own_roots(/*pin*/ true);
-  rv_wait_all_parked(joined);
+  if (!mark_own_roots(/*pin*/ true)) {
+    success = false;
+    say_own_stack();
+  }
+  if (!rv_wait_all_parked(joined)) success = false;
 
   (void)retries;
   (void)signals_sent;
@@ -763,6 +807,13 @@ static void alaska_barrier_signal_handler_impl(int sig, siginfo_t* info, void* p
       // libunwind (see mark_conservative_range): we must not allocate or unwind on
       // a thread parked mid-syscall.
       alaska::thread_tracking::my_state.join_status = ALASKA_JOIN_REASON_SIGNAL;
+      if (!on_registered_stack(saved_sp)) {
+        // Off its stack: scan nothing, fail the barrier.
+        say_own_stack();
+        rv_park(/*failed*/ true);
+        clear_pending_signals();
+        return;
+      }
       void *sp_hi = alaska::thread_tracking::my_state.stack_top;
       if (!diag_skip_unwind) mark_conservative_range(saved_sp, sp_hi, /*pin*/ true);
       // Stackscan: mark this thread's stack handles present (before parking, so all
@@ -842,6 +893,16 @@ static void alaska_barrier_signal_handler_impl(int sig, siginfo_t* info, void* p
   // root set, which is safe for both compaction (handles are relocatable) and the
   // cycle collector (over-pinning only retains garbage, never frees a live object).
   void* sp_lo = (void*)ucontext->uc_mcontext.gregs[REG_RSP];
+  if (!on_registered_stack(sp_lo)) {
+    // Off its stack: scan nothing, fail the barrier.
+    say_own_stack();
+    rv_park(/*failed*/ true);
+    clear_pending_signals();
+    for (auto [start, end] : managed_blob_text_regions) {
+      __builtin___clear_cache((char*)start, (char*)end);
+    }
+    return;
+  }
   // x86-64 SysV red zone: a leaf / non-frame-adjusting function may keep live values --
   // including handles spilled by the compiler -- in the 128 bytes BELOW RSP without moving RSP,
   // and the kernel preserves the interrupted thread's red zone across signal delivery. Scanning
@@ -875,7 +936,7 @@ static void alaska_barrier_signal_handler_impl(int sig, siginfo_t* info, void* p
 
 
 
-// Record this thread's stack top (highest address) once, at join, so the barrier
+// Record this thread's stack top (highest address) and bottom once, at join, so the barrier
 // can conservatively scan an in-systrap thread (see get_conservative_handles).
 // Safe to call from the initial (non-signal) join; guarded so the repeated calls
 // via clear_pending_signals (which run inside the signal handler) are no-ops and
@@ -887,6 +948,7 @@ static void record_stack_top(void) {
   void *addr = nullptr;
   size_t size = 0;
   if (pthread_attr_getstack(&attr, &addr, &size) == 0 && addr) {
+    alaska::thread_tracking::my_state.stack_bottom = addr;
     alaska::thread_tracking::my_state.stack_top = (char*) addr + size;
   }
   pthread_attr_destroy(&attr);
