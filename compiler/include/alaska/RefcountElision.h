@@ -8,9 +8,11 @@
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
+#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/LLVMContext.h>
 #include <optional>
 
 namespace alaska {
@@ -28,6 +30,128 @@ inline std::optional<CopyCallArgs> copyCallArgs(llvm::StringRef n) {
     return CopyCallArgs{0, 1, 2};
   if (n == "bcopy") return CopyCallArgs{1, 0, 2};
   return std::nullopt;
+}
+
+// Can a store of type `t` put a handle into memory? A pointer, and an integer or a
+// vector of integers or pointers of 64 bits or more: InstCombine copies a pointer-sized
+// struct as an i64, the vectorisers copy pointers as <N x ptr> or <N x i64>. An
+// aggregate holds any of these. Floating point does not carry handles.
+inline bool typeMayHoldHandle(llvm::Type *t) {
+  using namespace llvm;
+  if (t->isPointerTy()) return true;
+  if (auto *it = dyn_cast<IntegerType>(t)) return it->getBitWidth() >= 64;
+  if (auto *vt = dyn_cast<FixedVectorType>(t)) {
+    Type *e = vt->getElementType();
+    if (e->isPointerTy()) return true;
+    return e->isIntegerTy() && e->getIntegerBitWidth() * vt->getNumElements() >= 64;
+  }
+  if (auto *st = dyn_cast<StructType>(t)) {
+    for (Type *e : st->elements())
+      if (typeMayHoldHandle(e)) return true;
+    return false;
+  }
+  if (auto *at = dyn_cast<ArrayType>(t)) return typeMayHoldHandle(at->getElementType());
+  return false;
+}
+
+// What the !tbaa tag of `I` says its access is: a pointer ("any pointer" or below it,
+// -fpointer-tbaa's "p1 int"), a non-pointer scalar ("long", "int"), or unknown (no tag
+// at -O0 or after an optimisation dropped it, the root, or the char type every type
+// may alias: unions, char access). Clang's struct-path tag is {base, access, offset},
+// an old scalar tag is the access type itself; a type node is {name, parent, ...}, or
+// {parent, size, name, ...} in the new format.
+enum class TbaaKind { Pointer, Scalar, Unknown };
+
+inline TbaaKind tbaaKind(const llvm::Instruction *I) {
+  using namespace llvm;
+  auto *tag = I->getMetadata(LLVMContext::MD_tbaa);
+  if (!tag || tag->getNumOperands() < 2) return TbaaKind::Unknown;
+  auto *t = isa<MDNode>(tag->getOperand(0)) ? dyn_cast<MDNode>(tag->getOperand(1)) : tag;
+  auto parent = [](const MDNode *n) -> const MDNode * {
+    if (n->getNumOperands() < 2) return nullptr;
+    return dyn_cast<MDNode>(n->getOperand(isa<MDString>(n->getOperand(0)) ? 1 : 0));
+  };
+  auto name = [](const MDNode *n) -> StringRef {
+    unsigned k = isa<MDString>(n->getOperand(0)) ? 0 : 2;
+    auto *s = n->getNumOperands() > k ? dyn_cast<MDString>(n->getOperand(k)) : nullptr;
+    return s ? s->getString() : "";
+  };
+  if (!t || !parent(t) || !parent(parent(t))) return TbaaKind::Unknown;  // the root, or char.
+  for (const MDNode *n = t; n; n = parent(n))
+    if (name(n) == "any pointer") return TbaaKind::Pointer;
+  return TbaaKind::Scalar;
+}
+
+// The refcount barrier a store `I` of a value of type `t` takes:
+//   None:    no word of it can be a handle.
+//   IncOnly: increment the handles it stores (RefcountInc).
+//   Full:    that, and decrement the handles it overwrites (RefcountDec).
+// The runtime decrements conservatively (dec-on-free, the copy scans and the cycle
+// collector take every live handle in a heap word for a counted one), so any store that
+// can put a handle in the heap increments it. The decrement, a load and a call, is
+// skipped where !tbaa names a non-pointer scalar ("long"): a handle such a slot held is
+// leaked when it is overwritten, never freed early. A pointer slot copied as an integer
+// keeps the pointer tag of its copy. A pointer, an atomic store (std::atomic<T*>), and an
+// untagged or char-tagged store take the full barrier.
+enum class StoreBarrier { None, IncOnly, Full };
+
+inline StoreBarrier storeBarrier(const llvm::Instruction *I, llvm::Type *t) {
+  using namespace llvm;
+  if (!typeMayHoldHandle(t)) return StoreBarrier::None;
+  if (t->isPtrOrPtrVectorTy()) return StoreBarrier::Full;
+  if (isa<StoreInst>(I) && cast<StoreInst>(I)->isAtomic()) return StoreBarrier::Full;
+  switch (tbaaKind(I)) {
+    case TbaaKind::Scalar:
+      return StoreBarrier::IncOnly;
+    case TbaaKind::Pointer:
+    case TbaaKind::Unknown:
+      break;
+  }
+  return StoreBarrier::Full;
+}
+
+// Is a store `I` of a value of type `t` a refcount barrier site at all?
+inline bool storeMayHoldHandle(const llvm::Instruction *I, llvm::Type *t) {
+  return storeBarrier(I, t) != StoreBarrier::None;
+}
+
+// The 64-bit words of `v` (a typeMayHoldHandle value) that can be handles, as pointers,
+// in a fixed order: the barriers decompose a store's new value and the slot's old value
+// alike, word for word. An integer word goes through inttoptr.
+inline void handleWords(llvm::IRBuilder<> &b, llvm::Value *v,
+                        llvm::SmallVectorImpl<llvm::Value *> &out) {
+  using namespace llvm;
+  Type *t = v->getType();
+  Type *i64 = b.getInt64Ty();
+  Type *ptr = PointerType::getUnqual(b.getContext());
+  if (t->isPointerTy()) {
+    out.push_back(v);
+  } else if (auto *it = dyn_cast<IntegerType>(t)) {
+    unsigned n = it->getBitWidth() / 64;
+    for (unsigned k = 0; k < n; k++) {
+      Value *w = k ? b.CreateLShr(v, k * 64) : v;
+      out.push_back(b.CreateIntToPtr(it->getBitWidth() == 64 ? w : b.CreateTrunc(w, i64), ptr));
+    }
+  } else if (auto *vt = dyn_cast<FixedVectorType>(t)) {
+    unsigned lanes = vt->getNumElements();
+    if (vt->getElementType()->isPointerTy()) {
+      for (unsigned k = 0; k < lanes; k++) out.push_back(b.CreateExtractElement(v, k));
+      return;
+    }
+    unsigned bits = vt->getElementType()->getIntegerBitWidth() * lanes;
+    if (bits % 64) return handleWords(b, b.CreateBitCast(v, b.getIntNTy(bits)), out);
+    Value *w = b.CreateBitCast(v, FixedVectorType::get(i64, bits / 64));
+    for (unsigned k = 0; k < bits / 64; k++)
+      out.push_back(b.CreateIntToPtr(b.CreateExtractElement(w, k), ptr));
+  } else if (auto *st = dyn_cast<StructType>(t)) {
+    for (unsigned k = 0; k < st->getNumElements(); k++)
+      if (typeMayHoldHandle(st->getElementType(k)))
+        handleWords(b, b.CreateExtractValue(v, k), out);
+  } else if (auto *at = dyn_cast<ArrayType>(t)) {
+    if (typeMayHoldHandle(at->getElementType()))
+      for (unsigned k = 0; k < at->getNumElements(); k++)
+        handleWords(b, b.CreateExtractValue(v, k), out);
+  }
 }
 
 // Metadata kind attached by RefcountInc to a store whose INCREMENT barrier it elided
@@ -100,8 +224,8 @@ inline bool isAlaskaTranslate(const llvm::CallBase *cb) {
 //       constant offset, so they compute the same address; and
 //   (4) nothing in the window writes that slot or anything that might alias it: every
 //       instruction between L and S is a pure/read-only op, an alaska_translate, a
-//       harmless intrinsic, or a store provably to a DIFFERENT constant slot of the same
-//       base. Any other call (could write through an aliasing pointer), any
+//       harmless intrinsic, or a store provably to DIFFERENT bytes of the same base.
+//       Any other call (could write through an aliasing pointer), any
 //       not-provably-disjoint store, or any other memory write disqualifies it.
 inline bool storeIsRedundantSelfCopy(llvm::StoreInst *S, const llvm::DataLayout &DL) {
   using namespace llvm;
@@ -139,8 +263,13 @@ inline bool storeIsRedundantSelfCopy(llvm::StoreInst *S, const llvm::DataLayout 
     if (auto *st = dyn_cast<StoreInst>(I)) {
       APInt o(DL.getIndexTypeSizeInBits(st->getPointerOperand()->getType()), 0);
       Value *b = baseAndConstOffset(st->getPointerOperand(), DL, o);
-      // Safe only if provably a DIFFERENT constant slot of the same base.
-      if (b == sbase && o.getBitWidth() == soff.getBitWidth() && o != soff) continue;
+      // Safe only if provably DIFFERENT bytes of the same base (stores may be vectors).
+      if (b == sbase && o.getBitWidth() == soff.getBitWidth()) {
+        int64_t lo = o.getSExtValue(), slo = soff.getSExtValue();
+        int64_t hi = lo + DL.getTypeStoreSize(st->getValueOperand()->getType()).getFixedValue();
+        int64_t shi = slo + DL.getTypeStoreSize(S->getValueOperand()->getType()).getFixedValue();
+        if (hi <= slo || shi <= lo) continue;
+      }
       return false;  // our slot, or an unknown / possibly-aliasing target.
     }
     if (I->mayWriteToMemory()) return false;  // atomicrmw / cmpxchg / fence / volatile.

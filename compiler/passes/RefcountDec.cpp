@@ -170,7 +170,11 @@ static bool decOverwritesFreshNull(StoreInst *S, const DataLayout &DL,
         APInt o(bits, 0);
         Value *b = baseAndConstOffset(st->getPointerOperand(), DL, o);
         if (b != alloc) return false;  // unknown / possibly-aliasing target.
-        if (o == off) return false;    // writes OUR slot before S.
+        // Writes any byte of OUR slot before S (S may be wider than a word)?
+        int64_t lo = o.getSExtValue(), slo = off.getSExtValue();
+        int64_t hi = lo + DL.getTypeStoreSize(st->getValueOperand()->getType()).getFixedValue();
+        int64_t shi = slo + DL.getTypeStoreSize(S->getValueOperand()->getType()).getFixedValue();
+        if (lo < shi && slo < hi) return false;
         continue;                      // different field: harmless.
       }
       // ret / phi / select / ptrtoint / icmp / etc.: only disqualifies if it can
@@ -205,8 +209,10 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
     auto valueOperand = I.getValueOperand();
     auto pointerOperand = I.getPointerOperand();
 
-    // Check if we're storing a pointer type (potential handle)
-    if (!valueOperand->getType()->isPointerTy()) {
+    // Check if we're overwriting a potential handle: only a store with the full barrier
+    // decrements (see alaska::storeBarrier, the rule RefcountInc applies to the same
+    // store). The old value is of the same type, decremented word for word.
+    if (alaska::storeBarrier(&I, valueOperand->getType()) != alaska::StoreBarrier::Full) {
       return;
     }
 
@@ -278,10 +284,14 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
       IRBuilder<> builder(storeInst);
 
       // Load the old value from the pointer
-      auto oldValue = builder.CreateLoad(storeInst->getValueOperand()->getType(), pointer, "old_handle");
+      // (At the store's alignment: a vector's ABI alignment can be more than the slot's.)
+      auto oldValue = builder.CreateAlignedLoad(storeInst->getValueOperand()->getType(), pointer,
+                                                storeInst->getAlign(), "old_handle");
 
-      // Insert a call to alaska_dec_refcount before the store
-      builder.CreateCall(decRefcountFunc, {oldValue});
+      // Insert a call to alaska_dec_refcount before the store, one per word
+      SmallVector<Value *, 4> words;
+      alaska::handleWords(builder, oldValue, words);
+      for (auto *w : words) builder.CreateCall(decRefcountFunc, {w});
     }
   }
 };
