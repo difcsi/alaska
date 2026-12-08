@@ -3,6 +3,7 @@
 #include <alaska/Utils.h>
 #include <alaska/WrappedFunctions.h>
 #include <unistd.h>
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 
 using namespace llvm;
 
@@ -324,7 +325,32 @@ llvm::PreservedAnalyses AlaskaEscapePass::run(llvm::Module &M, llvm::ModuleAnaly
 
 
   std::set<llvm::Function *> blockingFunctions;
-  std::set<llvm::CallInst *> blockingSites;
+  std::set<llvm::CallBase *> blockingSites;
+
+  // Where the handles passed to a call are released: right after a call, at the head of both
+  // successors of an invoke. An edge into a block with other predecessors gets a block of its own,
+  // as the release names a handle that only dominates this one.
+  auto releasePoints = [](llvm::CallBase *call) {
+    std::vector<llvm::Instruction *> points;
+    auto *invoke = dyn_cast<llvm::InvokeInst>(call);
+    if (invoke == nullptr) {
+      points.push_back(call->getNextNode());
+      return points;
+    }
+    auto *bb = invoke->getParent();
+    auto *normal = invoke->getNormalDest();
+    if (normal->getSinglePredecessor() != bb) normal = llvm::SplitEdge(bb, normal);
+    points.push_back(&*normal->getFirstInsertionPt());
+    auto *unwind = invoke->getUnwindDest();
+    if (unwind->getSinglePredecessor() != bb && unwind->isLandingPad()) {
+      llvm::SmallVector<llvm::BasicBlock *, 2> split;
+      llvm::SplitLandingPadPredecessors(unwind, {bb}, ".escape", ".escape.rest", split);
+      unwind = split[0];
+    }
+    // (A funclet pad shared with other invokes can't be split: no release there.)
+    if (unwind->getSinglePredecessor() == bb) points.push_back(&*unwind->getFirstInsertionPt());
+    return points;
+  };
 
 
   for (auto &F : M) {
@@ -339,45 +365,46 @@ llvm::PreservedAnalyses AlaskaEscapePass::run(llvm::Module &M, llvm::ModuleAnaly
       continue;
     }
 
-
-
+    // Collect first: escaping an invoke splits edges.
+    std::vector<llvm::CallBase *> calls;
     for (auto &I : llvm::instructions(F)) {
-      // TODO: INVOKE!
-      if (auto *call = dyn_cast<CallInst>(&I)) {
+      if (isa<CallInst>(&I) or isa<InvokeInst>(&I)) calls.push_back(cast<CallBase>(&I));
+    }
+
+    for (auto *call : calls) {
+      if (auto func = dyn_cast<llvm::Function>(call->getCalledOperand())) {
+        if (mightBlock(*func)) {
+          blockingSites.insert(call);
+        }
+      }
+      std::vector<unsigned> toLock;
+      for (unsigned i = 0; i < call->arg_size(); i++) {
+        if (!alaska::shouldTranslate(call->getArgOperand(i))) continue;
+        if (!shouldLockArgument(call, i)) continue;
+        toLock.push_back(i);
+      }
+      if (toLock.empty()) continue;
+
+      auto releases = releasePoints(call);
+      for (auto i : toLock) {
+        auto arg = call->getArgOperand(i);
+
         if (auto func = dyn_cast<llvm::Function>(call->getCalledOperand())) {
-          if (mightBlock(*func)) {
-            blockingSites.insert(call);
+          llvm::errs() << "escape to argument " << i << " at call to \e[31m\"" << func->getName() << "\e[0m";
+          if (llvm::DILocation *Loc = call->getDebugLoc()) {
+            unsigned Line = Loc->getLine();
+            unsigned Column = Loc->getColumn();  // Optional: Get column number
+            llvm::errs() << " Line: " << Line << ", Column: " << Column << "\n";
           }
+          llvm::errs() << "\n";
         }
-        int i = -1;
-        for (auto &arg : call->args()) {
-          i++;
-          if (!alaska::shouldTranslate(arg)) continue;
 
-          if (!shouldLockArgument(call, i)) {
-            continue;
-          }
-
-
-          if (auto func = dyn_cast<llvm::Function>(call->getCalledOperand())) {
-            llvm::errs() << "escape to argument " << i << " at call to \e[31m\"" << func->getName() << "\e[0m";
-            if (llvm::DILocation *Loc = I.getDebugLoc()) {
-              unsigned Line = Loc->getLine();
-              unsigned Column = Loc->getColumn();  // Optional: Get column number
-              llvm::errs() << " Line: " << Line << ", Column: " << Column << "\n";
-            }
-            llvm::errs() << "\n";
-          }
-
-
-
-          IRBuilder<> b(call);
-
-          auto val = alaska::insertRootBefore(call, arg);
-          auto translated = alaska::insertTranslationBefore(call, val);
-          alaska::insertReleaseBefore(call->getNextNode(), arg);
-          call->setArgOperand(i, translated);
+        auto val = alaska::insertRootBefore(call, arg);
+        auto translated = alaska::insertTranslationBefore(call, val);
+        for (auto *at : releases) {
+          alaska::insertReleaseBefore(at, val);
         }
+        call->setArgOperand(i, translated);
       }
     }
   }

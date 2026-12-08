@@ -24,3 +24,5 @@ int escape_vfill(int n, ...) {
   va_end(ap);
   return (int)fill_raw(p, n);
 }
+
+long escape_fill(char *p, int n) { return fill_raw(p, n); }
