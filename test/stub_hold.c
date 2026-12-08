@@ -1,7 +1,7 @@
 // Integration test: an object stays in place while a library call the stub wraps
 // (runtime/stub/net.c) uses its raw address.
 //
-// A thread blocks in readv, writev or sendmsg on a buffer whose handle is only in a heap iovec
+// A thread blocks in readv, writev, sendmsg or recvmsg on a buffer whose handle is only in a heap iovec
 // array: the stub hands the kernel the buffer's raw address and must hold the handle until the
 // call returns. The buffer sits above freed slots, so compaction would move it otherwise, and the
 // kernel would read or write its old place. It must stay put while the call blocks, the data must
@@ -156,22 +156,30 @@ static void *do_sendmsg(void *a) {
   return a;
 }
 
-enum { READV, WRITEV, SENDMSG };
-static const char *names[] = {"readv", "writev", "sendmsg"};
+static void *do_recvmsg(void *a) {
+  scrub();
+  got = recvmsg(fds[0], (struct msghdr *)(g_msg ^ MASK), 0);
+  return a;
+}
+
+enum { READV, WRITEV, SENDMSG, RECVMSG };
+static const char *names[] = {"readv", "writev", "sendmsg", "recvmsg"};
+static void *(*ops[])(void *) = {do_readv, do_writev, do_sendmsg, do_recvmsg};
 
 static int run(int op) {
   const char *name = names[op];
   char c = 'A' + op;
-  if (op == SENDMSG ? socketpair(AF_UNIX, SOCK_STREAM, 0, fds) : pipe(fds)) return 0;
-  if (!setup(op == READV ? 'x' : c)) {
+  int reads = op == READV || op == RECVMSG;
+  if (op >= SENDMSG ? socketpair(AF_UNIX, SOCK_STREAM, 0, fds) : pipe(fds)) return 0;
+  if (!setup(reads ? 'x' : c)) {
     printf("[stub_hold] FAIL %s: the buffer is not a handle\n", name);
     return 0;
   }
-  if (op != READV) fill(fds[1], op == SENDMSG);
+  if (!reads) fill(fds[1], op == SENDMSG);
   got = -2;
   pthread_t t;
   scrub();  // pthread_create copies stale words of this stack into the new thread's (its sigmask)
-  pthread_create(&t, NULL, op == READV ? do_readv : op == WRITEV ? do_writev : do_sendmsg, NULL);
+  pthread_create(&t, NULL, ops[op], NULL);
   int stayed = 1;
   unsigned long t0 = now_ms();
   while (stayed && now_ms() - t0 < WAIT_MS) {
@@ -179,7 +187,7 @@ static int run(int op) {
     usleep(20 * 1000);
   }
   int data;
-  if (op == READV) {
+  if (reads) {
     char d[N];
     memset(d, c, N);
     if (write(fds[1], d, N) != N) return 0;
@@ -211,7 +219,7 @@ static int run(int op) {
 
 int main(void) {
   int ok = 1;
-  for (int op = READV; op <= SENDMSG; op++) ok &= run(op);
+  for (int op = READV; op <= RECVMSG; op++) ok &= run(op);
   return !ok;
 }
 
