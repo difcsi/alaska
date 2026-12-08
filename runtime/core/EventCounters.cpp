@@ -30,6 +30,9 @@ namespace alaska::events {
   uint64_t g_rc_overflow = 0;
   uint64_t g_rc_self_flushes = 0;
   uint64_t g_rc_log_hwm = 0;
+  uint64_t g_rc_dec_deferred = 0;
+  uint64_t g_rc_dec_applied = 0;
+  uint64_t g_rc_dec_overflow = 0;
 
 #if ALASKA_ENABLE_CACHE_PROBE
   // --- Cache-miss characterization probe state ---------------------------------
@@ -142,6 +145,9 @@ extern "C" void alaska_events_dump(void) {
   unsigned long rc_overflow = (unsigned long)__atomic_load_n(&g_rc_overflow, __ATOMIC_RELAXED);
   unsigned long rc_self_flushes = (unsigned long)__atomic_load_n(&g_rc_self_flushes, __ATOMIC_RELAXED);
   unsigned long rc_log_hwm = (unsigned long)__atomic_load_n(&g_rc_log_hwm, __ATOMIC_RELAXED);
+  unsigned long rc_dec_deferred = (unsigned long)__atomic_load_n(&g_rc_dec_deferred, __ATOMIC_RELAXED);
+  unsigned long rc_dec_applied = (unsigned long)__atomic_load_n(&g_rc_dec_applied, __ATOMIC_RELAXED);
+  unsigned long rc_dec_overflow = (unsigned long)__atomic_load_n(&g_rc_dec_overflow, __ATOMIC_RELAXED);
 
   // Teardown snapshot of the handle table: how many handles still exist and how
   // many of those still hold a nonzero reference count. The barrier thread has
@@ -183,6 +189,9 @@ extern "C" void alaska_events_dump(void) {
       "rc_deferred=%lu\nrc_applied=%lu\nrc_coalesced=%lu\n"
       "rc_overflow=%lu\nrc_self_flushes=%lu\nrc_log_hwm=%lu\n",
       rc_deferred, rc_applied, rc_coalesced, rc_overflow, rc_self_flushes, rc_log_hwm);
+  // The same for decrements. decref counts the drained ones too.
+  fprintf(f, "rc_dec_deferred=%lu\nrc_dec_applied=%lu\nrc_dec_overflow=%lu\n",
+      rc_dec_deferred, rc_dec_applied, rc_dec_overflow);
 
 #if ALASKA_ENABLE_CACHE_PROBE
   // Cache-miss characterization probe results (see EventCounters.cpp). probe_misses

@@ -47,6 +47,9 @@ extern "C" void alaska_dec_refcount(void *handle) __attribute__((weak));
 extern "C" void alaska_inc_refcount_nullcount(void *handle) __attribute__((weak));
 // Record a handle as zero-refcount (rt/refcount.cpp; weak + address-guarded likewise).
 extern "C" void alaska_nullcount_add(void *handle) __attribute__((weak));
+// Route a just-decremented handle to the GC, as the eager decrement barrier does
+// (rt/refcount.cpp; weak + address-guarded likewise). Used by ThreadCache::drain_dec.
+extern "C" void alaska_dec_refcount_slow(void *handle, int new_count) __attribute__((weak));
 #endif
 
 // Number of bytes to reserve at the END of every sized backing allocation for a
@@ -80,6 +83,11 @@ namespace alaska {
     long v = (e != nullptr) ? atol(e) : 0;
     inc_log_cap = (v > 0) ? (size_t)v : (1u << 22);
     inc_log = (alaska::Mapping **)alaska_internal_malloc(inc_log_cap * sizeof(alaska::Mapping *));
+    // The decrement log likewise, from ALASKA_DEC_LOG_CAP.
+    e = getenv("ALASKA_DEC_LOG_CAP");
+    v = (e != nullptr) ? atol(e) : 0;
+    dec_log_cap = (v > 0) ? (size_t)v : (1u << 22);
+    dec_log = (alaska::Mapping **)alaska_internal_malloc(dec_log_cap * sizeof(alaska::Mapping *));
 #endif
   }
 
@@ -89,6 +97,9 @@ namespace alaska {
   ThreadCache::~ThreadCache(void) {
 #if ALASKA_ENABLE_REFCOUNT
     if (inc_log != nullptr) alaska_internal_free(inc_log);
+#if ALASKA_ENABLE_DEFER_RC
+    if (dec_log != nullptr) alaska_internal_free(dec_log);
+#endif
 #endif
     for (auto *&page : size_classes) {
       if (page != nullptr) runtime.heap.put_page(page);
@@ -404,7 +415,12 @@ namespace alaska {
     }
 
 #if ALASKA_ENABLE_REFCOUNT
-    if(unlikely(m->get_refcount() > 1 )){
+    // In a deferred-RC build the count is only current in a barrier, once the logs have drained.
+    bool count_current = true;
+#if ALASKA_ENABLE_DEFER_RC
+    count_current = this->runtime.in_barrier;
+#endif
+    if(unlikely(count_current && m->get_refcount() > 1 )){
       alaska::printf("Warning: Freeing handle %p with a > 1 refcount %lu\n", handle, m->get_refcount());
     }
 #endif
@@ -554,7 +570,11 @@ namespace alaska {
     if (size >= kDeferredHugeBytes) {
       this->drain_inc();  // H4: apply our pending increments before dec-on-free (see the huge bypass above).
       if (&alaska_hfree_dec_children) alaska_hfree_dec_children(handle);
+#if ALASKA_ENABLE_DEFER_RC
+      this->hfree_quarantined(handle);  // a log may still hold a decrement for it
+#else
       this->hfree(handle);
+#endif
       return;
     }
 
@@ -594,6 +614,8 @@ namespace alaska {
       // inc-log entries for those handles remain; the next barrier's drain_inc then applies them to
       // a recycled/free-listed slot (the HandleSlab::alloc free-list corruption). Draining here
       // empties the log (head->0) so no entry outlives the slot it targets. We hold this->lock.
+      // Logged decrements, ours and the ones this drain makes, wait for the barrier: no slot
+      // freed here is reused before it (the quarantine), and drain_dec skips one not live.
       this->drain_inc();
       this->drain_deferred(/*outside_barrier=*/true);
     }
@@ -700,12 +722,13 @@ namespace alaska {
 #endif
       int new_count = m->add_refcount(1);
 #if ALASKA_ENABLE_CYCLE_COLLECTION
-      // Decrements are eager, so one may have run before an increment logged ahead of it. Put
-      // the GC's sets right as that decrement would have left them in program order: brought
-      // back to 0 (the decrement wrapped the count), the handle goes on the nullcount set;
-      // lifted off 0 (the decrement landed on 0, not above), it leaves the set -- so the reclaim
-      // does not free a live handle -- and becomes a cycle candidate. In a barrier this takes a
-      // candidate shard's lock, which no parked mutator holds (NoStop.h).
+      // A decrement made eagerly (the decrement log full, or no thread cache yet) may have run
+      // before an increment logged ahead of it. Put the GC's sets right as that decrement would
+      // have left them in program order: brought back to 0 (the decrement wrapped the count),
+      // the handle goes on the nullcount set; lifted off 0 (the decrement landed on 0, not
+      // above), it leaves the set -- so the reclaim does not free a live handle -- and becomes a
+      // cycle candidate. In a barrier this takes a candidate shard's lock, which no parked
+      // mutator holds (NoStop.h).
       if (new_count == 0) {
         if (&alaska_nullcount_add) alaska_nullcount_add(m->to_handle());
       } else if (m->is_on_nullcount()) {
@@ -722,6 +745,34 @@ namespace alaska {
     }
     inc_log_head = 0;
   }
+
+#if ALASKA_ENABLE_DEFER_RC
+  // Apply this thread's deferred decrements (see ThreadCache::defer_dec) in FIFO order, each as
+  // the eager decrement barrier would: the count, then the nullcount set at 0 or the cycle
+  // candidates above it. CALLER MUST HOLD this->lock. At the barrier this runs world-stopped,
+  // AFTER every thread's drain_inc -- so a count never dips below its references here -- and
+  // before drain_deferred / reclaim, which then see the counts whole. A slot freed since its
+  // decrement was logged is skipped: it is held back until the logs have drained (the deferred
+  // drain's quarantine, hfree_quarantined), so it is not live, and the decrement is moot.
+  void ThreadCache::drain_dec(void) {
+    uint32_t n = dec_log_head;
+    if (n == 0) return;
+    for (uint32_t i = 0; i < n; i++) {
+      alaska::Mapping *m = dec_log[i];
+      if (!this->runtime.handle_table.is_live_handle(m)) continue;
+      int new_count = m->dec_refcount();
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+      if (&alaska_dec_refcount_slow) alaska_dec_refcount_slow(m->to_handle(), new_count);
+#else
+      (void)new_count;
+#endif
+#if ALASKA_ENABLE_EVENT_COUNTERS
+      alaska::events::rc_dec_applied_event(1);
+#endif
+    }
+    dec_log_head = 0;
+  }
+#endif
 #endif  // ALASKA_ENABLE_REFCOUNT
 
 

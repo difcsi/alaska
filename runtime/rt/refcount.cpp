@@ -146,6 +146,34 @@ void alaska_dec_refcount_slow(void *ptr, int new_count) {
 #endif
 }
 
+#if ALASKA_ENABLE_DEFER_RC
+/**
+ * alaska_defer_dec - Append a decrement to the calling thread's deferred-RC log.
+ *
+ * The decrement barrier's counterpart of alaska_defer_inc: the target mapping goes on this
+ * thread's decrement log (ThreadCache::defer_dec), applied at the barrier after every thread's
+ * increments (ThreadCache::drain_dec). Applied eagerly instead, as the eager build does, in a
+ * barrier -- the logs have drained by the time dec-on-free (drain_deferred, the reclaim) runs
+ * there, so a logged decrement would slip a round, past its handle's free -- and on log overflow
+ * or before this thread has a cache; drain_inc puts right what such a decrement does to a count
+ * whose increment is still logged. Never forces a barrier to make room: this runs under a thread
+ * cache's lock on the dec-on-free bypass (defer_free), and a barrier takes every one of them.
+ */
+__attribute__((section("$__ALASKA__refcount")))
+void alaska_defer_dec(alaska::Mapping *m) {
+  if (likely(!alaska::Runtime::get().in_barrier)) {
+    auto *tc = get_tc_r();
+    if (likely(tc != nullptr && tc->defer_dec(m))) return;  // applied at the barrier
+  }
+  int new_count = m->dec_refcount();
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+  alaska_dec_refcount_slow(m->to_handle(), new_count);
+#else
+  (void)new_count;
+#endif
+}
+#endif  // ALASKA_ENABLE_DEFER_RC
+
 /**
  * alaska_hfree_dec_children - Drop the references an aggregate held, on free.
  *

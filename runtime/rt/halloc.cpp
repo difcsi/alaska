@@ -303,7 +303,11 @@ void alaska_hfree_now(void *ptr) {
 #endif
 
   // Simply ask the thread cache to free it!
+#if ALASKA_ENABLE_DEFER_RC
+  get_tc()->hfree_quarantined(ptr);  // a log may still hold a decrement for it
+#else
   get_tc()->hfree(ptr);
+#endif
 }
 
 // Public manual-free entry point. When liballocs is loaded it interposes this

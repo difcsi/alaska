@@ -169,13 +169,15 @@ extern "C" void *__alaska_leak(void *ptr) { return alaska_translate(ptr); }
 extern "C" void alaska_inc_refcount_nullcount(void *ptr);
 
 // Deferred reference counting (Levanoni-Petrank). DEFERRAL IS A COMPILE-TIME CHOICE
-// (ALASKA_ENABLE_DEFER_RC, set by the *-defer build preset): when on, the increment is appended
-// to a per-thread log (alaska_defer_inc) and applied in a FIFO batch at the barrier
-// (ThreadCache::drain_inc) instead of doing the scattered handle-table CAS here. alaska_defer_inc
-// lives in libalaska -- this file is internalized into every module, so it must only REFERENCE
-// it. When off, the barrier is byte-identical to the original eager path: no buffer, no branch.
+// (ALASKA_ENABLE_DEFER_RC, set by the *-defer build preset): when on, the increment and the
+// decrement are each appended to a per-thread log (alaska_defer_inc / alaska_defer_dec) and
+// applied in a FIFO batch at the barrier (ThreadCache::drain_inc, then drain_dec) instead of
+// doing the scattered handle-table CAS here. Both live in libalaska -- this file is internalized
+// into every module, so it must only REFERENCE them. When off, the barriers are byte-identical
+// to the original eager path: no buffer, no branch.
 #if ALASKA_ENABLE_DEFER_RC
 extern "C" void alaska_defer_inc(alaska::Mapping *m);
+extern "C" void alaska_defer_dec(alaska::Mapping *m);
 #endif
 
 // Validate-and-decode a word the compiler-inserted barriers hand us. The DEC
@@ -225,9 +227,13 @@ extern "C" void alaska_dec_refcount_slow(void *ptr, int new_count);
 extern "C" void alaska_dec_refcount(void *ptr) {
   auto *m = barrier_live_mapping(ptr);  // null / non-handle / garbage -> nullptr
   if (m == nullptr) return;
+#if ALASKA_ENABLE_DEFER_RC
+  alaska_defer_dec(m);
+#else
   auto new_count = m->dec_refcount();
 #if ALASKA_ENABLE_CYCLE_COLLECTION
   alaska_dec_refcount_slow(ptr, (int)new_count);
+#endif
 #endif
 }
 #endif
