@@ -205,6 +205,20 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
                      llvm::LoopInfo &LI)
       : M(M), DL(DL), DT(DT), LI(LI) {}
 
+  // Masked vector stores with the full barrier: the overwritten lanes are loaded and
+  // their words dec'd.
+  std::vector<std::pair<Instruction *, alaska::MaskedStore>> maskedToInstrument;
+
+  void visitCallInst(llvm::CallInst &I) {
+    auto m = alaska::maskedStore(&I);
+    if (!m || m->kind != alaska::StoreBarrier::Full) return;
+    auto *underlying = underlyingThroughTranslate(m->ptr);
+    if (isa<AllocaInst>(underlying)) return;
+    if (auto *arg = dyn_cast<Argument>(underlying))
+      if (arg->hasStructRetAttr()) return;
+    maskedToInstrument.push_back({&I, *m});
+  }
+
   void visitStoreInst(llvm::StoreInst &I) {
     auto valueOperand = I.getValueOperand();
     auto pointerOperand = I.getPointerOperand();
@@ -271,7 +285,7 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
   }
 
   void instrument() {
-    if (toInstrument.empty()) return;
+    if (toInstrument.empty() && maskedToInstrument.empty()) return;
 
     // Get or insert the runtime function: void alaska_dec_refcount(void *handle)
     auto &ctx = M->getContext();
@@ -279,6 +293,13 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
     auto ptrTy = PointerType::getUnqual(ctx);
     auto decRefcountType = FunctionType::get(voidTy, {ptrTy}, false);
     auto decRefcountFunc = M->getOrInsertFunction("alaska_dec_refcount", decRefcountType);
+
+    for (auto &[inst, m] : maskedToInstrument) {
+      IRBuilder<> builder(inst);
+      SmallVector<Value *, 8> words;
+      alaska::handleWords(builder, alaska::maskedStoreOld(builder, m), words);
+      for (auto *w : words) builder.CreateCall(decRefcountFunc, {w});
+    }
 
     for (auto [storeInst, pointer] : toInstrument) {
       IRBuilder<> builder(storeInst);
