@@ -68,7 +68,19 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
   };
   std::vector<Copy> copiesToInstrument;
 
+  // Masked vector stores: each written lane's words are inc'd, as a store's.
+  std::vector<std::pair<Instruction *, alaska::MaskedStore>> maskedToInstrument;
+
   RefcountIncVisitor(llvm::Module *M) : M(M) {}
+
+  // A stack slot or an sret temporary takes no barrier (see visitStoreInst).
+  static bool skipSlot(Value *ptr) {
+    auto *underlying = underlyingThroughTranslate(ptr);
+    if (isa<AllocaInst>(underlying)) return true;
+    if (auto *arg = dyn_cast<Argument>(underlying))
+      if (arg->hasStructRetAttr()) return true;
+    return false;
+  }
 
   // Record a byte copy for instrumentation unless its destination is a stack
   // slot / sret temporary -- mirroring the heap-only rule for stores, since the
@@ -94,6 +106,11 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
   // module and takes handles: the operands are translated for the scans (a raw
   // pointer translates to itself).
   void visitCallInst(llvm::CallInst &I) {
+    // Masked vector stores are intrinsics, which PinTracking never wraps in a statepoint.
+    if (auto m = alaska::maskedStore(&I)) {
+      if (!skipSlot(m->ptr)) maskedToInstrument.push_back({&I, *m});
+      return;
+    }
     Function *callee = I.getCalledFunction();
     SmallVector<Value *, 4> args(I.args());
     if (auto *sp = dyn_cast<GCStatepointInst>(&I)) {
@@ -114,8 +131,9 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     auto valueOperand = I.getValueOperand();
     auto pointerOperand = I.getPointerOperand();
 
-    // Check if we're storing a pointer type (potential handle)
-    if (!valueOperand->getType()->isPointerTy()) {
+    // Check if we're storing a potential handle: a pointer, or an integer or vector
+    // that can carry one (see alaska::storeMayHoldHandle).
+    if (!alaska::storeMayHoldHandle(&I, valueOperand->getType())) {
       return;
     }
 
@@ -148,7 +166,8 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     // Tier 1: the value being stored provably is not a live handle, so the inc would
     // no-op at runtime. Elide it. (The matching dec is independent -- it acts on the
     // old value at the slot, which may well be a real handle -- so we leave it alone.)
-    if (incValueIsNeverHandle(valueOperand)) {
+    // (Integer words are judged one by one at instrumentation.)
+    if (valueOperand->getType()->isPointerTy() && incValueIsNeverHandle(valueOperand)) {
       return;
     }
 
@@ -165,7 +184,7 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
   }
 
   void instrument() {
-    if (toInstrument.empty() && copiesToInstrument.empty()) return;
+    if (toInstrument.empty() && copiesToInstrument.empty() && maskedToInstrument.empty()) return;
 
     auto &ctx = M->getContext();
     auto voidTy = Type::getVoidTy(ctx);
@@ -178,8 +197,21 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
 
     for (auto [storeInst, value] : toInstrument) {
       IRBuilder<> builder(storeInst);
-      // Insert a call to alaska_inc_refcount before the store
-      builder.CreateCall(incRefcountFunc, {value});
+      // Insert a call to alaska_inc_refcount before the store, one per word that can
+      // be a handle.
+      SmallVector<Value *, 4> words;
+      alaska::handleWords(builder, value, words);
+      for (auto *w : words)
+        if (!incValueIsNeverHandle(w)) builder.CreateCall(incRefcountFunc, {w});
+    }
+
+    for (auto &[inst, m] : maskedToInstrument) {
+      IRBuilder<> builder(inst);
+      Value *lanes = alaska::maskedStoreLanes(builder, m);
+      Value *written = builder.CreateSelect(lanes, m.val, Constant::getNullValue(m.val->getType()));
+      SmallVector<Value *, 8> words;
+      alaska::handleWords(builder, written, words);
+      for (auto *w : words) builder.CreateCall(incRefcountFunc, {w});
     }
 
     if (!copiesToInstrument.empty()) {
