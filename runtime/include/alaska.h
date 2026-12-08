@@ -121,7 +121,8 @@ unsigned long alaska_get_refcount(void *ptr);
 // collection under Anchorage's stop-the-world barrier. Gated on cycle collection,
 // which is a strict superset of reference counting.
 #if ALASKA_ENABLE_CYCLE_COLLECTION
-// Force a cycle collection now; returns the number of handles reclaimed.
+// Force a cycle collection now, in a round of the periodic barrier; returns the
+// number of cycle members freed.
 unsigned long alaska_collect_cycles(void);
 // Number of candidate cycle roots currently buffered.
 unsigned long alaska_cycle_candidate_count(void);

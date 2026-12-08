@@ -41,6 +41,9 @@ static inline void nullcount_update(void* ptr, bool add) {
 // Defined in halloc.cpp -- the calling thread's (raw) thread cache.
 extern alaska::ThreadCache *get_tc_r(void);
 
+// Defined in init.cpp -- one round of the periodic barrier (alaska_collect_cycles forces one).
+namespace alaska { size_t gc_barrier(alaska::ThreadCache &tc, bool collect, bool compact, bool force); }
+
 // The inc/dec barrier fast paths now live in core/translate.cpp (so they inline at
 // each store site instead of being a cross-library call); declare them for the few
 // in-library callers below (alaska_hfree_dec_children).
@@ -327,23 +330,19 @@ void alaska_nullcount_forget(void *ptr) {
 /**
  * alaska_collect_cycles - Run one cycle collection inside Anchorage.
  *
- * Stops the world (via Anchorage's barrier) and runs synchronous trial-deletion
- * cycle collection over the buffered candidate roots, reclaiming any handles
- * that are only kept alive by reference cycles. Returns the number of handles
- * reclaimed. Note the barrier has a minimum interval, so back-to-back calls may
- * return 0 simply because no barrier was taken.
+ * Stops the world now, whatever the barrier's minimum interval, and runs the
+ * periodic barrier's round in it (init.cpp, gc_barrier) with a trial-deletion
+ * cycle collection over the buffered candidate roots and no compaction: the
+ * logged counts are applied first and this barrier's roots marked, and the
+ * reclaim frees what the collection proved garbage before the world restarts.
+ * Returns the number of cycle members freed; 0 if the barrier failed, or with
+ * ALASKA_NO_GC_FREE set.
  */
 unsigned long alaska_collect_cycles(void) {
-  auto &rt = alaska::Runtime::get();
   // Make sure this thread has a thread cache *before* entering the barrier:
   // creating one needs locks the barrier already holds.
   auto *tc = get_tc_r();
-  unsigned long reclaimed = 0;
-  rt.with_barrier([&]() {
-    rt.cycle_collector.recheck_roots();
-    reclaimed = rt.cycle_collector.collect(*tc);
-  });
-  return reclaimed;
+  return alaska::gc_barrier(*tc, /*collect=*/true, /*compact=*/false, /*force=*/true);
 }
 
 // Number of candidate cycle roots currently buffered.
@@ -385,7 +384,7 @@ namespace alaska {
   // cannot leave it torn (unlike a hashmap mid-rehash), and the world is stopped so
   // no set races this scan -- so unlike the old hashmap path this needs no lock and
   // never has to skip a cycle.
-  size_t reclaim_dead_handles(alaska::ThreadCache &tc) {
+  size_t reclaim_dead_handles(alaska::ThreadCache &tc, size_t *cycle_freed) {
     // DIAGNOSTIC kill-switch (ALASKA_NO_GC_FREE=1): skip the stackscan reclaim entirely. The same
     // env also gates the cycle collector (init.cpp), so NO_GC_FREE disables BOTH world-stopped
     // freers. If a crash that reproduces with it OFF vanishes with it ON, a GC freer is releasing
@@ -434,6 +433,7 @@ namespace alaska {
       }
       cc.proven.clear_with_capacity();
     }
+    if (cycle_freed) *cycle_freed = proven_freed;
 
     ck::vec<alaska::Mapping *> cands;
     alaska::gc::nullcount_bm_collect(cands);
