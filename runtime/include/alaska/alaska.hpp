@@ -42,6 +42,11 @@ static void show_string(const char *msg) { write(1, msg, strlen(msg)); }
 // Place this AFTER the last use of the raw pointer derived from `h`; 
 // This is needed to prevent compiler optimizations from eliminating the handle copy
 // the compiler then keeps `h` live across the whole span. No-op codegen (empty asm), but the clobber blocks dead-store elimination of `h`.
+//
+// Runtime C++ may hold an object's raw backing address across a point where a barrier can stop it
+// only under the thread cache's lock (with_barrier takes every tc lock before signalling), with the
+// world stopped, or with the handle kept live on purpose by this macro. A raw address handed out to
+// code outside the runtime is that caller's to pin.
 #define ALASKA_KEEP_HANDLE_ALIVE(h) __asm__ __volatile__("" : : "r"((void *)(h)) : "memory")
 
 // Fwd decl stuff
