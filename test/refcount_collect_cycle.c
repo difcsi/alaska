@@ -140,10 +140,15 @@ int main(void) {
 
   // The cycle must have registered at least one candidate root; otherwise the
   // collector has nothing to trace and a "was it collected" check below would pass
-  // vacuously.
-  unsigned long candidates = alaska_cycle_candidate_count();
+  // vacuously. A deferred-RC build registers it at the next barrier, which may also
+  // collect it: then the collected count shows it was there.
+  unsigned long wait_start = now_ms();
+  unsigned long candidates;
+  while ((candidates = alaska_cycle_candidate_count()) < 1 &&
+         alaska_cycles_collected() == collected_before && now_ms() - wait_start < DEADLINE_MS)
+    usleep(POLL_MS * 1000);
   printf("[refcount_collect_cycle] candidate cycle roots buffered = %lu\n", candidates);
-  if (candidates < 1) {
+  if (candidates < 1 && alaska_cycles_collected() == collected_before) {
     fprintf(stderr,
         "[refcount_collect_cycle] FAIL: no cycle-root candidates were buffered -- "
         "the garbage cycle was not set up as expected.\n");

@@ -148,9 +148,9 @@ namespace alaska {
     // Its own logged increments it applies now, as a free that bypasses the queue does.
     tc->drain_inc();
     tc->flush_reuse_cache();
-    // Its deferred frees, recorded decrements and quarantined slots are still owed, and only
-    // a barrier drains them safely: the cache stays in tcs, as any thread's does, until a
-    // barrier has.
+    // Its deferred frees, recorded and logged decrements and quarantined slots are still owed,
+    // and only a barrier drains them safely: the cache stays in tcs, as any thread's does, until
+    // a barrier has.
     if (tc->has_pending()) {
       tc->retired = true;
       tcs_lock.unlock();

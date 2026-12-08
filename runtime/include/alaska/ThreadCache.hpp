@@ -97,10 +97,45 @@ namespace alaska {
       return true;
     }
     void drain_inc(void);
+#if ALASKA_ENABLE_DEFER_RC
+    // --- Deferred reference-count decrement ---------------------------------------
+    // The decrement barrier's log (alaska_dec_refcount -> alaska_defer_dec), kept exactly like
+    // the increment log above: same no-lock single-producer append in a no-stop region, false
+    // when full so the caller decrements eagerly. drain_dec applies it at the barrier, AFTER
+    // every thread's drain_inc, so no count dips below its references mid-drain. Caller of
+    // drain_dec holds this->lock.
+    bool defer_dec(alaska::Mapping *m) {
+      alaska::NoStopRegion ns;
+      uint32_t h = dec_log_head;
+      if (unlikely(dec_log == nullptr || h >= dec_log_cap)) {
+#if ALASKA_ENABLE_EVENT_COUNTERS
+        alaska::events::rc_dec_overflow_event();
+#endif
+        return false;
+      }
+      dec_log[h] = m;
+      dec_log_head = h + 1;
+#if ALASKA_ENABLE_EVENT_COUNTERS
+      alaska::events::rc_dec_deferred_event();
+#endif
+      return true;
+    }
+    void drain_dec(void);
+    // A free outside a barrier. Some thread's log may still hold a decrement for the handle,
+    // applied only at the next barrier: its slot is held back as the backpressure drain's are
+    // (quarantine_rotate), and not stashed for reuse, so that decrement cannot land on a new
+    // occupant. Caller holds this->lock.
+    void hfree_quarantined(void *handle) {
+      hfree_impl(handle, /*quarantine_slot=*/true, /*allow_reuse=*/false);
+    }
+#endif
     // Work still owed by this cache: deferred frees, recorded decrements, logged
-    // increments, quarantined slots. Caller holds this->lock or tcs_lock.
+    // increments and decrements, quarantined slots. Caller holds this->lock or tcs_lock.
     bool has_pending(void) const {
       return !deferred_frees.is_empty() || !deferred_child_decs.is_empty() || inc_log_head != 0 ||
+#if ALASKA_ENABLE_DEFER_RC
+             dec_log_head != 0 ||
+#endif
              !quarantine_cur.is_empty() || !quarantine_prev.is_empty();
     }
 #endif
@@ -228,6 +263,13 @@ namespace alaska {
     size_t inc_log_cap = 0;
     alaska::Mapping **inc_log = nullptr;          // the log; entries [0, inc_log_head) pending
     uint32_t inc_log_head = 0;                    // append/commit cursor
+#if ALASKA_ENABLE_DEFER_RC
+    // Deferred-RC decrement log (see defer_dec / drain_dec), the twin of the above. Capacity
+    // from ALASKA_DEC_LOG_CAP (entries; default 4,194,304 = 32 MiB/thread).
+    size_t dec_log_cap = 0;
+    alaska::Mapping **dec_log = nullptr;          // the log; entries [0, dec_log_head) pending
+    uint32_t dec_log_head = 0;                    // append/commit cursor
+#endif
 #endif
 
    public:

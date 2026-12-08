@@ -320,3 +320,38 @@ TEST_F(ThreadCacheTest, QuarantineWarnsOnlyAfterAFailedBarrier) {
   EXPECT_NE(stuck.find("freed handle slots"), std::string::npos) << stuck;
 }
 #endif
+
+#if ALASKA_ENABLE_DEFER_RC
+// A logged decrement leaves the count as it is until the drain applies it.
+TEST_F(ThreadCacheTest, LoggedDecrementWaitsForTheDrain) {
+  void *h = t1->halloc(16);
+  auto *m = alaska::Mapping::from_handle_safe(h);
+  ASSERT_NE(m, nullptr);
+  m->add_refcount(2);
+  ASSERT_TRUE(t1->defer_dec(m));
+  EXPECT_EQ(m->get_refcount(), 2u);
+  EXPECT_TRUE(t1->has_pending());
+  t1->drain_dec();
+  EXPECT_EQ(m->get_refcount(), 1u);
+  EXPECT_FALSE(t1->has_pending());
+}
+
+// Another thread logged a decrement for a handle that is then freed outside a barrier. Its slot
+// is held back, not live: no allocation gets it, and the drain leaves its word alone (a
+// decrement there would land on a new occupant, or corrupt a free-list link).
+TEST_F(ThreadCacheTest, LoggedDecrementSkipsAFreedSlot) {
+  void *h = t1->halloc(16);
+  auto *m = alaska::Mapping::from_handle_safe(h);
+  ASSERT_NE(m, nullptr);
+  m->add_refcount(1);
+  ASSERT_TRUE(t2->defer_dec(m));
+  t1->hfree_quarantined(h);
+  EXPECT_FALSE(rt.handle_table.is_live_handle(m));
+  for (int i = 0; i < 64; i++)
+    ASSERT_NE(t1->halloc(16), h) << "the slot came back after " << i << " allocations";
+  uint64_t word = *(uint64_t *)m;
+  t2->drain_dec();
+  EXPECT_EQ(*(uint64_t *)m, word);
+  EXPECT_FALSE(t2->has_pending());
+}
+#endif

@@ -50,6 +50,11 @@ namespace alaska::events {
   extern uint64_t g_rc_overflow;
   extern uint64_t g_rc_self_flushes;
   extern uint64_t g_rc_log_hwm;
+  // The decrement log's (defer_dec / drain_dec) counterparts of rc_deferred, rc_applied and
+  // rc_overflow. A logged decrement on a slot freed before the drain is dropped, not applied.
+  extern uint64_t g_rc_dec_deferred;
+  extern uint64_t g_rc_dec_applied;
+  extern uint64_t g_rc_dec_overflow;
 
   // A handle was allocated (halloc/hcalloc). Cumulative allocation traffic --
   // nonzero for any benchmark that uses the heap, unlike the teardown census
@@ -86,6 +91,15 @@ namespace alaska::events {
   }
   static inline void rc_overflow_event(void) {
     __atomic_fetch_add(&g_rc_overflow, 1, __ATOMIC_RELAXED);
+  }
+  static inline void rc_dec_deferred_event(void) {
+    __atomic_fetch_add(&g_rc_dec_deferred, 1, __ATOMIC_RELAXED);
+  }
+  static inline void rc_dec_applied_event(uint64_t n) {
+    __atomic_fetch_add(&g_rc_dec_applied, n, __ATOMIC_RELAXED);
+  }
+  static inline void rc_dec_overflow_event(void) {
+    __atomic_fetch_add(&g_rc_dec_overflow, 1, __ATOMIC_RELAXED);
   }
   static inline void rc_self_flush_event(void) {
     __atomic_fetch_add(&g_rc_self_flushes, 1, __ATOMIC_RELAXED);

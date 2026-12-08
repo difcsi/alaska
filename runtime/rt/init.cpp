@@ -161,6 +161,14 @@ static void *barrier_thread_func(void *) {
       // entry is visible; a no-op unless ALASKA_DEFER_RC is set.
       for (auto *tcx : rt.tcs)
         tcx->drain_inc();
+#if ALASKA_ENABLE_DEFER_RC
+      // Then every thread's deferred decrements, only now: with every increment in, a count never
+      // dips below its references mid-drain (no spurious 0 for the nullcount set). Before
+      // dec-on-free and reclaim, which read the counts; decrements made from here on, in this
+      // barrier, are applied at once (alaska_defer_dec).
+      for (auto *tcx : rt.tcs)
+        tcx->drain_dec();
+#endif
       // Drain program-deferred frees first (deferred dec-on-free is the default). For every handle the
       // mutators queued via ThreadCache::defer_free, run the dec-children scan + backing
       // free here, with the world stopped and all tc locks held by with_barrier -- the same
@@ -252,18 +260,20 @@ static void alaska_stop_barrier_thread(void) {
   // Not when the barrier thread itself ends the process (only_a_dead_main_left).
   if (!pthread_equal(pthread_self(), barrier_thread)) pthread_join(barrier_thread, NULL);
 #if ALASKA_ENABLE_DEFER_RC
-  // Final flush of the deferred-RC increment logs now that the periodic barrier is gone, so the
-  // exit-time event dump / handle census reflect every increment -- otherwise the last <=1 epoch
-  // of logged-but-undrained increments would undercount refcounts in deferred mode (skewing
-  // handles_nonzero_rc and incref). In a barrier, like every drain: the other threads may still
-  // be running and appending to their logs, which an unstopped drain would race (dropping the
-  // entries appended after it read a head, which it then resets).
+  // Final flush of the deferred-RC logs now that the periodic barrier is gone, so the exit-time
+  // event dump / handle census reflect every increment and decrement -- otherwise the last <=1
+  // epoch of logged-but-undrained ones would skew refcounts in deferred mode (handles_nonzero_rc,
+  // incref, decref). Increments first, as at every barrier. In a barrier, like every drain: the
+  // other threads may still be running and appending to their logs, which an unstopped drain
+  // would race (dropping the entries appended after it read a head, which it then resets).
   // The barrier thread ends the process only once it is alone, with a main that cannot stop.
   auto &rt = alaska::Runtime::get();
   bool drained = false;
   auto drain = [&]() {
     for (auto *tcx : rt.tcs)
       tcx->drain_inc();
+    for (auto *tcx : rt.tcs)
+      tcx->drain_dec();
     drained = true;
   };
   if (pthread_equal(pthread_self(), barrier_thread))
@@ -271,8 +281,8 @@ static void alaska_stop_barrier_thread(void) {
   else
     rt.with_barrier(drain, /*force=*/true);
   if (!drained)
-    fprintf(stderr, "alaska: could not stop the world at exit; the last deferred increments "
-                    "stay unapplied, so the exit-time counts are low\n");
+    fprintf(stderr, "alaska: could not stop the world at exit; the last deferred reference-count "
+                    "changes stay unapplied, so the exit-time counts are off\n");
 #endif
 }
 #endif  // ALASKA_BARRIER_THREAD_ENABLED
