@@ -82,6 +82,17 @@ inline TbaaKind tbaaKind(const llvm::Instruction *I) {
   return TbaaKind::Scalar;
 }
 
+// ALASKA_REFCOUNT_INT_STORES (alaska --refcount-int-stores) counts every integer store
+// that can hold a handle, whatever its !tbaa: for programs that keep handles in
+// uintptr_t or long. Unset, empty or "0" is off.
+inline bool countIntStores() {
+  static bool set = [] {
+    llvm::StringRef s = getenv("ALASKA_REFCOUNT_INT_STORES");  // NULL is empty.
+    return !s.empty() && s != "0";
+  }();
+  return set;
+}
+
 // The refcount barrier a store `I` of a value of type `t` takes:
 //   None:    no word of it can be a handle.
 //   IncOnly: increment the handles it stores (RefcountInc).
@@ -91,14 +102,16 @@ inline TbaaKind tbaaKind(const llvm::Instruction *I) {
 // can put a handle in the heap increments it. The decrement, a load and a call, is
 // skipped where !tbaa names a non-pointer scalar ("long"): a handle such a slot held is
 // leaked when it is overwritten, never freed early. A pointer slot copied as an integer
-// keeps the pointer tag of its copy. A pointer, an atomic store (std::atomic<T*>), and an
-// untagged or char-tagged store take the full barrier.
+// keeps the pointer tag of its copy. A pointer, an atomic store (std::atomic<T*>), an
+// untagged or char-tagged store, and every store under countIntStores take the full
+// barrier.
 enum class StoreBarrier { None, IncOnly, Full };
 
 inline StoreBarrier storeBarrier(const llvm::Instruction *I, llvm::Type *t) {
   using namespace llvm;
   if (!typeMayHoldHandle(t)) return StoreBarrier::None;
   if (t->isPtrOrPtrVectorTy()) return StoreBarrier::Full;
+  if (countIntStores()) return StoreBarrier::Full;
   if (isa<StoreInst>(I) && cast<StoreInst>(I)->isAtomic()) return StoreBarrier::Full;
   switch (tbaaKind(I)) {
     case TbaaKind::Scalar:

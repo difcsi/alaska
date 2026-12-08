@@ -5,6 +5,7 @@
 # overwrites too unless its !tbaa access type is a non-pointer scalar: in <source.ll>,
 # each full_* function must inc the new value and dec the old one before its store,
 # each inc_* function must only inc, and each none_* function must have no barrier.
+# Under ALASKA_REFCOUNT_INT_STORES (--refcount-int-stores) inc_* must do both.
 set -uo pipefail
 
 PFX="$1"
@@ -33,7 +34,7 @@ for F in $(grep -o '^define void @[a-z_0-9]*' "$SRC" | sed 's/.*@//'); do
     on && /^ *store .* %v, ptr/ { printf "S" }' "${OUT%.bc}.ll")"
   case "$F" in
     full_*) WANT='^I+D+S$' ;;
-    inc_*) WANT='^I+S$' ;;
+    inc_*) WANT='^I+S$'; [ -n "${ALASKA_REFCOUNT_INT_STORES:-}" ] && WANT='^I+D+S$' ;;
     *) WANT='^S$' ;;
   esac
   if ! [[ "$SEQ" =~ $WANT ]]; then
@@ -42,4 +43,8 @@ for F in $(grep -o '^define void @[a-z_0-9]*' "$SRC" | sed 's/.*@//'); do
   fi
 done
 [ "$BAD" -eq 0 ] || exit 1
-echo "[refcount-tbaa-ir] PASS: integer stores increment, and decrement unless tagged as a non-pointer"
+if [ -n "${ALASKA_REFCOUNT_INT_STORES:-}" ]; then
+  echo "[refcount-tbaa-ir] PASS: under --refcount-int-stores every heap integer store is counted"
+else
+  echo "[refcount-tbaa-ir] PASS: integer stores increment, and decrement unless tagged as a non-pointer"
+fi
