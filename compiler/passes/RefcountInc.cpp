@@ -114,8 +114,9 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     auto valueOperand = I.getValueOperand();
     auto pointerOperand = I.getPointerOperand();
 
-    // Check if we're storing a pointer type (potential handle)
-    if (!valueOperand->getType()->isPointerTy()) {
+    // Check if we're storing a potential handle: a pointer, or an integer or vector
+    // that can carry one (see alaska::storeMayHoldHandle).
+    if (!alaska::storeMayHoldHandle(&I, valueOperand->getType())) {
       return;
     }
 
@@ -148,7 +149,8 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     // Tier 1: the value being stored provably is not a live handle, so the inc would
     // no-op at runtime. Elide it. (The matching dec is independent -- it acts on the
     // old value at the slot, which may well be a real handle -- so we leave it alone.)
-    if (incValueIsNeverHandle(valueOperand)) {
+    // (Integer words are judged one by one at instrumentation.)
+    if (valueOperand->getType()->isPointerTy() && incValueIsNeverHandle(valueOperand)) {
       return;
     }
 
@@ -178,8 +180,12 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
 
     for (auto [storeInst, value] : toInstrument) {
       IRBuilder<> builder(storeInst);
-      // Insert a call to alaska_inc_refcount before the store
-      builder.CreateCall(incRefcountFunc, {value});
+      // Insert a call to alaska_inc_refcount before the store, one per word that can
+      // be a handle.
+      SmallVector<Value *, 4> words;
+      alaska::handleWords(builder, value, words);
+      for (auto *w : words)
+        if (!incValueIsNeverHandle(w)) builder.CreateCall(incRefcountFunc, {w});
     }
 
     if (!copiesToInstrument.empty()) {
