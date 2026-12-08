@@ -300,6 +300,9 @@ llvm::PreservedAnalyses AlaskaEscapePass::run(llvm::Module &M, llvm::ModuleAnaly
     escapeInfo[&F] = std::move(info);
   }
 
+  // The clones of indirect calls taken when the callee is not code alaska compiled.
+  std::set<llvm::CallBase *> unmanagedCalls;
+
   auto shouldLockArgument = [&](llvm::CallBase *call, size_t ind) {
     auto callee = call->getCalledOperand();
 
@@ -319,8 +322,75 @@ llvm::PreservedAnalyses AlaskaEscapePass::run(llvm::Module &M, llvm::ModuleAnaly
 
       return false;
     }
-    // TODO:
+    // An indirect call: split below into a call for code alaska compiled and one for the rest.
+    // Either way the caller copies a byval argument, and the callee may pass a va_list on.
+    if (call->isByValArgument(ind)) return true;
+    if (ind >= call->getFunctionType()->getNumParams()) return !relax_vararg_escape();
+    return unmanagedCalls.find(call) != unmanagedCalls.end();
+  };
+
+  // Does an indirect call pass a handle only a library would need translated?
+  auto needsSplit = [&](llvm::CallBase *call) {
+    if (isa<llvm::Function>(call->getCalledOperand()) or call->isInlineAsm()) return false;
+    if (auto *ci = dyn_cast<llvm::CallInst>(call); ci and ci->isMustTailCall()) return false;
+    for (unsigned i = 0; i < call->getFunctionType()->getNumParams(); i++) {
+      if (alaska::shouldTranslate(call->getArgOperand(i)) and not call->isByValArgument(i)) return true;
+    }
     return false;
+  };
+
+  // The code alaska compiled into this module: from the untracked (simple) functions to the end of
+  // the tracked ones (see compiler/ldscripts). Code in other modules is a library to this one, as
+  // it is to a direct call.
+  for (auto &F : M) {
+    if (!F.empty() && !F.hasSection()) F.setSection(".text.alaska.untracked");
+  }
+  auto textBound = [&](const char *name) {
+    auto *gv = cast<llvm::GlobalVariable>(M.getOrInsertGlobal(name, Type::getInt8Ty(M.getContext())));
+    gv->setVisibility(GlobalValue::HiddenVisibility);
+    return gv;
+  };
+
+  // Branch on the callee being managed: that path calls it with handles, the other gets a clone of
+  // the call to escape. Returns the managed call and the unmanaged one.
+  auto splitIndirect = [&](llvm::CallBase *call) {
+    IRBuilder<> b(call);
+    auto *fn = call->getCalledOperand();
+    auto *managed = b.CreateAnd(b.CreateICmpUGE(fn, textBound("__alaska_untracked_text_start")),
+        b.CreateICmpULT(fn, textBound("__alaska_text_end")));
+    llvm::Instruction *thenTerm, *elseTerm;
+    llvm::SplitBlockAndInsertIfThenElse(managed, call, &thenTerm, &elseTerm);
+    auto *tail = call->getParent();
+    auto *inManaged = cast<llvm::CallBase>(call->clone());
+    auto *inUnmanaged = cast<llvm::CallBase>(call->clone());
+    inManaged->insertBefore(thenTerm);
+    inUnmanaged->insertBefore(elseTerm);
+
+    if (auto *invoke = dyn_cast<llvm::InvokeInst>(call)) {
+      // The tail held just the invoke: make it the join on the normal edge.
+      auto *unwind = invoke->getUnwindDest();
+      for (auto *c : {inManaged, inUnmanaged}) {
+        auto *term = c->getNextNode();
+        cast<llvm::InvokeInst>(c)->setNormalDest(tail);
+        term->eraseFromParent();
+      }
+      for (auto &phi : unwind->phis()) {
+        auto *v = phi.getIncomingValueForBlock(tail);
+        phi.setIncomingBlock(phi.getBasicBlockIndex(tail), inManaged->getParent());
+        phi.addIncoming(v, inUnmanaged->getParent());
+      }
+      llvm::BranchInst::Create(invoke->getNormalDest(), invoke);
+    }
+
+    if (!call->getType()->isVoidTy()) {
+      auto *phi = llvm::PHINode::Create(call->getType(), 2, call->getName(), &tail->front());
+      phi->addIncoming(inManaged, inManaged->getParent());
+      phi->addIncoming(inUnmanaged, inUnmanaged->getParent());
+      call->replaceAllUsesWith(phi);
+    }
+    call->eraseFromParent();
+    unmanagedCalls.insert(inUnmanaged);
+    return std::make_pair(inManaged, inUnmanaged);
   };
 
 
@@ -369,6 +439,12 @@ llvm::PreservedAnalyses AlaskaEscapePass::run(llvm::Module &M, llvm::ModuleAnaly
     std::vector<llvm::CallBase *> calls;
     for (auto &I : llvm::instructions(F)) {
       if (isa<CallInst>(&I) or isa<InvokeInst>(&I)) calls.push_back(cast<CallBase>(&I));
+    }
+    for (size_t k = 0, n = calls.size(); k < n; k++) {
+      if (!needsSplit(calls[k])) continue;
+      auto [inManaged, inUnmanaged] = splitIndirect(calls[k]);
+      calls[k] = inManaged;
+      calls.push_back(inUnmanaged);
     }
 
     for (auto *call : calls) {

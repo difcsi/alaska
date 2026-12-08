@@ -57,6 +57,8 @@ SECTIONS
     *(.text.startup .text.startup.*)
     *(.text.hot .text.hot.*)
     *(SORT(.text.sorted.*))
+    PROVIDE (__alaska_untracked_text_start = .);
+    *(.text.alaska.untracked)
     PROVIDE (__alaska_text_start = .);
     *(.text.alaska)
     PROVIDE (__alaska_text_end = .);
