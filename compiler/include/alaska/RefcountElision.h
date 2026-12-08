@@ -80,14 +80,23 @@ inline bool tbaaMayHoldPointer(const llvm::Instruction *I) {
   return false;
 }
 
+// ALASKA_REFCOUNT_INT_STORES (alaska --refcount-int-stores) counts every integer store
+// that can hold a handle, whatever its !tbaa: for programs that keep handles in
+// uintptr_t or long.
+inline bool countIntStores() {
+  static bool set = getenv("ALASKA_REFCOUNT_INT_STORES") != NULL;
+  return set;
+}
+
 // Is a store `I` of a value of type `t` a refcount barrier site? A pointer or a vector
 // of pointers always is. An integer, integer vector or aggregate that can hold a 64-bit
 // word is unless its !tbaa says it holds no pointer (see tbaaMayHoldPointer): a handle
-// copied as an i64 keeps the pointer tag of the copy it came from.
+// copied as an i64 keeps the pointer tag of the copy it came from. Under
+// countIntStores it always is.
 inline bool storeMayHoldHandle(const llvm::Instruction *I, llvm::Type *t) {
   if (!typeMayHoldHandle(t)) return false;
   if (t->isPtrOrPtrVectorTy()) return true;
-  return tbaaMayHoldPointer(I);
+  return countIntStores() || tbaaMayHoldPointer(I);
 }
 
 // The 64-bit words of `v` (a typeMayHoldHandle value) that can be handles, as pointers,
