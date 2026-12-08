@@ -13,8 +13,8 @@ set -uo pipefail
 PFX="$1"
 SRC="$2"
 WORK="$3"
-BC="$WORK/refcount_tbaa_ir.in.bc"
-OUT="$WORK/refcount_tbaa_ir.out.bc"
+BC="$WORK/$(basename "$SRC" .ll).in.bc"
+OUT="$WORK/$(basename "$SRC" .ll).out.bc"
 
 export PATH="$(realpath "$PFX/../llvm/bin" 2>/dev/null || echo /nonexistent):$PATH"
 if ! "$PFX/bin/alaska-config" --cflags | grep -q ALASKA_ENABLE_REFCOUNT=1; then

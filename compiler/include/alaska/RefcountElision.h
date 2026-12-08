@@ -5,6 +5,7 @@
 // statepoint insertion, and localPinSet pinning), so a store's pointer/value is
 // typically wrapped in alaska_translate() and constant-offset GEPs/bitcasts.
 
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
@@ -100,6 +101,74 @@ inline bool countIntStores() {
   return set;
 }
 
+// The mask of the runtime's handle prefilter (Mapping::could_be_aligned_handle): a word
+// `w` may be a handle iff (w & mask) == 1 << 63, its sign bit set and the bits that
+// decode to a Mapping's low (alignment) bits, sizeof(Mapping) - 1 = 7, clear.
+constexpr uint64_t handlePrefilterMask() {
+  return (1ULL << 63) | (7ULL << (ALASKA_SIZE_BITS - ALASKA_SQUEEZE_BITS));
+}
+
+// Do the known bits `k` of a 64-bit word fail the handle prefilter?
+inline bool knownBitsFailHandlePrefilter(const llvm::KnownBits &k) {
+  return k.Zero[63] || !(k.One & llvm::APInt(64, handlePrefilterMask() & ~(1ULL << 63))).isZero();
+}
+
+// Does every 64-bit word of constant `c` (an integer or integer vector) fail the handle
+// prefilter, so that none can be a live handle?
+inline bool constantHoldsNoHandle(const llvm::Constant *c) {
+  using namespace llvm;
+  if (isa<UndefValue>(c) || c->isNullValue()) return true;
+  APInt bits;
+  if (auto *ci = dyn_cast<ConstantInt>(c)) {
+    bits = ci->getValue();
+  } else if (auto *vt = dyn_cast<FixedVectorType>(c->getType())) {
+    unsigned w = vt->getScalarSizeInBits(), n = vt->getNumElements();
+    if (!vt->getElementType()->isIntegerTy()) return false;
+    bits = APInt(w * n, 0);
+    for (unsigned k = 0; k < n; k++) {
+      const Constant *e = c->getAggregateElement(k);
+      if (e && isa<UndefValue>(e)) continue;
+      auto *ei = dyn_cast_or_null<ConstantInt>(e);
+      if (!ei) return false;
+      bits.insertBits(ei->getValue(), k * w);
+    }
+  } else {
+    return false;
+  }
+  for (unsigned k = 0; k + 64 <= bits.getBitWidth(); k += 64)
+    if (!knownBitsFailHandlePrefilter(KnownBits::makeConstant(bits.extractBits(64, k))))
+      return false;
+  return true;
+}
+
+// Is `v` built only from integers narrower than 64 bits, loads whose !tbaa names a
+// non-pointer scalar, and constants that cannot be live handles, through casts,
+// arithmetic, vector and aggregate inserts and extracts, selects and phis? Then it is
+// integer data, and storeBarrier takes its slot for an integer one: the store still
+// increments, but does not decrement what it overwrites.
+inline bool builtFromNonHandles(const llvm::Value *v,
+                                llvm::SmallPtrSetImpl<const llvm::Value *> &seen,
+                                unsigned depth = 0) {
+  using namespace llvm;
+  if (auto *it = dyn_cast<IntegerType>(v->getType()))
+    if (it->getBitWidth() < 64) return true;
+  if (auto *c = dyn_cast<Constant>(v)) return constantHoldsNoHandle(c);
+  if (v->getType()->isPtrOrPtrVectorTy() || depth > 12) return false;
+  if (!seen.insert(v).second) return true;  // a phi cycle: its other inputs decide.
+  auto from = [&](const Value *o) { return builtFromNonHandles(o, seen, depth + 1); };
+  if (auto *ld = dyn_cast<LoadInst>(v)) return tbaaKind(ld) == TbaaKind::Scalar;
+  if (isa<PtrToIntInst>(v)) return false;
+  if (isa<CastInst>(v) || isa<FreezeInst>(v) || isa<ExtractElementInst>(v))
+    return from(cast<User>(v)->getOperand(0));
+  if (isa<BinaryOperator>(v) || isa<InsertElementInst>(v) || isa<ShuffleVectorInst>(v) ||
+      isa<InsertValueInst>(v))
+    return from(cast<User>(v)->getOperand(0)) && from(cast<User>(v)->getOperand(1));
+  if (auto *ev = dyn_cast<ExtractValueInst>(v)) return from(ev->getAggregateOperand());
+  if (auto *sel = dyn_cast<SelectInst>(v)) return from(sel->getTrueValue()) && from(sel->getFalseValue());
+  if (auto *phi = dyn_cast<PHINode>(v)) return all_of(phi->incoming_values(), from);
+  return false;
+}
+
 // The refcount barrier a store `I` of a value of type `t` takes:
 //   None:    no word of it can be a handle.
 //   IncOnly: increment the handles it stores (RefcountInc).
@@ -107,11 +176,13 @@ inline bool countIntStores() {
 // The runtime decrements conservatively (dec-on-free, the copy scans and the cycle
 // collector take every live handle in a heap word for a counted one), so any store that
 // can put a handle in the heap increments it. The decrement, a load and a call, is
-// skipped where !tbaa names a non-pointer scalar ("long"): a handle such a slot held is
-// leaked when it is overwritten, never freed early. A pointer slot copied as an integer
-// keeps the pointer tag of its copy. A pointer, an atomic store (std::atomic<T*>), an
-// untagged or char-tagged store, and every store under countIntStores take the full
-// barrier.
+// skipped where !tbaa names a non-pointer scalar ("long"), or where an untagged or
+// char-tagged store's value is built from non-handles (see builtFromNonHandles), such as
+// a pair of int packed into an i64: a handle such a slot held is leaked when it is
+// overwritten, never freed early. A pointer slot copied as an integer keeps the pointer
+// tag of its copy. A pointer, an atomic store (std::atomic<T*>), any other untagged or
+// char-tagged store, and every store under countIntStores take the full barrier. The
+// value is a store's, or a masked store's first argument.
 enum class StoreBarrier { None, IncOnly, Full };
 
 inline StoreBarrier storeBarrier(const llvm::Instruction *I, llvm::Type *t) {
@@ -124,10 +195,14 @@ inline StoreBarrier storeBarrier(const llvm::Instruction *I, llvm::Type *t) {
     case TbaaKind::Scalar:
       return StoreBarrier::IncOnly;
     case TbaaKind::Pointer:
+      return StoreBarrier::Full;
     case TbaaKind::Unknown:
       break;
   }
-  return StoreBarrier::Full;
+  const Value *v = isa<StoreInst>(I) ? cast<StoreInst>(I)->getValueOperand()
+                                     : cast<CallBase>(I)->getArgOperand(0);
+  SmallPtrSet<const Value *, 16> seen;
+  return builtFromNonHandles(v, seen) ? StoreBarrier::IncOnly : StoreBarrier::Full;
 }
 
 // Is a store `I` of a value of type `t` a refcount barrier site at all?
@@ -304,18 +379,6 @@ inline bool valueIsNeverHandle(llvm::Value *v) {
     }
   }
   return false;
-}
-
-// The mask of the runtime's handle prefilter (Mapping::could_be_aligned_handle): a word
-// `w` may be a handle iff (w & mask) == 1 << 63, its sign bit set and the bits that
-// decode to a Mapping's low (alignment) bits, sizeof(Mapping) - 1 = 7, clear.
-constexpr uint64_t handlePrefilterMask() {
-  return (1ULL << 63) | (7ULL << (ALASKA_SIZE_BITS - ALASKA_SQUEEZE_BITS));
-}
-
-// Do the known bits `k` of a 64-bit word fail the handle prefilter?
-inline bool knownBitsFailHandlePrefilter(const llvm::KnownBits &k) {
-  return k.Zero[63] || !(k.One & llvm::APInt(64, handlePrefilterMask() & ~(1ULL << 63))).isZero();
 }
 
 // Does the word `w` (from handleWords) provably fail the handle prefilter, so that
