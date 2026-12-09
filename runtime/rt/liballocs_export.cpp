@@ -43,13 +43,14 @@ extern "C" ALASKA_EXPORT unsigned long alaska_heap_size(void) {
 
 // Given a raw BACKING pointer (interior pointers allowed), return the start of
 // the object that contains it, or NULL if the pointer is in neither Alaska's
-// sized heap nor a huge object's mmap.
+// sized heap nor a huge object's mmap, or is in a free slot (whose trailer is
+// not an object's).
 extern "C" ALASKA_EXPORT void *alaska_object_base(void *backing) {
   if (!alaska::is_initialized()) return nullptr;
   auto *rt = alaska::Runtime::get_ptr();
   if (rt == nullptr) return nullptr;
   alaska::HeapPage *page = rt->heap.pt.get_unaligned(backing);
-  if (page != nullptr) return page->object_base(backing);
+  if (page != nullptr) return page->mapping_of(backing) ? page->object_base(backing) : nullptr;
   // Not in the sized heap: maybe a huge object (separate mmap, not in the page table).
   return rt->heap.huge_allocator.object_base(backing);
 }
