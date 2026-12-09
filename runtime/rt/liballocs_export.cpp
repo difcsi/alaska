@@ -75,11 +75,10 @@ extern "C" ALASKA_EXPORT void *alaska_handle_for(void *backing) {
 
 // Size liballocs should use for the object containing a raw BACKING pointer, or
 // 0 if it owns neither a sized- nor huge-heap object there. This is the heap
-// slot size (caller request rounded up, PLUS the trailing-insert reserve) -- NOT
-// the exact requested size; liballocs' get_info overrides it with the exact size
-// from the side table, but insert_for_chunk needs the slot size so the insert
-// lands on the reserved tail. NOTE: this works on the backing pointer directly --
-// unlike alaska_usable_size(), which expects a *handle*.
+// slot size (caller request PLUS the trailing-insert reserve, rounded up) -- NOT
+// the exact requested size, which is alaska_object_requested_size; insert_for_chunk
+// needs the slot size so the insert lands on the reserved tail. NOTE: this works on
+// the backing pointer directly -- unlike alaska_usable_size(), which expects a *handle*.
 extern "C" ALASKA_EXPORT unsigned long alaska_object_size(void *backing) {
   if (!alaska::is_initialized()) return 0;
   auto *rt = alaska::Runtime::get_ptr();
@@ -89,6 +88,19 @@ extern "C" ALASKA_EXPORT unsigned long alaska_object_size(void *backing) {
   // Not in the sized heap: maybe a huge object. backing_size_of() already folds
   // in the insert reserve, mirroring the sized page's slot size.
   return (unsigned long)rt->heap.huge_allocator.backing_size_of(backing);
+}
+
+// The size the caller asked for, for the object containing a raw BACKING pointer:
+// alaska_object_size less the insert reserve and the alignment padding (both kept in
+// the page's metadata, so it survives moves), or the huge object's exact size; 0 if
+// alaska owns no object there.
+extern "C" ALASKA_EXPORT unsigned long alaska_object_requested_size(void *backing) {
+  if (!alaska::is_initialized()) return 0;
+  auto *rt = alaska::Runtime::get_ptr();
+  if (rt == nullptr) return 0;
+  alaska::HeapPage *page = rt->heap.pt.get_unaligned(backing);
+  if (page != nullptr) return (unsigned long)page->requested_size_of(backing);
+  return (unsigned long)rt->heap.huge_allocator.requested_size_of(backing);
 }
 
 // For a raw BACKING pointer that lands in an *allocated* Alaska heap page,

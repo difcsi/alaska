@@ -177,6 +177,14 @@ namespace alaska {
     return header->allocation_size + ALASKA_LIBALLOCS_INSERT_RESERVE;
   }
 
+  size_t HugeObjectAllocator::requested_size_of(void* interior) {
+    if (strat != HugeAllocationStrategy::CUSTOM_MMAP_BACKED) return 0;
+    alaska::NoStopRegion ns;
+    ck::scoped_lock l(m_lock);
+    HugeHeader* header = find_header_containing(interior);
+    return header ? header->allocation_size : 0;
+  }
+
   bool HugeObjectAllocator::extent_of(void* interior, void** out_base, size_t* out_size) {
     if (strat != HugeAllocationStrategy::CUSTOM_MMAP_BACKED) return false;
     alaska::NoStopRegion ns;

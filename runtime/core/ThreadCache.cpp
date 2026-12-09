@@ -53,12 +53,12 @@ extern "C" void alaska_dec_refcount_slow(void *handle, int new_count) __attribut
 #endif
 
 // Number of bytes to reserve at the END of every sized backing allocation for a
-// liballocs trailing `struct insert` (which carries the per-object lifetime-policy
-// mask). Injected by the stackscan build via -DALASKA_LIBALLOCS_INSERT_RESERVE=8;
+// liballocs trailing `struct insert` (the object's type and lifetime-policy mask).
+// 8 with ALASKA_ENABLE_LIBALLOCS (or injected via -DALASKA_LIBALLOCS_INSERT_RESERVE=8);
 // defaults to 0 (vanilla Alaska -- no reservation, no behavior change). The reserve
 // is folded into the object's size_of() so GC compaction copies the insert with the
-// object, while liballocs keeps reporting the caller's exact requested size via its
-// side-table record. See docs/liballocs-alaska-integration.md.
+// object; the caller's exact requested size is size_of() less the reserve and the
+// alignment pad the page records beside it (requested_size_of).
 #ifndef ALASKA_LIBALLOCS_INSERT_RESERVE
 #define ALASKA_LIBALLOCS_INSERT_RESERVE 0
 #endif
@@ -116,16 +116,17 @@ namespace alaska {
     // padded size, so size_of() == size + reserve and the reserved tail is copied
     // intact when the GC relocates the object.
     size_t slot = size + ALASKA_LIBALLOCS_INSERT_RESERVE;
+    uint8_t pad = alaska::AlignedSize(slot) - slot;  // so the exact request can be had back
     int cls = alaska::size_to_class(slot);
     SizedPage *page = size_classes[cls];
     if (unlikely(page == nullptr)) page = new_sized_page(cls);
     if (unlikely(page == nullptr)) return nullptr;  // the heap is full
-    void *ptr = page->alloc(m, slot);
+    void *ptr = page->alloc(m, slot, pad);
     if (unlikely(ptr == nullptr)) {
       // This page is full: take another, if the heap has one.
       page = new_sized_page(cls);
       if (unlikely(page == nullptr)) return nullptr;
-      ptr = page->alloc(m, slot);
+      ptr = page->alloc(m, slot, pad);
       ALASKA_ASSERT(ptr != nullptr, "a new page must have room");
     }
     return ptr;
@@ -245,7 +246,8 @@ namespace alaska {
           e = ReuseEntry{};  // consume
           m->reset();        // refcount -> 0, flags cleared (matches a fresh new_mapping)
           m->set_pointer(ptr);
-          pg->update_size_slack(ptr, slot);  // size_of() must reflect THIS request
+          // size_of() must reflect THIS request
+          pg->update_size_slack(ptr, slot, alaska::AlignedSize(slot) - slot);
           if (zero) memset(ptr, 0, size);    // MANDATORY: the cached backing is stale
           return m->to_handle();
         }
@@ -861,7 +863,8 @@ namespace alaska {
     // If we are moving an object within the locality page, don't.
     if (unlikely(source_page == locality_page)) return false;
 
-    void *d = locality_page->alloc(m, size);
+    uint8_t pad = size - ALASKA_LIBALLOCS_INSERT_RESERVE - source_page->requested_size_of(ptr);
+    void *d = locality_page->alloc(m, size, pad);
     locality_page->last_localization_epoch = epoch;
     memcpy(d, ptr, size);
     memset(ptr, 0xFA, size);
