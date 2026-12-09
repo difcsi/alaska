@@ -29,6 +29,9 @@
 #include <unistd.h>
 #include <sys/syscall.h>
 #include <ck/queue.h>
+#if ALASKA_ENABLE_LIBALLOCS
+#include <alaska/liballocs_allocator.h>
+#endif
 
 
 static alaska::Runtime *the_runtime = nullptr;
@@ -357,6 +360,11 @@ static void fork_child(void) {
 }
 
 void __attribute__((constructor(102))) alaska_init(void) {
+#if ALASKA_ENABLE_LIBALLOCS
+  // Before the runtime maps anything: liballocs is told to leave our mappings be, then
+  // initialised.
+  if (&alaska_liballocs_init) alaska_liballocs_init();
+#endif
   // Allocate the runtime simply by creating a new instance of it. Everywhere
   // we use it, we will use alaska::Runtime::get() to get the singleton instance.
   the_runtime = new alaska::Runtime();

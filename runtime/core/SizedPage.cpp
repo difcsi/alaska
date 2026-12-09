@@ -18,12 +18,17 @@
 #include <stdlib.h>
 #include <ck/template_lib.h>
 
+// The liballocs trailer reserve, as in core/ThreadCache.cpp.
+#ifndef ALASKA_LIBALLOCS_INSERT_RESERVE
+#define ALASKA_LIBALLOCS_INSERT_RESERVE 0
+#endif
+
 namespace alaska {
 
 
   SizedPage::~SizedPage() { return; }
 
-  void *SizedPage::alloc(const alaska::Mapping &m, alaska::AlignedSize size) {
+  void *SizedPage::alloc(const alaska::Mapping &m, alaska::AlignedSize size, uint8_t pad) {
     void *o = allocator.alloc();
     if (unlikely(o == nullptr)) return nullptr;
 
@@ -32,7 +37,14 @@ namespace alaska {
     Header *h = this->ind_to_header(oid);
     h->set_mapping(const_cast<alaska::Mapping *>(&m));
     h->size_slack = this->object_size - size;
+    h->pad = pad;
     return o;
+  }
+
+
+  size_t SizedPage::requested_size_of(void *ptr) {
+    auto h = ind_to_header(object_to_ind(ptr));
+    return this->object_size - h->size_slack - ALASKA_LIBALLOCS_INSERT_RESERVE - h->pad;
   }
 
 
@@ -41,6 +53,7 @@ namespace alaska {
     auto *h = ind_to_header(oid);
     h->set_mapping(nullptr);
     h->size_slack = 0;
+    h->pad = 0;
     allocator.release_local(ptr);
     return true;
   }
@@ -51,6 +64,7 @@ namespace alaska {
     auto *h = ind_to_header(oid);
     h->set_mapping(nullptr);
     h->size_slack = 0;
+    h->pad = 0;
     allocator.release_remote(ptr);
     return true;
   }
@@ -197,6 +211,7 @@ namespace alaska {
       ALASKA_ASSERT(left->get_mapping() == right->get_mapping(), ".");
       right->set_mapping(0);
       right->size_slack = 0;
+      right->pad = 0;
       moved_objects++;
 
       // Note that we don't ight along here. We deal with that on the
@@ -288,14 +303,18 @@ namespace alaska {
       // Swap the mappings and whatnot
       auto lss = lo->size_slack;
       auto rss = ro->size_slack;
+      auto lpad = lo->pad;
+      auto rpad = ro->pad;
 
       rm->set_pointer(left_ptr);
       ro->set_mapping(lm);
       ro->size_slack = lss;
+      ro->pad = lpad;
 
       lm->set_pointer(right_ptr);
       lo->set_mapping(rm);
       lo->size_slack = rss;
+      lo->pad = rpad;
 
       swapped++;
     }

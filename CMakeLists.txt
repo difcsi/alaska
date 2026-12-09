@@ -73,6 +73,15 @@ alaska_switch(ALASKA_ENABLE_CACHE_PROBE       OFF)
 # (see bench/refchurn); pure overhead otherwise.
 alaska_switch(ALASKA_ENABLE_DEFER_RC          OFF)
 
+# libalaska's own liballocs allocator (runtime/rt/liballocs_allocator.c), built against the
+# liballocs tree at ALASKA_LIBALLOCS_PREFIX (checked after project()). It references liballocs
+# weakly, so libalaska still runs without liballocs loaded. OFF: no liballocs code at all.
+alaska_switch(ALASKA_ENABLE_LIBALLOCS         OFF)
+set(ALASKA_LIBALLOCS_PREFIX "" CACHE PATH "liballocs tree (include/liballocs.h) for ALASKA_ENABLE_LIBALLOCS")
+if(NOT ALASKA_ENABLE_LIBALLOCS)
+  add_compile_definitions(ALASKA_ENABLE_LIBALLOCS=0)
+endif()
+
 # Cycle collection reads refcounts; it cannot be built without reference counting.
 if(ALASKA_ENABLE_CYCLE_COLLECTION AND NOT ALASKA_ENABLE_REFCOUNT)
   message(FATAL_ERROR "ALASKA_ENABLE_CYCLE_COLLECTION requires ALASKA_ENABLE_REFCOUNT")
@@ -107,11 +116,16 @@ endif()
 add_compile_definitions(ALASKA_SIZE_BITS=${ALASKA_SIZE_BITS})
 
 # Bytes reserved at the end of every sized backing allocation for a liballocs
-# trailing `struct insert` (per-object lifetime-policy mask). The stackscan build
-# injects -DALASKA_LIBALLOCS_INSERT_RESERVE=8 (== sizeof(struct insert)); standalone
-# Alaska leaves it 0 (no reservation, no behavior change). See ThreadCache.cpp.
+# trailing `struct insert` (type and lifetime-policy mask). ALASKA_ENABLE_LIBALLOCS
+# reserves 8 (== sizeof(struct insert)); without it Alaska leaves it 0 (no reservation,
+# no behavior change). -DALASKA_LIBALLOCS_INSERT_RESERVE=n still overrides either (the
+# stackscan build injects 8). See ThreadCache.cpp.
 if(NOT DEFINED ALASKA_LIBALLOCS_INSERT_RESERVE)
-  set(ALASKA_LIBALLOCS_INSERT_RESERVE 0)
+  if(ALASKA_ENABLE_LIBALLOCS)
+    set(ALASKA_LIBALLOCS_INSERT_RESERVE 8)
+  else()
+    set(ALASKA_LIBALLOCS_INSERT_RESERVE 0)
+  endif()
 endif()
 add_compile_definitions(ALASKA_LIBALLOCS_INSERT_RESERVE=${ALASKA_LIBALLOCS_INSERT_RESERVE})
 message(STATUS "ALASKA_LIBALLOCS_INSERT_RESERVE=${ALASKA_LIBALLOCS_INSERT_RESERVE}")
@@ -182,6 +196,42 @@ endif()
 
 cmake_minimum_required(VERSION 3.13)
 project(Alaska C CXX ASM)
+
+# ALASKA_ENABLE_LIBALLOCS builds against liballocs with the changes it needs: a loaded object
+# can keep its mmaps unindexed (__liballocs_exclude_mmaps_from_object) and a bigalloc may be
+# as big as BIGGEST_SANE_BIGALLOC (1 << 40), which the heap must fit. Checked after project(),
+# where CMAKE_C_FLAGS / CMAKE_CXX_FLAGS are the flags the build uses.
+if(ALASKA_ENABLE_LIBALLOCS)
+  if(NOT EXISTS "${ALASKA_LIBALLOCS_PREFIX}/include/liballocs.h")
+    message(FATAL_ERROR "ALASKA_ENABLE_LIBALLOCS needs ALASKA_LIBALLOCS_PREFIX set to a liballocs tree "
+      "with include/liballocs.h (now '${ALASKA_LIBALLOCS_PREFIX}')")
+  endif()
+  file(STRINGS "${ALASKA_LIBALLOCS_PREFIX}/include/liballocs.h" _alaska_la_excl
+    REGEX "__liballocs_exclude_mmaps_from_object")
+  if(NOT _alaska_la_excl)
+    message(FATAL_ERROR "${ALASKA_LIBALLOCS_PREFIX}/include/liballocs.h does not declare "
+      "__liballocs_exclude_mmaps_from_object: ALASKA_ENABLE_LIBALLOCS needs a liballocs where a "
+      "loaded object can ask liballocs not to index the mmaps it makes (and bigallocs may be "
+      "larger than the biggest sane user allocation)")
+  endif()
+  if(ALASKA_LIBALLOCS_INSERT_RESERVE LESS 8)
+    message(FATAL_ERROR "ALASKA_ENABLE_LIBALLOCS needs ALASKA_LIBALLOCS_INSERT_RESERVE >= 8 "
+      "(sizeof(struct insert)), not ${ALASKA_LIBALLOCS_INSERT_RESERVE}: drop the override")
+  endif()
+  # The last -DHEAP_SIZE_SHIFT_FACTOR wins, as on the compile command line; Heap.hpp's default is 33.
+  get_directory_property(_alaska_defs COMPILE_DEFINITIONS)
+  string(REGEX MATCHALL "HEAP_SIZE_SHIFT_FACTOR=[0-9]+" _alaska_shifts
+    "${_alaska_defs} ${CMAKE_C_FLAGS} ${CMAKE_CXX_FLAGS}")
+  set(_alaska_shift 33)
+  foreach(_s ${_alaska_shifts})
+    string(REGEX REPLACE ".*=" "" _alaska_shift "${_s}")
+  endforeach()
+  if(_alaska_shift GREATER 39)
+    message(FATAL_ERROR "ALASKA_ENABLE_LIBALLOCS: the heap (HEAP_SIZE_SHIFT_FACTOR=${_alaska_shift}) "
+      "must fit in a liballocs bigalloc (BIGGEST_SANE_BIGALLOC, 1 << 40), so the shift is at most 39. "
+      "Fix: -DHEAP_SIZE_SHIFT_FACTOR=39 or less in CMAKE_C_FLAGS and CMAKE_CXX_FLAGS")
+  endif()
+endif()
 
 
 if(CMAKE_C_COMPILER_ID STREQUAL "Clang")

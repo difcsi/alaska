@@ -92,12 +92,13 @@ TEST_F(ReuseCacheTest, ReusedBackingIsZeroed) {
 TEST_F(ReuseCacheTest, ReuseUpdatesSizeSlackWithinClass) {
   // 160 and 144 are distinct 16-byte-aligned sizes that both land in size class 8
   // (object_size 160), so they share a backing slot but have different size_of().
-  void *h1 = t1->halloc(160);
+  // Slots hold the liballocs reserve too, so ask for that much less.
+  void *h1 = t1->halloc(160 - ALASKA_LIBALLOCS_INSERT_RESERVE);
   void *p1 = alaska::Mapping::translate(h1);
   ASSERT_EQ(t1->get_size(h1), 160u);
   t1->hfree(h1);
 
-  void *h2 = t1->halloc(144);
+  void *h2 = t1->halloc(144 - ALASKA_LIBALLOCS_INSERT_RESERVE);
   ASSERT_EQ(p1, alaska::Mapping::translate(h2));  // reused same backing
   ASSERT_EQ(t1->get_size(h2), 144u);              // slack rewritten for the new request
 }

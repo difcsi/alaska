@@ -43,13 +43,14 @@ extern "C" ALASKA_EXPORT unsigned long alaska_heap_size(void) {
 
 // Given a raw BACKING pointer (interior pointers allowed), return the start of
 // the object that contains it, or NULL if the pointer is in neither Alaska's
-// sized heap nor a huge object's mmap.
+// sized heap nor a huge object's mmap, or is in a free slot (whose trailer is
+// not an object's).
 extern "C" ALASKA_EXPORT void *alaska_object_base(void *backing) {
   if (!alaska::is_initialized()) return nullptr;
   auto *rt = alaska::Runtime::get_ptr();
   if (rt == nullptr) return nullptr;
   alaska::HeapPage *page = rt->heap.pt.get_unaligned(backing);
-  if (page != nullptr) return page->object_base(backing);
+  if (page != nullptr) return page->mapping_of(backing) ? page->object_base(backing) : nullptr;
   // Not in the sized heap: maybe a huge object (separate mmap, not in the page table).
   return rt->heap.huge_allocator.object_base(backing);
 }
@@ -75,11 +76,10 @@ extern "C" ALASKA_EXPORT void *alaska_handle_for(void *backing) {
 
 // Size liballocs should use for the object containing a raw BACKING pointer, or
 // 0 if it owns neither a sized- nor huge-heap object there. This is the heap
-// slot size (caller request rounded up, PLUS the trailing-insert reserve) -- NOT
-// the exact requested size; liballocs' get_info overrides it with the exact size
-// from the side table, but insert_for_chunk needs the slot size so the insert
-// lands on the reserved tail. NOTE: this works on the backing pointer directly --
-// unlike alaska_usable_size(), which expects a *handle*.
+// slot size (caller request PLUS the trailing-insert reserve, rounded up) -- NOT
+// the exact requested size, which is alaska_object_requested_size; insert_for_chunk
+// needs the slot size so the insert lands on the reserved tail. NOTE: this works on
+// the backing pointer directly -- unlike alaska_usable_size(), which expects a *handle*.
 extern "C" ALASKA_EXPORT unsigned long alaska_object_size(void *backing) {
   if (!alaska::is_initialized()) return 0;
   auto *rt = alaska::Runtime::get_ptr();
@@ -89,6 +89,28 @@ extern "C" ALASKA_EXPORT unsigned long alaska_object_size(void *backing) {
   // Not in the sized heap: maybe a huge object. backing_size_of() already folds
   // in the insert reserve, mirroring the sized page's slot size.
   return (unsigned long)rt->heap.huge_allocator.backing_size_of(backing);
+}
+
+// The size the caller asked for, for the object containing a raw BACKING pointer:
+// alaska_object_size less the insert reserve and the alignment padding (both kept in
+// the page's metadata, so it survives moves), or the huge object's exact size; 0 if
+// alaska owns no object there.
+extern "C" ALASKA_EXPORT unsigned long alaska_object_requested_size(void *backing) {
+  if (!alaska::is_initialized()) return 0;
+  auto *rt = alaska::Runtime::get_ptr();
+  if (rt == nullptr) return 0;
+  alaska::HeapPage *page = rt->heap.pt.get_unaligned(backing);
+  if (page != nullptr) return (unsigned long)page->requested_size_of(backing);
+  return (unsigned long)rt->heap.huge_allocator.requested_size_of(backing);
+}
+
+// Whether this thread is running alaska's barrier, with the world stopped.
+// libalaska's liballocs allocator must not call liballocs then: a stopped thread
+// may hold liballocs' lock. (A thread the barrier does not stop may.)
+extern "C" int alaska_stopped_the_world(void) {
+  auto *rt = alaska::Runtime::get_ptr();
+  return rt != nullptr && __atomic_load_n(&rt->in_barrier, __ATOMIC_RELAXED) &&
+         pthread_equal(rt->barrier_owner, pthread_self());
 }
 
 // For a raw BACKING pointer that lands in an *allocated* Alaska heap page,

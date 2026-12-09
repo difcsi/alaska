@@ -128,7 +128,9 @@ namespace alaska {
    private:
     // A pointer to the start of the heap. This is used to compute the page number in the heap.
     void *heap_start;
-    alaska::HeapPage **walk(void *page);
+    // Null where the second level is missing, unless `make`. Only set() makes it (under
+    // the heap's lock): a lookup that did, racing set(), could drop its entry.
+    alaska::HeapPage **walk(void *page, bool make);
     alaska::HeapPage ***root;
   };
 
