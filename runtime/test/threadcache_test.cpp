@@ -155,7 +155,8 @@ TEST_F(ThreadCacheTest, Hrealloc) {
 
 TEST_F(ThreadCacheTest, HreallocSize) {
   void *h = t1->halloc(16);
-  void *h2 = t1->hrealloc(h, 32);
+  // get_size() is the slot's, which holds the liballocs reserve too.
+  void *h2 = t1->hrealloc(h, 32 - ALASKA_LIBALLOCS_INSERT_RESERVE);
   ASSERT_EQ(t1->get_size(h2), 32);
 }
 
