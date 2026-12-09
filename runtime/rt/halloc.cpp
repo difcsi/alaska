@@ -323,7 +323,7 @@ size_t alaska_usable_size(void *ptr) {
 #ifdef MALLOC_BYPASS
   return ::malloc_usable_size(ptr);
 #endif
-  return get_tc()->get_size(ptr);
+  return get_tc()->usable_size(ptr);
 }
 
 int alaska_is_handle(void *ptr) { return alaska::Mapping::is_handle(ptr); }
