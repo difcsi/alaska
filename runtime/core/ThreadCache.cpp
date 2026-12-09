@@ -805,6 +805,17 @@ namespace alaska {
     return page->size_of(ptr);
   }
 
+  size_t ThreadCache::usable_size(void *handle) {
+    alaska::Mapping *m = alaska::Mapping::from_handle_safe(handle);
+    if (m == nullptr || m->is_free()) return get_size(handle);
+    void *ptr = m->get_pointer();
+    auto *page = this->runtime.heap.pt.get_unaligned(ptr);
+    if (page == nullptr) return this->runtime.heap.huge_allocator.size_of(ptr);
+    // The slot ends in the liballocs reserve, which is not the program's. A huge
+    // object's size leaves it out already.
+    return page->size_of(ptr) - ALASKA_LIBALLOCS_INSERT_RESERVE;
+  }
+
   Mapping *ThreadCache::new_mapping(void) {
     // No slab if the table was full when this thread cache was made.
     auto m = handle_slab != nullptr ? handle_slab->alloc() : nullptr;

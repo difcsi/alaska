@@ -146,6 +146,8 @@ namespace alaska {
 
     int get_id(void) const { return this->id; }
     size_t get_size(void *handle);
+    // What malloc_usable_size reports: get_size() less the liballocs reserve.
+    size_t usable_size(void *handle);
 
 
     bool localize(alaska::Mapping &m, uint64_t epoch);

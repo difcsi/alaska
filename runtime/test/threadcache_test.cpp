@@ -160,6 +160,27 @@ TEST_F(ThreadCacheTest, HreallocSize) {
   ASSERT_EQ(t1->get_size(h2), 32);
 }
 
+// malloc_usable_size: all of it is the program's, so not the reserve, where liballocs
+// reads the object's type.
+TEST_F(ThreadCacheTest, UsableSizeLeavesOutReserve) {
+  for (size_t req : {1, 15, 16, 17, 100, 4095}) {
+    SCOPED_TRACE(req);
+    void *h = t1->halloc(req);
+    size_t slot = t1->get_size(h), usable = t1->usable_size(h);
+    EXPECT_GE(usable, req);
+    EXPECT_EQ(usable, slot - ALASKA_LIBALLOCS_INSERT_RESERVE);
+    char *p = (char *)alaska::Mapping::translate(h);
+    memset(p + usable, 0x5a, slot - usable);
+    memset(p, 0, usable);
+    for (size_t i = usable; i < slot; i++)
+      ASSERT_EQ(p[i], 0x5a);
+    t1->hfree(h);
+  }
+  void *huge = t1->halloc(100000);
+  EXPECT_EQ(t1->usable_size(huge), 100000u);
+  t1->hfree(huge);
+}
+
 TEST_F(ThreadCacheTest, HreallocHandleToHandle) {
   void *h = t1->halloc(16);
   void *h2 = t1->hrealloc(h, 32);
