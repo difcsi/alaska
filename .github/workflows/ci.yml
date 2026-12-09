@@ -67,3 +67,36 @@ jobs:
 
       - name: Run GCC Tests
         run: cmake --build --preset $PRESET --target unit
+
+  # The same build with libalaska's liballocs allocator (ALASKA_ENABLE_LIBALLOCS), against the
+  # liballocs tree the alaska-ci:liballocs image has at /opt/liballocs, then the unit tests and
+  # the compiled tests, which then include liballocs' queries under its preload.
+  liballocs:
+    needs: runtime
+    runs-on: [self-hosted, alaska]
+    container: localhost:5000/alaska-ci:liballocs-1
+    timeout-minutes: 60
+    env:
+      PRESET: refcount-gc-anchorage
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Toolchain
+        run: |
+          mkdir -p opt
+          ln -sfn /opt/alaska-opt/llvm opt/llvm; ln -sfn /opt/alaska-opt/gllvm opt/gllvm
+          echo "$PWD/opt/llvm/bin" >> "$GITHUB_PATH"; echo "$PWD/opt/gllvm/bin" >> "$GITHUB_PATH"
+
+      - name: Configure
+        run: >
+          cmake --preset $PRESET -DALASKA_ENABLE_TESTING=ON
+          -DALASKA_ENABLE_LIBALLOCS=ON -DALASKA_LIBALLOCS_PREFIX=/opt/liballocs
+
+      - name: Compile
+        run: cmake --build --preset $PRESET --target install -j $(nproc)
+
+      - name: Run Tests
+        run: ctest --test-dir build/$PRESET/runtime --output-on-failure --no-tests=error -j $(nproc)
+
+      - name: Run Compiled Tests
+        run: cmake --build --preset $PRESET --target compiled-tests
