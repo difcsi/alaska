@@ -351,6 +351,9 @@ if (ALASKA_ENABLE_TESTING)
 		test/hugeobject_test.cpp
     test/sizedalloc_test.cpp
     test/object_allocator_test.cpp
+    test/exact_size_test.cpp
+    # alaska_object_requested_size, which exact_size_test asks
+    rt/liballocs_export.cpp
 	)
 
 	# The cycle collector test only makes sense when cycle collection is built.

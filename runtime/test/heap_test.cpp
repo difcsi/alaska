@@ -89,7 +89,7 @@ TEST_F(HeapTest, LocalityPageGet) {
   auto lp = heap.get_localitypage(size_req);
   ASSERT_NE(lp, nullptr);
   alaska::Mapping m;
-  ASSERT_NE(lp->alloc(m, 32), nullptr);
+  ASSERT_NE(lp->alloc(m, 32, 0), nullptr);
 
 }
 

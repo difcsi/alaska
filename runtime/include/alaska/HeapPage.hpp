@@ -62,13 +62,16 @@ namespace alaska {
     HeapPage(void* backing_memory);
     virtual ~HeapPage();
 
-    // The size argument is already aligned and rounded up to a multiple of the rounding size.
+    // The size argument is already aligned and rounded up to a multiple of the rounding size;
+    // pad is how much of it the rounding added (0-15), kept so the exact request is known.
     // Returns the data allocated, or NULL if it couldn't be.
-    virtual void* alloc(const Mapping& m, AlignedSize size) = 0;
+    virtual void* alloc(const Mapping& m, AlignedSize size, uint8_t pad) = 0;
     virtual bool release_local(const Mapping& m, void* ptr) = 0;
     virtual bool release_remote(const Mapping& m, void* ptr) { return release_local(m, ptr); }
     // return the size of an object
     virtual size_t size_of(void* ptr) = 0;
+    // The size the object was asked for: size_of() less the liballocs reserve and the pad.
+    virtual size_t requested_size_of(void* ptr) = 0;
     // Return the start of the object containing `ptr` (which may be an interior
     // pointer), or NULL if this page type cannot resolve an object base. Used by
     // the liballocs integration to report allocation bases for backing pointers.

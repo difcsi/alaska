@@ -33,6 +33,7 @@ namespace alaska {
         void *data_raw;
       };
       bool allocated;
+      uint8_t pad : 4;  // what AlignedSize added to the request (and reserve)
       uint32_t size;
 
       void *get_data(void) const {
@@ -40,6 +41,7 @@ namespace alaska {
         return mapping->get_pointer();
       }
     };
+    static_assert(sizeof(Metadata) == 16, "the pad fits beside allocated");
 
     LocalityPage(void *backing_memory)
         : alaska::HeapPage(backing_memory) {
@@ -50,9 +52,10 @@ namespace alaska {
 
     ~LocalityPage() override;
 
-    void *alloc(const alaska::Mapping &m, alaska::AlignedSize size) override;
+    void *alloc(const alaska::Mapping &m, alaska::AlignedSize size, uint8_t pad) override;
     bool release_local(const alaska::Mapping &m, void *ptr) override;
     size_t size_of(void *) override;
+    size_t requested_size_of(void *) override;
     inline size_t available() const { return get_free_space() - sizeof(Metadata); }
 
 

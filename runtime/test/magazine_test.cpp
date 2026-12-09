@@ -17,9 +17,10 @@ class MockHeapPage : public alaska::HeapPage {
 public:
   using HeapPage::HeapPage;
   ~MockHeapPage(void) override {}
-  MOCK_METHOD(void*, alloc, (const alaska::Mapping& m, alaska::AlignedSize size), (override));
+  MOCK_METHOD(void*, alloc, (const alaska::Mapping& m, alaska::AlignedSize size, uint8_t pad), (override));
   MOCK_METHOD(bool, release_local, (const alaska::Mapping& m, void* ptr), (override));
   MOCK_METHOD(size_t, size_of, (void* ptr), (override));
+  MOCK_METHOD(size_t, requested_size_of, (void* ptr), (override));
 };
 
 class MagazineTest : public ::testing::Test {
