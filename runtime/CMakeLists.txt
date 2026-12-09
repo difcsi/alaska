@@ -183,10 +183,13 @@ if(ALASKA_HTLB_SIM)
 endif(ALASKA_HTLB_SIM)
 
   # libalaska's liballocs allocator: C, so it can include liballocs' headers, which only it sees.
+  # The rest of what liballocs.h includes is where liballocs.pc says, in the tree as installed;
+  # system includes, so their warnings are not ours.
   if(ALASKA_ENABLE_LIBALLOCS)
     list(APPEND SOURCES rt/liballocs_allocator.c)
     set_source_files_properties(rt/liballocs_allocator.c PROPERTIES
-      INCLUDE_DIRECTORIES "${ALASKA_LIBALLOCS_PREFIX}/include")
+      INCLUDE_DIRECTORIES "${ALASKA_LIBALLOCS_PREFIX}/include"
+      COMPILE_OPTIONS "-isystem;${ALASKA_LIBALLOCS_PREFIX}/contrib/libsystrap/contrib/librunt/include;-isystem;${ALASKA_LIBALLOCS_PREFIX}/contrib/libmallochooks/include;-isystem;${ALASKA_LIBALLOCS_PREFIX}/contrib/liballocstool/include")
   endif()
 
   add_library(alaska SHARED ${SOURCES})
@@ -195,6 +198,11 @@ endif(ALASKA_HTLB_SIM)
   set_target_properties(alaska PROPERTIES LINKER_LANGUAGE C)
   set_target_properties(alaska PROPERTIES SOVERSION ${ALASKA_VERSION})
   target_link_libraries(alaska alaska_core dl pthread ${LIBUNWIND_LIBRARIES})
+  if(ALASKA_ENABLE_LIBALLOCS)
+    # liballocs keeps pointers to __alaska_heap_allocator (in its bigallocs, and once found):
+    # libalaska must never be unloaded under it.
+    target_link_options(alaska PRIVATE "-Wl,-z,nodelete")
+  endif()
 
   # target_compile_options(alaska PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-nostdlib++ -nostdinc++>)
   target_compile_options(alaska PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-nostdinc++>)

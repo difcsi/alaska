@@ -20,6 +20,9 @@
 #include "alaska/utils.h"
 #include <alaska/ThreadCache.hpp>
 #include <alaska/EventCounters.hpp>
+#if ALASKA_ENABLE_LIBALLOCS
+#include <alaska/liballocs_allocator.h>
+#endif
 
 
 namespace alaska {
@@ -31,6 +34,10 @@ namespace alaska {
     this->heap = mmap(NULL, alaska::heap_size, prot, flags, -1, 0);
     ALASKA_ASSERT(
         this->heap != MAP_FAILED, "Failed to allocate the heap's backing memory. Aborting.");
+#if ALASKA_ENABLE_LIBALLOCS
+    // The whole heap is one bigalloc that alaska's allocator answers for.
+    if (&alaska_liballocs_register_heap) alaska_liballocs_register_heap(this->heap, alaska::heap_size);
+#endif
 
     // Set the bump allocator to the start of the heap.
     this->bump = this->heap;
@@ -44,6 +51,10 @@ namespace alaska {
 
   PageManager::~PageManager() {
     log_debug("PageManager: Deallocating heap at %p", this->heap);
+#if ALASKA_ENABLE_LIBALLOCS
+    // liballocs does not see our munmaps: its bigalloc goes first.
+    if (&alaska_liballocs_unregister_heap) alaska_liballocs_unregister_heap(this->heap);
+#endif
     munmap(this->heap, alaska::heap_size);
   }
 

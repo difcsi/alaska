@@ -19,13 +19,16 @@
 #include <alaska/liballoc.h>
 #include <alaska/NoStop.h>
 #include <alaska/list_head.h>
+#if ALASKA_ENABLE_LIBALLOCS
+#include <alaska/liballocs_allocator.h>
+#endif
 
 // Bytes reserved at the END of every huge object for a liballocs trailing
-// `struct insert` (the per-object lifetime-policy mask). Same build-injected knob
-// as the sized heap (see core/ThreadCache.cpp); 0 in vanilla Alaska, which makes
-// every change below a no-op. Folded into the mmap size so the insert lives past
-// the user's bytes, and reported by backing_size_of() so liballocs' insert_for_chunk
-// lands on it. See contrib/liballocs/src/allocators/alaska.c.
+// `struct insert` (the object's type and lifetime-policy mask). Same knob as the
+// sized heap (see core/ThreadCache.cpp); 0 in vanilla Alaska, which makes every
+// change below a no-op. Folded into the mmap size so the insert lives past the
+// user's bytes, and reported by backing_size_of() so liballocs' insert_for_chunk
+// lands on it. See rt/liballocs_allocator.c.
 #ifndef ALASKA_LIBALLOCS_INSERT_RESERVE
 #define ALASKA_LIBALLOCS_INSERT_RESERVE 0
 #endif
@@ -42,6 +45,10 @@ namespace alaska {
     list_for_each_entry_safe(entry, temp, &this->allocations, list) {
       // Remove the entry from the list
       list_del(&entry->list);
+#if ALASKA_ENABLE_LIBALLOCS
+      // As in free().
+      if (&alaska_liballocs_unregister_huge) alaska_liballocs_unregister_huge(entry);
+#endif
       alaska::mmap_free((void*)entry, entry->mapping_size);
     }
   }
@@ -59,9 +66,6 @@ namespace alaska {
     }
     ALASKA_ASSERT(strat == HugeAllocationStrategy::CUSTOM_MMAP_BACKED, "Invalid huge strat");
 
-    alaska::NoStopRegion ns;
-    ck::scoped_lock l(m_lock);
-
     // Reserve room past the user's bytes for liballocs' trailing insert (0 unless
     // the build injected a reserve). allocation_size stays the caller's exact
     // request -- only the mapping grows -- so size_of()/realloc semantics are
@@ -72,17 +76,28 @@ namespace alaska {
       mapping_size = 4096;
     }
 
-    // Allocate memory using mmap
-    void* memory = alaska::mmap_alloc(mapping_size);
-    if (memory == nullptr) return nullptr;
+    HugeHeader* header;
+    {
+      alaska::NoStopRegion ns;
+      ck::scoped_lock l(m_lock);
 
-    // Create a HugeHeader object to store metadata
-    HugeHeader* header = reinterpret_cast<HugeHeader*>(memory);
-    header->mapping_size = mapping_size;
-    header->allocation_size = size;
+      // Allocate memory using mmap
+      void* memory = alaska::mmap_alloc(mapping_size);
+      if (memory == nullptr) return nullptr;
 
-    // Add the allocated memory to the list
-    list_add(&header->list, &this->allocations);
+      // Create a HugeHeader object to store metadata
+      header = reinterpret_cast<HugeHeader*>(memory);
+      header->mapping_size = mapping_size;
+      header->allocation_size = size;
+
+      // Add the allocated memory to the list
+      list_add(&header->list, &this->allocations);
+    }
+#if ALASKA_ENABLE_LIBALLOCS
+    // Outside the no-stop region: liballocs' lock may be held by a thread the
+    // barrier stops.
+    if (&alaska_liballocs_register_huge) alaska_liballocs_register_huge(header, mapping_size);
+#endif
 
     // Return a pointer to the user memory
     return header->data();
@@ -95,15 +110,23 @@ namespace alaska {
       return true;
     }
     ALASKA_ASSERT(strat == HugeAllocationStrategy::CUSTOM_MMAP_BACKED, "Invalid huge strat");
-    alaska::NoStopRegion ns;
-    ck::scoped_lock l(m_lock);
+    HugeHeader* header;
+    {
+      alaska::NoStopRegion ns;
+      ck::scoped_lock l(m_lock);
 
-    // Get the HugeHeader object from the user pointer
-    HugeHeader* header = find_header(ptr);
-    if (header == nullptr) return false;
+      // Get the HugeHeader object from the user pointer
+      header = find_header(ptr);
+      if (header == nullptr) return false;
 
-    // Remove the entry from the list
-    list_del(&header->list);
+      // Remove the entry from the list
+      list_del(&header->list);
+    }
+#if ALASKA_ENABLE_LIBALLOCS
+    // liballocs does not see our munmaps: its bigalloc goes first. Outside the
+    // no-stop region, as in allocate().
+    if (&alaska_liballocs_unregister_huge) alaska_liballocs_unregister_huge(header);
+#endif
 
     // Free the memory using mmap
     alaska::mmap_free((void*)header, header->mapping_size);

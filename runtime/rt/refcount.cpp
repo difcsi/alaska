@@ -372,10 +372,10 @@ unsigned long alaska_cycles_collected(void) {
 // liballocs lifetime-policy bridges (weak: Alaska runs standalone without them).
 // __liballocs_alaska_manual_pinned reports whether the manual lifetime policy is
 // attached to a backing object -- if so the GC must NOT reclaim it (the manual
-// pin overrides the GC). __liballocs_notify_alaska_free drops liballocs' side-table
-// type/site record for a base; reclaim calls it because it frees via tc.hfree,
-// bypassing the public hfree that would otherwise notify. See
-// contrib/liballocs/src/allocators/alaska.c.
+// pin overrides the GC). __liballocs_notify_alaska_free dropped liballocs' record of
+// an object in a liballocs that kept one; reclaim calls it because it frees via
+// tc.hfree, bypassing the public hfree that would otherwise notify. See liballocs'
+// src/allocators/alaska.c.
 extern "C" int  __liballocs_alaska_manual_pinned(void *base) __attribute__((weak));
 extern "C" void __liballocs_notify_alaska_free(void *base)   __attribute__((weak));
 // Set around the reclaim's hfree calls (rt/halloc.cpp, see alaska_hfree_now).
@@ -485,6 +485,8 @@ namespace alaska {
     }
 
     for (auto *h : to_free) {
+      // Whether liballocs is loaded: __liballocs_notify_alaska_free may do nothing (a
+      // liballocs that keeps no record of its own), but it is still how we tell. Keep it.
       if (&__liballocs_notify_alaska_free) {
         auto *m = alaska::Mapping::from_handle_safe(h);
         if (m) __liballocs_notify_alaska_free(m->get_pointer());

@@ -328,6 +328,12 @@ namespace alaska {
       new_data = this->runtime.heap.huge_allocator.allocate(new_size);  // Allocate
       if (new_data == nullptr) return nullptr;                          // Old one untouched
       memcpy(new_data, original_data, copy_size);                       // Copy
+      // The insert too, as in case 3. A huge object's is just past its bytes (if it is
+      // not malloc-backed).
+      if (ALASKA_LIBALLOCS_INSERT_RESERVE && this->runtime.heap.huge_allocator.has_reserve())
+        memcpy((char *)new_data + new_size,
+               (char *)original_data + (original_size - ALASKA_LIBALLOCS_INSERT_RESERVE),
+               ALASKA_LIBALLOCS_INSERT_RESERVE);
       if (leaving != nullptr) leaving(original_data);
       // Free the handle, but hold its slot for a barrier epoch: a parent queued for
       // deferred dec-on-free may have recorded it, and its replayed dec must not land
@@ -339,6 +345,10 @@ namespace alaska {
       new_data = this->runtime.heap.huge_allocator.allocate(new_size);  // Allocate
       if (new_data == nullptr) return nullptr;                          // Old one untouched
       memcpy(new_data, original_data, copy_size);                       // Copy
+      // The insert too (a malloc-backed huge object has none).
+      if (ALASKA_LIBALLOCS_INSERT_RESERVE && this->runtime.heap.huge_allocator.has_reserve())
+        memcpy((char *)new_data + new_size, (char *)original_data + original_size,
+               ALASKA_LIBALLOCS_INSERT_RESERVE);
       this->runtime.heap.huge_allocator.free(original_data);            // Free the original
       return_value = new_data;
     } else if (old_was_handle and not new_data_is_huge) {
@@ -379,6 +389,12 @@ namespace alaska {
         return nullptr;
       }
       memcpy(new_data, original_data, copy_size);             // Copy
+      // The insert too, if the huge object had one.
+      if (ALASKA_LIBALLOCS_INSERT_RESERVE && this->runtime.heap.huge_allocator.has_reserve()) {
+        auto *new_page = this->runtime.heap.pt.get_unaligned(new_data);
+        memcpy((char *)new_data + (new_page->size_of(new_data) - ALASKA_LIBALLOCS_INSERT_RESERVE),
+               (char *)original_data + original_size, ALASKA_LIBALLOCS_INSERT_RESERVE);
+      }
       m->set_pointer(new_data);                               // Update the handle
       this->runtime.heap.huge_allocator.free(original_data);  // Free the original huge object
       return_value = m->to_handle();

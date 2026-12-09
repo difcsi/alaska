@@ -76,6 +76,7 @@ namespace alaska {
     uint64_t localization_epoch = 0;
 
     bool in_barrier = false;
+    pthread_t barrier_owner;  // the thread running the barrier, while in_barrier
 
 
     Runtime(alaska::Configuration config = {});
@@ -117,6 +118,7 @@ namespace alaska {
 
       lock_all_thread_caches();
       if (barrier_manager->begin()) {
+        barrier_owner = pthread_self();
         in_barrier = true;
         barrier_manager->barrier_count++;
         cb();
