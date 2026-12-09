@@ -1,3 +1,6 @@
 [submodule "waterline"]
 	path = waterline
 	url = https://github.com/difcsi/waterline.git
+[submodule "contrib/liballocs"]
+	path = contrib/liballocs
+	url = https://github.com/difcsi/liballocs.git

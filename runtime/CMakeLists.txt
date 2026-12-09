@@ -182,7 +182,17 @@ if(ALASKA_HTLB_SIM)
   list(APPEND SOURCES rt/sim.cpp)
 endif(ALASKA_HTLB_SIM)
 
+  # libalaska's liballocs allocator: C, so it can include liballocs' headers, which only it sees.
+  if(ALASKA_ENABLE_LIBALLOCS)
+    list(APPEND SOURCES rt/liballocs_allocator.c)
+    set_source_files_properties(rt/liballocs_allocator.c PROPERTIES
+      INCLUDE_DIRECTORIES "${ALASKA_LIBALLOCS_PREFIX}/include")
+  endif()
+
   add_library(alaska SHARED ${SOURCES})
+  if(TARGET liballocs-build)
+    add_dependencies(alaska liballocs-build)
+  endif()
 
   target_include_directories(alaska PUBLIC include/)
   set_target_properties(alaska PROPERTIES LINKER_LANGUAGE C)
