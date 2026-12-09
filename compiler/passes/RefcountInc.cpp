@@ -172,14 +172,15 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     auto ptrTy = PointerType::getUnqual(ctx);
     auto i64Ty = Type::getInt64Ty(ctx);
 
-    // void alaska_inc_refcount(void *handle)
-    auto incRefcountType = FunctionType::get(voidTy, {ptrTy}, false);
-    auto incRefcountFunc = M->getOrInsertFunction("alaska_inc_refcount", incRefcountType);
+    // void alaska_inc_refcount_slot(void *handle, void *slot): skips a slot on the thread's
+    // stack, as RefcountDec's barrier does.
+    auto incRefcountType = FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
+    auto incRefcountFunc = M->getOrInsertFunction("alaska_inc_refcount_slot", incRefcountType);
 
     for (auto [storeInst, value] : toInstrument) {
       IRBuilder<> builder(storeInst);
-      // Insert a call to alaska_inc_refcount before the store
-      builder.CreateCall(incRefcountFunc, {value});
+      // Insert a call to alaska_inc_refcount_slot before the store
+      builder.CreateCall(incRefcountFunc, {value, storeInst->getPointerOperand()});
     }
 
     if (!copiesToInstrument.empty()) {
@@ -237,13 +238,13 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
   // takes the destination's grid). Both walk the 8-byte-aligned words of [dst, dst +
   // bytes), those dec-on-free sees:
   //   void __alaska_inc_copied_handles(void *dst, void *src, size_t bytes)
-  //     incs the source word that will land on each (alaska_inc_refcount);
+  //     incs the source word that will land on each (alaska_inc_refcount_slot);
   //   void __alaska_dec_handles_in_range(void *dst, void *dst_again, size_t bytes)
-  //     decs each (alaska_dec_refcount).
-  // Both ignore what is not a live handle. A source misaligned against the
-  // destination puts its handles off the grid, where dec-on-free does not see them
-  // either. They hold no store and no copy, so the barrier passes, which visit them,
-  // add nothing to them.
+  //     decs each (alaska_dec_refcount_slot).
+  // Both ignore what is not a live handle, and a destination on the thread's stack. A
+  // source misaligned against the destination puts its handles off the grid, where
+  // dec-on-free does not see them either. They hold no store and no copy, so the
+  // barrier passes, which visit them, add nothing to them.
   Function *getGridScan(bool inc) {
     const char *name = inc ? "__alaska_inc_copied_handles" : "__alaska_dec_handles_in_range";
     if (auto *f = M->getFunction(name)) return f;
@@ -253,8 +254,8 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     auto voidTy = Type::getVoidTy(ctx);
     auto *f = Function::Create(FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false),
                                GlobalValue::InternalLinkage, name, M);
-    auto barrier = M->getOrInsertFunction(inc ? "alaska_inc_refcount" : "alaska_dec_refcount",
-                                          FunctionType::get(voidTy, {ptrTy}, false));
+    auto barrier = M->getOrInsertFunction(inc ? "alaska_inc_refcount_slot" : "alaska_dec_refcount_slot",
+                                          FunctionType::get(voidTy, {ptrTy, ptrTy}, false));
     auto *entry = BasicBlock::Create(ctx, "entry", f);
     auto *loop = BasicBlock::Create(ctx, "loop", f);
     auto *exit = BasicBlock::Create(ctx, "exit", f);
@@ -264,12 +265,13 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     Value *last = b.CreateAnd(b.CreateAdd(dst, f->getArg(2)), b.getInt64(~7ULL));
     // The source word landing on `first`: src + (first - dst).
     Value *base = b.CreateGEP(b.getInt8Ty(), f->getArg(1), b.CreateSub(first, dst));
+    Value *dstBase = b.CreateGEP(b.getInt8Ty(), f->getArg(0), b.CreateSub(first, dst));
     b.CreateCondBr(b.CreateICmpULT(first, last), loop, exit);
     b.SetInsertPoint(loop);
     auto *i = b.CreatePHI(i64Ty, 2);
     i->addIncoming(b.getInt64(0), entry);
     Value *slot = b.CreateGEP(ptrTy, base, i);
-    b.CreateCall(barrier, {b.CreateAlignedLoad(ptrTy, slot, Align(1))});
+    b.CreateCall(barrier, {b.CreateAlignedLoad(ptrTy, slot, Align(1)), b.CreateGEP(ptrTy, dstBase, i)});
     Value *next = b.CreateAdd(i, b.getInt64(1));
     i->addIncoming(next, loop);
     Value *at = b.CreateAdd(first, b.CreateShl(next, 3));
