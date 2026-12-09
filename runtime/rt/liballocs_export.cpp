@@ -104,6 +104,15 @@ extern "C" ALASKA_EXPORT unsigned long alaska_object_requested_size(void *backin
   return (unsigned long)rt->heap.huge_allocator.requested_size_of(backing);
 }
 
+// Whether this thread is running alaska's barrier, with the world stopped.
+// libalaska's liballocs allocator must not call liballocs then: a stopped thread
+// may hold liballocs' lock. (A thread the barrier does not stop may.)
+extern "C" int alaska_stopped_the_world(void) {
+  auto *rt = alaska::Runtime::get_ptr();
+  return rt != nullptr && __atomic_load_n(&rt->in_barrier, __ATOMIC_RELAXED) &&
+         pthread_equal(rt->barrier_owner, pthread_self());
+}
+
 // For a raw BACKING pointer that lands in an *allocated* Alaska heap page,
 // report the extent [base, base+size) of the containing page and return 1;
 // return 0 otherwise. liballocs uses this to lazily claim that page as a

@@ -12,3 +12,263 @@
  * liballocs symbol is referenced weakly, so with liballocs not loaded none of this
  * runs. Nothing here may call liballocs while the barrier has the world stopped.
  */
+
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <unistd.h>
+#include <liballocs.h>
+#include <pageindex.h>
+#include <malloc-meta.h>
+#include <alaska/liballocs_allocator.h>
+
+#pragma weak __liballocs_global_init
+#pragma weak __liballocs_new_bigalloc
+#pragma weak __liballocs_delete_bigalloc_at
+#pragma weak __lookup_bigalloc_from_root
+#pragma weak __liballocs_find_allocsite_entry_at
+#pragma weak __liballocs_allocsite_id
+#pragma weak __liballocs_alaska_lifetime_free
+#pragma weak __mmap_allocator
+#pragma weak __liballocs_err_unindexed_heap_object
+#pragma weak __liballocs_err_unrecognised_alloc_site
+
+/* rt/liballocs_export.cpp */
+extern void *alaska_object_base(void *backing);
+extern unsigned long alaska_object_size(void *backing);
+extern unsigned long alaska_object_requested_size(void *backing);
+extern int alaska_stopped_the_world(void);
+
+/* As Heap.hpp. The heap is one bigalloc; liballocs' are at most BIGGEST_SANE_BIGALLOC
+ * (the configure step checks this too). */
+#ifndef HEAP_SIZE_SHIFT_FACTOR
+#define HEAP_SIZE_SHIFT_FACTOR 33
+#endif
+_Static_assert(HEAP_SIZE_SHIFT_FACTOR <= 39 && (1ull << HEAP_SIZE_SHIFT_FACTOR) <= BIGGEST_SANE_BIGALLOC,
+	"alaska's heap must fit in one liballocs bigalloc: HEAP_SIZE_SHIFT_FACTOR at most 39");
+_Static_assert(ALASKA_LIBALLOCS_INSERT_RESERVE >= sizeof (struct insert),
+	"each object's trailer holds a struct insert");
+
+/* liballocs is loaded and initialised: set once, by alaska_liballocs_init. */
+static _Bool live;
+
+/* Anything here that can call liballocs (registration, a site cache miss) must not
+ * run in the barrier, which has the world stopped: a stopped thread may hold liballocs'
+ * lock. write(2), not stdio, for the same reason. */
+static void not_stopped(void)
+{
+	static const char msg[] = "alaska: libalaska's liballocs allocator was called from the "
+		"barrier, with the world stopped, where it may deadlock on a lock a stopped thread holds\n";
+	if (!alaska_stopped_the_world()) return;
+	(void)!write(STDERR_FILENO, msg, sizeof msg - 1);
+	abort();
+}
+
+void alaska_liballocs_init(void)
+{
+	if (live) return;
+	if (!&__liballocs_global_init) return;
+	/* With libalaska a DT_NEEDED of the program our constructor runs before liballocs'
+	 * own; its init is safe to call early, and only once. */
+	if (!__liballocs_is_initialized) __liballocs_global_init();
+	/* Not with liballocs_dummyweaks.so alone, which never initialises. */
+	if (!&__liballocs_is_initialized || !__liballocs_is_initialized) return;
+	live = 1;
+}
+
+/* A mapping of ours as a bigalloc of alaska's, which alaska's allocator also
+ * suballocates, under the mmap allocator's bigalloc for it: liballocs indexes our
+ * mappings like anyone's, and may have merged this one with its neighbours, so that
+ * bigalloc can be bigger. The bigalloc is published before we can set its suballocator
+ * (new_bigalloc takes none): a query in between finds no object, and none can come
+ * before we hand out the mapping's objects anyway. */
+static void register_mapping(void *start, unsigned long size)
+{
+	not_stopped();
+	struct big_allocation *parent = __lookup_bigalloc_from_root(start, &__mmap_allocator, NULL);
+	if (!parent || (char *) parent->end < (char *) start + size)
+	{
+		static const char msg[] = "alaska: liballocs has no mapping covering a mapping of ours "
+			"(it did not see the mmap): queries on its objects will find nothing\n";
+		(void)!write(STDERR_FILENO, msg, sizeof msg - 1);
+		return;
+	}
+	struct big_allocation *b = __liballocs_new_bigalloc(start, size, NULL, NULL, parent,
+		&__alaska_heap_allocator);
+	if (!b)
+	{
+		static const char msg[] = "alaska: liballocs refused a bigalloc for a mapping of ours; "
+			"queries on its objects will find nothing\n";
+		(void)!write(STDERR_FILENO, msg, sizeof msg - 1);
+		return;
+	}
+	b->suballocator = &__alaska_heap_allocator;
+}
+
+/* Before we unmap it: liballocs then drops the mapping, which must not hold ours. */
+static void unregister_mapping(void *start)
+{
+	if (!live) return;
+	not_stopped();
+	struct big_allocation *b = __lookup_bigalloc_from_root(start, &__alaska_heap_allocator, NULL);
+	if (b && b->begin == start)
+		__liballocs_delete_bigalloc_at(start, &__alaska_heap_allocator);
+}
+
+void alaska_liballocs_register_heap(void *start, unsigned long size)
+{
+	if (live) register_mapping(start, size);
+}
+
+void alaska_liballocs_unregister_heap(void *start)
+{
+	unregister_mapping(start);
+}
+
+void alaska_liballocs_register_huge(void *base, unsigned long mapping_size)
+{
+	if (live) register_mapping(base, mapping_size);
+}
+
+void alaska_liballocs_unregister_huge(void *base)
+{
+	unregister_mapping(base);
+}
+
+/* Allocation site -> uniqtype, so only a site's first allocation asks liballocs (which
+ * takes its lock). Open addressing; an entry is claimed by moving its site from NULL to
+ * BUSY and published by a release store of the site after the rest. A site may be
+ * entered twice by racing misses, which is harmless. */
+#define SITE_CACHE_SIZE 4096
+#define SITE_BUSY ((const void *) 1)
+struct site_entry
+{
+	const void *site;
+	struct uniqtype *t;     /* NULL: liballocs knows no type for the site */
+	allocsite_id_t id;      /* -1: none */
+};
+static struct site_entry site_cache[SITE_CACHE_SIZE];
+
+static unsigned site_hash(const void *site)
+{
+	uintptr_t x = (uintptr_t) site;
+	x ^= x >> 17;
+	x *= 0x9E3779B97F4A7C15ull;
+	return (unsigned) (x >> 52) & (SITE_CACHE_SIZE - 1);
+}
+
+static void site_resolve(const void *site, struct site_entry *out)
+{
+	unsigned h = site_hash(site);
+	for (unsigned i = 0; i < SITE_CACHE_SIZE; ++i)
+	{
+		struct site_entry *e = &site_cache[(h + i) & (SITE_CACHE_SIZE - 1)];
+		const void *s = __atomic_load_n(&e->site, __ATOMIC_ACQUIRE);
+		if (s == site) { *out = *e; return; }
+		if (!s) break;
+	}
+
+	not_stopped();
+	struct allocsite_entry *found = __liballocs_find_allocsite_entry_at(site);
+	*out = (struct site_entry) {
+		.site = site,
+		.t = found ? found->uniqtype : NULL,
+		.id = found ? __liballocs_allocsite_id(site) : (allocsite_id_t) -1
+	};
+	for (unsigned i = 0; i < SITE_CACHE_SIZE; ++i)
+	{
+		struct site_entry *e = &site_cache[(h + i) & (SITE_CACHE_SIZE - 1)];
+		const void *s = NULL;
+		if (__atomic_compare_exchange_n(&e->site, &s, SITE_BUSY, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+		{
+			e->t = out->t;
+			e->id = out->id;
+			__atomic_store_n(&e->site, site, __ATOMIC_RELEASE);
+			return;
+		}
+		if (s == site) return;
+	}
+	static int said;
+	if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+	{
+		static const char msg[] = "alaska: liballocs allocation-site cache full (4096 sites): "
+			"allocations from other sites ask liballocs, under its lock, every time. "
+			"Fix: raise SITE_CACHE_SIZE in rt/liballocs_allocator.c\n";
+		(void)!write(STDERR_FILENO, msg, sizeof msg - 1);
+	}
+}
+
+static struct insert *trailer(void *base)
+{
+	return insert_for_chunk(base, alaska_object_size);
+}
+
+void alaska_liballocs_type_object(void *backing_base, int is_realloc)
+{
+	/* Nowhere to put a trailer (not ours, or a malloc-backed huge object): skip it, as
+	 * liballocs' lifetime hooks do. */
+	if (!live || !backing_base || alaska_object_size(backing_base) < sizeof (struct insert)) return;
+	not_stopped();
+	const void *site = __current_allocsite;
+	struct insert *ins = trailer(backing_base);
+	/* liballocs set the lifetime policies (__liballocs_notify_alaska_alloc); keep them. */
+	unsigned char policies = ins->common.lifetime_policies;
+	if (site)
+	{
+		struct site_entry e;
+		site_resolve(site, &e);
+		if (!e.t && is_realloc) return;
+		*ins = (struct insert) { .with_type = {
+			.always_1 = 1,
+			.alloc_site_id = e.id,
+			.uniqtype_shifted = UNIQTYPE_SHIFT_FOR_INSERT(e.t),
+			.lifetime_policies = policies
+		} };
+	}
+	else if (!is_realloc)
+		*ins = (struct insert) { .initial = { .lifetime_policies = policies } };
+}
+
+/* Called by liballocs, maybe with the world stopped (stackscan's queries): takes no
+ * lock a stopped thread could hold. */
+static liballocs_err_t get_info(void *obj, struct big_allocation *maybe_bigalloc,
+	struct uniqtype **out_type, void **out_base,
+	unsigned long *out_size, const void **out_site)
+{
+	void *base = alaska_object_base(obj);
+	if (!base) return &__liballocs_err_unindexed_heap_object;
+	if (out_base) *out_base = base;
+	if (out_size) *out_size = alaska_object_requested_size(base);
+	if (out_site) *out_site = NULL;
+	if (out_type)
+	{
+		struct insert *ins = trailer(base);
+		*out_type = ins->with_type.always_1
+			? UNIQTYPE_UNSHIFT_FROM_INSERT(ins->with_type.uniqtype_shifted) : NULL;
+		if (!*out_type) return &__liballocs_err_unrecognised_alloc_site;
+	}
+	return NULL;
+}
+
+/* liballocs finds an object's trailer through this, alaska through alaska_object_size:
+ * they must agree. NOTE: inside dlopen, before liballocs is told of the load, liballocs
+ * does not yet know this allocator, so it treats our objects as having no lifetime
+ * insert. */
+static unsigned long get_size(void *obj)
+{
+	return alaska_object_size(obj);
+}
+
+static void lifetime_free(struct allocated_chunk *start)
+{
+	if (&__liballocs_alaska_lifetime_free) __liballocs_alaska_lifetime_free(start);
+}
+
+__attribute__((visibility("default"))) struct allocator __alaska_heap_allocator = {
+	.name = "alaska",
+	.min_alignment = 16,
+	/* Compaction moves objects: nothing about one stays true to cache. */
+	.is_cacheable = 0,
+	.get_info = get_info,
+	.get_size = get_size,
+	.free = lifetime_free
+};

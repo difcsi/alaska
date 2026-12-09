@@ -10,6 +10,11 @@
 // while barriers run, and then writes through the address or looks the handle up by it. The object
 // sits above freed slots, so compaction would move it. It must stay put through the notification,
 // and the allocated ones move once it is over, so the test cannot pass with compaction off.
+//
+// With ALASKA_ENABLE_LIBALLOCS libalaska types its objects itself, and liballocs hears only of new
+// objects: halloc's, and the new one of an hrealloc that crosses between huge and sized. A
+// handle-to-handle hrealloc and hfree tell it nothing, so those checks are skipped, and an hrealloc
+// from a huge object to a sized one is checked instead.
 #include <alaska.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -31,6 +36,7 @@ int main(void) {
 #define FREE_SIZE 600
 #define REALLOC_FROM 100
 #define REALLOC_TO 2000
+#define HUGE_FROM 100000  // above alaska's huge-object threshold (0xFFFF)
 #define PARK_MS 1500
 #define MOVE_DEADLINE_MS 10000
 #define MASK 0x5a5a5a5a5a5a5a5aUL
@@ -141,12 +147,27 @@ __attribute__((noinline)) static int in_place(int i) {
 int main(void) {
   int ok = 1;
 
+#if ALASKA_ENABLE_LIBALLOCS
+  // Before the halloc check: after it, the new object lands where compaction never moves it.
+  printf("[notify_hold] hrealloc (handle to handle): skipped, it tells liballocs nothing with "
+         "ALASKA_ENABLE_LIBALLOCS\n");
+  uintptr_t b = (uintptr_t)malloc(HUGE_FROM) ^ MASK;
+  fill(REALLOC_TO);
+  scrub();
+  armed = 1;
+  b = grow(b);
+  ok &= check("hrealloc (huge to sized)", 1, (void *)(b ^ MASK));
+
+  printf("[notify_hold] hfree: skipped, it tells liballocs nothing with ALASKA_ENABLE_LIBALLOCS\n");
+#endif
+
   fill(ALLOC_SIZE);
   armed = 1;
   void *a = malloc(ALLOC_SIZE);
   ok &= check("halloc", 0, a);
   a = NULL;
 
+#if !ALASKA_ENABLE_LIBALLOCS
   uintptr_t b = (uintptr_t)malloc(REALLOC_FROM) ^ MASK;
   fill(REALLOC_TO);
   scrub();
@@ -171,6 +192,7 @@ int main(void) {
   } else {
     printf("[notify_hold] hfree: in place through the notification\n");
   }
+#endif
   if (!ok) return 1;
 
   // Let go of both: each must move now, or compaction was never going to move it.
