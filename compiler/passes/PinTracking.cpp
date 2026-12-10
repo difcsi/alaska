@@ -305,6 +305,8 @@ PreservedAnalyses PinTrackingPass::run(Module &M, ModuleAnalysisManager &AM) {
           auto result = b.CreateGCResult(token, call->getType());
           result->setAttributes(AttributeList::get(result->getContext(), AttributeList::ReturnIndex,
               invoke->getAttributes().getRetAttrs()));
+          // Keep-raw's tag, for the refcount barriers (alaska::mayBeKeptRaw).
+          if (auto *md = call->getMetadata("alaska.keepraw")) result->setMetadata("alaska.keepraw", md);
 
           call->replaceAllUsesWith(result);
         }
@@ -325,6 +327,7 @@ PreservedAnalyses PinTrackingPass::run(Module &M, ModuleAnalysisManager &AM) {
 
           result->setAttributes(AttributeList::get(result->getContext(), AttributeList::ReturnIndex,
               call->getAttributes().getRetAttrs()));
+          if (auto *md = call->getMetadata("alaska.keepraw")) result->setMetadata("alaska.keepraw", md);
           call->replaceAllUsesWith(result);
         }
       } else {

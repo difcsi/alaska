@@ -170,7 +170,11 @@ static bool decOverwritesFreshNull(StoreInst *S, const DataLayout &DL,
         APInt o(bits, 0);
         Value *b = baseAndConstOffset(st->getPointerOperand(), DL, o);
         if (b != alloc) return false;  // unknown / possibly-aliasing target.
-        if (o == off) return false;    // writes OUR slot before S.
+        // Writes any byte of OUR slot before S (S may be wider than a word)?
+        int64_t lo = o.getSExtValue(), slo = off.getSExtValue();
+        int64_t hi = lo + DL.getTypeStoreSize(st->getValueOperand()->getType()).getFixedValue();
+        int64_t shi = slo + DL.getTypeStoreSize(S->getValueOperand()->getType()).getFixedValue();
+        if (lo < shi && slo < hi) return false;
         continue;                      // different field: harmless.
       }
       // ret / phi / select / ptrtoint / icmp / etc.: only disqualifies if it can
@@ -201,12 +205,29 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
                      llvm::LoopInfo &LI)
       : M(M), DL(DL), DT(DT), LI(LI) {}
 
+  // Masked vector stores with the full barrier: the overwritten lanes are loaded and
+  // their words dec'd.
+  std::vector<std::pair<Instruction *, alaska::MaskedStore>> maskedToInstrument;
+
+  void visitCallInst(llvm::CallInst &I) {
+    auto m = alaska::maskedStore(&I);
+    if (!m || m->kind != alaska::StoreBarrier::Full) return;
+    auto *underlying = underlyingThroughTranslate(m->ptr);
+    if (isa<AllocaInst>(underlying)) return;
+    if (auto *arg = dyn_cast<Argument>(underlying))
+      if (arg->hasStructRetAttr()) return;
+    if (alaska::mayBeKeptRaw(m->ptr)) return;
+    maskedToInstrument.push_back({&I, *m});
+  }
+
   void visitStoreInst(llvm::StoreInst &I) {
     auto valueOperand = I.getValueOperand();
     auto pointerOperand = I.getPointerOperand();
 
-    // Check if we're storing a pointer type (potential handle)
-    if (!valueOperand->getType()->isPointerTy()) {
+    // Check if we're overwriting a potential handle: only a store with the full barrier
+    // decrements (see alaska::storeBarrier, the rule RefcountInc applies to the same
+    // store). The old value is of the same type, decremented word for word.
+    if (alaska::storeBarrier(&I, valueOperand->getType()) != alaska::StoreBarrier::Full) {
       return;
     }
 
@@ -237,6 +258,10 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
     if (isa<AllocaInst>(underlying)) {
       return;
     }
+    // A region keep-raw left on libc takes no handles (see alaska::mayBeKeptRaw).
+    if (alaska::mayBeKeptRaw(pointerOperand)) {
+      return;
+    }
     // An sret return slot is a caller-stack temporary the callee only sees as a
     // hidden pointer argument, so getUnderlyingObject can't reach an alloca. It is
     // likewise uninitialized on entry -- a constructor building the return value
@@ -265,7 +290,7 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
   }
 
   void instrument() {
-    if (toInstrument.empty()) return;
+    if (toInstrument.empty() && maskedToInstrument.empty()) return;
 
     // Get or insert the runtime function: void alaska_dec_refcount(void *handle)
     auto &ctx = M->getContext();
@@ -274,14 +299,25 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
     auto decRefcountType = FunctionType::get(voidTy, {ptrTy}, false);
     auto decRefcountFunc = M->getOrInsertFunction("alaska_dec_refcount", decRefcountType);
 
+    for (auto &[inst, m] : maskedToInstrument) {
+      IRBuilder<> builder(inst);
+      SmallVector<Value *, 8> words;
+      alaska::handleWords(builder, alaska::maskedStoreOld(builder, m), words);
+      for (auto *w : words) builder.CreateCall(decRefcountFunc, {w});
+    }
+
     for (auto [storeInst, pointer] : toInstrument) {
       IRBuilder<> builder(storeInst);
 
       // Load the old value from the pointer
-      auto oldValue = builder.CreateLoad(storeInst->getValueOperand()->getType(), pointer, "old_handle");
+      // (At the store's alignment: a vector's ABI alignment can be more than the slot's.)
+      auto oldValue = builder.CreateAlignedLoad(storeInst->getValueOperand()->getType(), pointer,
+                                                storeInst->getAlign(), "old_handle");
 
-      // Insert a call to alaska_dec_refcount before the store
-      builder.CreateCall(decRefcountFunc, {oldValue});
+      // Insert a call to alaska_dec_refcount before the store, one per word
+      SmallVector<Value *, 4> words;
+      alaska::handleWords(builder, oldValue, words);
+      for (auto *w : words) builder.CreateCall(decRefcountFunc, {w});
     }
   }
 };
