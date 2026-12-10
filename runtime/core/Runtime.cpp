@@ -21,6 +21,11 @@
 #include <stdlib.h>
 #include <alaska/utils.h>
 
+extern "C" {
+__attribute__((tls_model("initial-exec"))) __thread uintptr_t alaska_stack_bottom = 0;
+__attribute__((tls_model("initial-exec"))) __thread uintptr_t alaska_stack_top = 0;
+}
+
 namespace alaska {
   // The default instance of a barrier manager.
   static BarrierManager global_nop_barrier_manager;

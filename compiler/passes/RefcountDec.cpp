@@ -267,12 +267,13 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
   void instrument() {
     if (toInstrument.empty()) return;
 
-    // Get or insert the runtime function: void alaska_dec_refcount(void *handle)
+    // Get or insert the runtime function: void alaska_dec_refcount_slot(void *handle, void *slot).
+    // It skips a slot on the thread's stack (an out-parameter's), which the checks above can't see.
     auto &ctx = M->getContext();
     auto voidTy = Type::getVoidTy(ctx);
     auto ptrTy = PointerType::getUnqual(ctx);
-    auto decRefcountType = FunctionType::get(voidTy, {ptrTy}, false);
-    auto decRefcountFunc = M->getOrInsertFunction("alaska_dec_refcount", decRefcountType);
+    auto decRefcountType = FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
+    auto decRefcountFunc = M->getOrInsertFunction("alaska_dec_refcount_slot", decRefcountType);
 
     for (auto [storeInst, pointer] : toInstrument) {
       IRBuilder<> builder(storeInst);
@@ -280,8 +281,8 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
       // Load the old value from the pointer
       auto oldValue = builder.CreateLoad(storeInst->getValueOperand()->getType(), pointer, "old_handle");
 
-      // Insert a call to alaska_dec_refcount before the store
-      builder.CreateCall(decRefcountFunc, {oldValue});
+      // Insert a call to alaska_dec_refcount_slot before the store
+      builder.CreateCall(decRefcountFunc, {oldValue, pointer});
     }
   }
 };
