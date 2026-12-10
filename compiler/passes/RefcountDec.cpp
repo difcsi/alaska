@@ -244,7 +244,8 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
     // *initializing* store with no prior handle. Reading that uninitialized slot is
     // the same uninitialized-garbage fault as above (observed in GAP `tc`), so skip
     // it too. As with stack allocas, such a return slot is really a stack temporary
-    // in the caller and is not refcount-tracked.
+    // in the caller and is not refcount-tracked. (When it is heap memory, an object
+    // under construction, the caller counts it after the call: see RefcountInc.)
     if (auto *arg = dyn_cast<Argument>(underlying)) {
       if (arg->hasStructRetAttr()) {
         return;

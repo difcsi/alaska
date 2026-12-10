@@ -30,6 +30,11 @@ inline std::optional<CopyCallArgs> copyCallArgs(llvm::StringRef n) {
   return std::nullopt;
 }
 
+// String attribute PinTracking leaves on a statepoint argument that was the call's
+// sret slot (a statepoint cannot carry sret): the slot's size in bytes. RefcountInc
+// counts the handles the callee left in a heap slot (see recordSret).
+static constexpr const char *kSretBytesAttr = "alaska.sret";
+
 // Metadata kind attached by RefcountInc to a store whose INCREMENT barrier it elided
 // as a redundant self-copy (Tier 2). RefcountDec elides the matching DECREMENT barrier
 // iff this tag is present. RefcountInc is the sole decider/writer; RefcountDec only
