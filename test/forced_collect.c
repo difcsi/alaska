@@ -4,7 +4,7 @@
 // it finds nothing. And it reclaims in the same barrier, so what only the caller's own stack
 // holds at refcount 0 must stay.
 //
-// a <-> b and h -> a, the edges written as integers and counted by hand (see
+// a <-> b and h -> a, the edges written as integers, which the store barriers count (see
 // refcount_collect_cycle.c), h held from a global. Once a barrier has applied those counts, h
 // lets go of a and the call follows at once.
 
@@ -43,11 +43,8 @@ __attribute__((noinline)) static void build(void) {
     exit(1);
   }
   at(a)[0] = (uintptr_t)b;
-  alaska_inc_refcount(b);
   at(b)[0] = (uintptr_t)a;
-  alaska_inc_refcount(a);
   at(h)[0] = (uintptr_t)a;
-  alaska_inc_refcount(a);
   g_h = (uintptr_t)h;
 }
 
@@ -55,7 +52,8 @@ __attribute__((noinline)) static unsigned long count_of_a(void) {
   return alaska_get_refcount((void *)at((void *)g_h)[0]);
 }
 
-// h lets go of a: down to 1, a is a candidate (once applied, in a deferred build).
+// h lets go of a: down to 1, a is a candidate (once applied, in a deferred build). The `= 0`
+// store is tagged long, so it takes no decrement: that is by hand.
 __attribute__((noinline)) static void drop(void) {
   void *a = (void *)at((void *)g_h)[0];
   at((void *)g_h)[0] = 0;

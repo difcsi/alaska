@@ -20,6 +20,7 @@ export LD_LIBRARY_PATH=$PFX/lib:$LD_LIBRARY_PATH:/lib64:/lib
 
 OUTFILE="a.out"
 KEEP="false"
+RELAXED_ALIASING="false"
 BASELINE="false"
 PLAIN="false"
 COLLECT_CLANG_ARGS=() INPUTS=() OPT_ARGS=()
@@ -189,8 +190,30 @@ do
 				shift
 				;;
 
+			# Count integer stores that can hold a handle whatever their !tbaa says
+			# (a program that keeps handles in uintptr_t or long). Read by the
+			# refcount passes.
+			--refcount-int-stores)
+				export ALASKA_REFCOUNT_INT_STORES=1
+				shift
+				;;
+
 			-O*)
 				OPT="$1"
+				shift
+				;;
+
+			# -fno-strict-aliasing would stop clang emitting !tbaa, which the refcount
+			# barriers read to tell a pointer-sized integer store from a handle copy.
+			# Keep the tags and turn type-based alias analysis off in opt and llc
+			# instead. The functions get an attribute, so the link of an object built
+			# with -c knows too.
+			-fno-strict-aliasing)
+				RELAXED_ALIASING="true"
+				shift
+				;;
+			-fstrict-aliasing)
+				RELAXED_ALIASING="false"
 				shift
 				;;
 
@@ -285,6 +308,9 @@ done
 [ "$PLAIN" == "true" ] && phase="plain"
 # Only for the bitcode the pipeline below transforms.
 BC_FLAGS=(-Xclang -disable-O0-optnone -fno-slp-vectorize -fno-discard-value-names)
+if [ "$RELAXED_ALIASING" == "true" ]; then
+	BC_FLAGS+=(-Xclang -default-function-attr -Xclang alaska-relaxed-aliasing)
+fi
 COLLECT_CLANG_ARGS+=(-gdwarf-4)
 # COLLECT_CLANG_ARGS+=("$OPT ")
 
@@ -306,6 +332,7 @@ done < <(alaska-config --cflags --ldflags)
 if [ "$phase" = "plain" ]; then
 	# Plain clang with alaska's cflags (no ldflags / no bitcode pipeline): -E
 	# (cilly/allocscc ask for it), -S, -M, -MM, -fsyntax-only.
+	[ "$RELAXED_ALIASING" == "true" ] && COLLECT_CLANG_ARGS+=(-fno-strict-aliasing)
 	$CLANG -Wno-unused-command-line-argument "-I${PFX}/include" "${COLLECT_CLANG_ARGS[@]}" $(alaska-config --cflags)
 	exit $?
 elif [ "$phase" = "reloc" ]; then
@@ -343,8 +370,16 @@ else
 	done
 
 
+	# Any of the program built with -fno-strict-aliasing (here or by an alaska -c)?
+	# Then nothing may use its !tbaa to optimise.
+	TBAA_FLAGS=()
+	if [ "$RELAXED_ALIASING" == "true" ] || "${LLVMDIS_BIN}" "${TMPFILE}" -o - | grep -q '"alaska-relaxed-aliasing"'; then
+		TBAA_FLAGS=(-enable-tbaa=false)
+		OPT_ARGS+=(--no-tbaa)
+	fi
+
   alaska-type-infer "${TMPFILE}"
-	"${OPT_BIN}" $OPT "${TMPFILE}" -o "${TMPFILE}"
+	"${OPT_BIN}" $OPT "${TBAA_FLAGS[@]}" "${TMPFILE}" -o "${TMPFILE}"
 
 	if [ "$BASELINE" == "true" ]; then
 
@@ -353,18 +388,18 @@ else
 		BASETMPFILE="${OUTFILE}.base.bc"
 		"$PFX/bin/alaska-transform" --baseline "${BASETMPFILE}" "${OPT_ARGS[@]}"
 
-    llc -O3 "${LLC_FLAGS[@]}" "${BASETMPFILE}" --relocation-model=pic --filetype=obj -o "${BASETMPFILE}.o"
+    llc -O3 "${LLC_FLAGS[@]}" "${TBAA_FLAGS[@]}" "${BASETMPFILE}" --relocation-model=pic --filetype=obj -o "${BASETMPFILE}.o"
 	$CLANG -gdwarf-4 "${BASETMPFILE}.o" -o "$OUTFILE.base" "${LINK_FLAGS[@]}" -ldl "${ALASKA_CFG_FLAGS[@]}" ${LDFLAGS}
 	rm -f "$OUTFILE.base_input" "${BASETMPFILE}" "${BASETMPFILE}.o" "${OUTFILE}.base.ll"
 	fi
 
 	[ "$KEEP" == "true" ] && "${LLVMDIS_BIN}" "${TMPFILE}" -o "${OUTFILE}.in.ll"
 	"$PFX/bin/alaska-transform" "${TMPFILE}" "${OPT_ARGS[@]}"
-	"${OPT_BIN}" --load-pass-plugin="${PFX}/lib/Alaska.so" --passes=alaska-lower "${TMPFILE}" -o "${TMPFILE}"
+	"${OPT_BIN}" --load-pass-plugin="${PFX}/lib/Alaska.so" --passes=alaska-lower "${TBAA_FLAGS[@]}" "${TMPFILE}" -o "${TMPFILE}"
 	[ "$KEEP" == "true" ] && "${LLVMDIS_BIN}" "${TMPFILE}" -o "${OUTFILE}.out.ll"
 
 	# Compile the bitcode to object code
-	"${LLC_BIN}" -O3 "${LLC_FLAGS[@]}" "${TMPFILE}" --relocation-model=pic --filetype=obj -o "${TMPFILE}.o"
+	"${LLC_BIN}" -O3 "${LLC_FLAGS[@]}" "${TBAA_FLAGS[@]}" "${TMPFILE}" --relocation-model=pic --filetype=obj -o "${TMPFILE}.o"
 	$CLANG -gdwarf-4 "${TMPFILE}.o" -o "$OUTFILE" "${LINK_FLAGS[@]}" -ldl "${ALASKA_CFG_FLAGS[@]}" ${LDFLAGS}
 	# alaska-transform leaves a disassembly of its output (${OUTFILE}.ll) beside it.
 	rm -f "${TMPFILE}" "${TMPFILE}.o" "${OUTFILE}.ll"
