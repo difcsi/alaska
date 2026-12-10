@@ -2,9 +2,9 @@
 // be: the barrier pins what the stacks hold. Once that slot is gone the cycle is garbage, though
 // no count changed to make a member a candidate again. It must still be collected.
 //
-// a <-> b is built as in refcount_collect_cycle.c (edges written as integers and counted by
-// hand, then a decrement to a non-zero count buffers each member). A frame keeps a's handle in a
-// stack slot while the background collector drains the candidates, then returns.
+// a <-> b is built as in refcount_collect_cycle.c (edges written as integers, which the store
+// barriers count, then a decrement to a non-zero count buffers each member). A frame keeps a's
+// handle in a stack slot while the background collector drains the candidates, then returns.
 
 #include <alaska.h>
 #include <stdint.h>
@@ -39,8 +39,6 @@ __attribute__((noinline)) static void *build_garbage_cycle(void) {
   volatile uintptr_t *bb = (volatile uintptr_t *)alaska_translate(b);
   ba[0] = (uintptr_t)b;
   bb[0] = (uintptr_t)a;
-  alaska_inc_refcount(b);
-  alaska_inc_refcount(a);
   alaska_inc_refcount(a); alaska_dec_refcount(a);
   alaska_inc_refcount(b); alaska_dec_refcount(b);
   return a;
