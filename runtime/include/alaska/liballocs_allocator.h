@@ -51,6 +51,17 @@ void alaska_typed_free_typed(void) __attribute__((weak));
 void alaska_typed_free_untyped(void) __attribute__((weak));
 // Warns, once, that an object holds handles past its type (typed_layout.h's warn_past_type).
 void alaska_typed_past_type(void) __attribute__((weak));
+// The typed free's other leaks by design, each warned of once, naming its cause and fix; with
+// liballocs not loaded, the one warning that says so. Callers call it only when a live handle
+// leaks. write(2), no lock: callable with the world stopped.
+enum {
+  ALASKA_TYPED_LEAK_COPY_UNTYPED,   /* a copy over an object without a type */
+  ALASKA_TYPED_LEAK_COPY_UNOWNED,   /* a copy over memory not in alaska's heap: a global, ... */
+  ALASKA_TYPED_LEAK_COPY_LOCALITY,  /* a copy into an object in a locality page */
+  ALASKA_TYPED_LEAK_COLLECT_UNTYPED, /* the cycle collector at an object without a type */
+  ALASKA_TYPED_LEAKS
+};
+void alaska_typed_leak(int what) __attribute__((weak));
 
 #ifdef __cplusplus
 }

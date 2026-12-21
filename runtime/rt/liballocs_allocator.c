@@ -310,9 +310,10 @@ struct site_layout
 } __attribute__((aligned(64)));
 static struct site_layout site_table[SITE_TABLE_SIZE];
 
+/* A load first: the free path calls it each time, and must not write the line. */
 static void warn_once(int *said, const char *msg, unsigned long len)
 {
-	if (!__atomic_exchange_n(said, 1, __ATOMIC_RELAXED))
+	if (!__atomic_load_n(said, __ATOMIC_RELAXED) && !__atomic_exchange_n(said, 1, __ATOMIC_RELAXED))
 		(void)!write(STDERR_FILENO, msg, len);
 }
 #define WARN_ONCE(msg) do { static int said; warn_once(&said, msg, sizeof msg - 1); } while (0)
@@ -565,21 +566,58 @@ void alaska_typed_free_typed(void)
 	if (stats) __atomic_fetch_add(&n_typed, 1, __ATOMIC_RELAXED);
 }
 
-void alaska_typed_free_untyped(void)
+/* Every leak's, with liballocs not loaded: one line for all. */
+static void warn_not_live(void)
 {
 	static int said;
-	static const char untyped[] = "alaska: typed free: objects freed without a type leak what they "
-		"point to. Fix: build them with allocscc, their sizes written with a sizeof (it cannot tell the "
-		"type of a malloc(len)); if they were, liballocs found no metadata for their sites (check "
-		"META_BASE), or an earlier 'alaska: typed free:' line names the cause, or a thread "
-		"freed one while its site's first allocation was still laying out the type\n";
 	static const char not_live[] = "alaska: typed free: liballocs is not loaded, so no object has "
-		"a type and every free leaks what the object points to. Fix: run under the liballocs "
-		"preload, LD_PRELOAD=<liballocs>/lib/liballocs_preload.so\n";
+		"a type and every free, copy over an object and cycle leaks what the objects point to. Fix: "
+		"run under the liballocs preload, LD_PRELOAD=<liballocs>/lib/liballocs_preload.so\n";
+	warn_once(&said, not_live, sizeof not_live - 1);
+}
+
+#define UNTYPED_FIX "Fix: build them with allocscc, their sizes written with a sizeof (it cannot tell " \
+	"the type of a malloc(len)); if they were, liballocs found no metadata for their sites (check " \
+	"META_BASE), or an earlier 'alaska: typed free:' line names the cause"
+
+void alaska_typed_free_untyped(void)
+{
 	if (stats) __atomic_fetch_add(&n_untyped, 1, __ATOMIC_RELAXED);
-	if (__atomic_load_n(&said, __ATOMIC_RELAXED) || __atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) return;
-	if (live) (void)!write(STDERR_FILENO, untyped, sizeof untyped - 1);
-	else (void)!write(STDERR_FILENO, not_live, sizeof not_live - 1);
+	if (!live)
+	{
+		warn_not_live();
+		return;
+	}
+	WARN_ONCE("alaska: typed free: objects freed without a type leak what they point to. "
+		UNTYPED_FIX ", or a thread freed one while its site's first allocation was still laying out "
+		"the type\n");
+}
+
+void alaska_typed_leak(int what)
+{
+	static int said[ALASKA_TYPED_LEAKS];
+	static const char *const msg[ALASKA_TYPED_LEAKS] = {
+		[ALASKA_TYPED_LEAK_COPY_UNTYPED] = "alaska: typed free: copies over objects without a type "
+			"leak the handles they overwrite. " UNTYPED_FIX "\n",
+		[ALASKA_TYPED_LEAK_COPY_UNOWNED] = "alaska: typed free: copies over handles held outside "
+			"alaska's heap (globals, other allocators' memory) leak the handles they overwrite: the "
+			"typed free has no type for that memory. Fix: keep the handles such copies overwrite in "
+			"heap objects built with allocscc\n",
+		[ALASKA_TYPED_LEAK_COPY_LOCALITY] = "alaska: typed free: copies into objects moved to a "
+			"locality page (localize_structure, the hotness feed) leak the handles they overwrite: "
+			"the typed free cannot find such an object from an address in it. Fix: do not localize "
+			"objects that hold handles under the typed free\n",
+		[ALASKA_TYPED_LEAK_COLLECT_UNTYPED] = "alaska: typed free: the cycle collector follows no "
+			"handle out of an object without a type, so cycles through such objects are never "
+			"collected (they leak). " UNTYPED_FIX "\n",
+	};
+	if (!live)
+	{
+		warn_not_live();
+		return;
+	}
+	if (what < 0 || what >= ALASKA_TYPED_LEAKS) return;
+	warn_once(&said[what], msg[what], strlen(msg[what]));
 }
 
 void alaska_typed_past_type(void)
