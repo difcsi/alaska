@@ -12,6 +12,7 @@
 #pragma once
 
 #include <stdlib.h>
+#include <stdint.h>
 #include <alaska/list_head.h>
 #include <ck/lock.h>
 
@@ -55,7 +56,8 @@ namespace alaska {
     // already indexed by liballocs' own malloc allocator -- there is no HugeHeader
     // to resolve interior pointers against).
 
-    // Start of the huge object containing `interior`, or null if not ours.
+    // Start of the huge object containing `interior`, or null if not ours. An address outside
+    // every mapping this allocator has made (a global, the sized heap) is refused without the lock.
     void* object_base(void* interior);
     // Size liballocs should use for `interior`'s object: the caller's requested
     // size PLUS the trailing-insert reserve, so liballocs' insert_for_chunk lands
@@ -77,6 +79,9 @@ namespace alaska {
     // thread cache locked, and the barrier's frees take it too.
     ck::mutex m_lock;
     struct list_head allocations = LIST_HEAD_INIT(allocations);
+    // [m_lo, m_hi) holds every mapping made so far: widened under m_lock at each, never
+    // narrowed, read without it.
+    uintptr_t m_lo = UINTPTR_MAX, m_hi = 0;
 
 
 

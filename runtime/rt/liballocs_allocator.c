@@ -174,6 +174,11 @@ void alaska_liballocs_init(void)
 	live = 1;
 }
 
+int alaska_liballocs_live(void)
+{
+	return live;
+}
+
 /* A mapping of ours as a bigalloc of alaska's, which alaska's allocator also
  * suballocates, under the mmap allocator's bigalloc for it: liballocs indexes our
  * mappings like anyone's, and may have merged this one with its neighbours, so that
@@ -589,7 +594,12 @@ int alaska_typed_look_up_pending(void)
 const struct alaska_type_layout *alaska_typed_layout_of(void *backing_base)
 {
 	if (!live || !backing_base) return NULL;
-	struct insert *t = trailer_of_sized(backing_base, alaska_object_size_of_base(backing_base)), ins;
+	return alaska_typed_layout_of_sized(backing_base, alaska_object_size_of_base(backing_base));
+}
+
+const struct alaska_type_layout *alaska_typed_layout_of_sized(void *backing_base, unsigned long size)
+{
+	struct insert *t = trailer_of_sized(backing_base, size), ins;
 	if (!t || !look_up(t, &ins)) return NULL;
 	if (!ins.with_type.uniqtype_shifted) return NULL;
 	/* -1: unknown; the field holds no id past the table. */
