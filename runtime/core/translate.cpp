@@ -197,9 +197,15 @@ static ALASKA_INLINE alaska::Mapping *barrier_live_mapping(void *ptr) {
   return m;
 }
 
-extern "C" void alaska_inc_refcount(void *ptr) {
-  auto *m = barrier_live_mapping(ptr);  // null / non-handle / garbage -> nullptr
-  if (m == nullptr) return;
+// Is the slot a store barrier writes on this thread's stack? The passes skip the slots they
+// can prove are stack, but not a caller's local reached through an out-parameter. A stack slot
+// is a root for the stack scan, not a counted reference, and an uninitialised one holds a stale
+// word -- often a handle that is still live, which the decrement would drop to 0 and free.
+static ALASKA_INLINE bool barrier_slot_on_stack(void *slot) {
+  return (uintptr_t)slot - alaska_stack_bottom < alaska_stack_top - alaska_stack_bottom;
+}
+
+static ALASKA_INLINE void barrier_inc(alaska::Mapping *m, void *ptr) {
 #if ALASKA_ENABLE_DEFER_RC
   alaska_defer_inc(m);
   return;
@@ -210,6 +216,19 @@ extern "C" void alaska_inc_refcount(void *ptr) {
 #else
   m->inc_refcount();
 #endif
+}
+
+extern "C" void alaska_inc_refcount(void *ptr) {
+  auto *m = barrier_live_mapping(ptr);  // null / non-handle / garbage -> nullptr
+  if (m == nullptr) return;
+  barrier_inc(m, ptr);
+}
+
+// The store barrier: `ptr` is being stored to `slot`.
+extern "C" void alaska_inc_refcount_slot(void *ptr, void *slot) {
+  auto *m = barrier_live_mapping(ptr);
+  if (m == nullptr || barrier_slot_on_stack(slot)) return;
+  barrier_inc(m, ptr);
 }
 
 // The reference-count DECREMENT barrier (compiler-inserted on pointer overwrites:
@@ -224,9 +243,7 @@ extern "C" void alaska_inc_refcount(void *ptr) {
 extern "C" void alaska_dec_refcount_slow(void *ptr, int new_count);
 #endif
 
-extern "C" void alaska_dec_refcount(void *ptr) {
-  auto *m = barrier_live_mapping(ptr);  // null / non-handle / garbage -> nullptr
-  if (m == nullptr) return;
+static ALASKA_INLINE void barrier_dec(alaska::Mapping *m, void *ptr) {
 #if ALASKA_ENABLE_DEFER_RC
   alaska_defer_dec(m);
 #else
@@ -235,5 +252,18 @@ extern "C" void alaska_dec_refcount(void *ptr) {
   alaska_dec_refcount_slow(ptr, (int)new_count);
 #endif
 #endif
+}
+
+extern "C" void alaska_dec_refcount(void *ptr) {
+  auto *m = barrier_live_mapping(ptr);  // null / non-handle / garbage -> nullptr
+  if (m == nullptr) return;
+  barrier_dec(m, ptr);
+}
+
+// The store barrier: `ptr`, the old value at `slot`, is being overwritten.
+extern "C" void alaska_dec_refcount_slot(void *ptr, void *slot) {
+  auto *m = barrier_live_mapping(ptr);
+  if (m == nullptr || barrier_slot_on_stack(slot)) return;
+  barrier_dec(m, ptr);
 }
 #endif

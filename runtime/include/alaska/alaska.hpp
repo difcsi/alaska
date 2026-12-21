@@ -61,6 +61,11 @@ void *alaska_translate_escape(void *ptr);
 void *alaska_translate(void *ptr);
 void alaska_release(void *ptr);
 void *alaska_ensure_present(alaska::Mapping *m);
+
+// This thread's stack, [alaska_stack_bottom, alaska_stack_top), recorded when it joins the
+// barrier (rt/barrier.cpp); 0 until then. The refcount barriers count no slot in it.
+extern __attribute__((tls_model("initial-exec"))) __thread uintptr_t alaska_stack_bottom;
+extern __attribute__((tls_model("initial-exec"))) __thread uintptr_t alaska_stack_top;
 }
 
 namespace alaska {

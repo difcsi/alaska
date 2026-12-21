@@ -954,6 +954,8 @@ static void record_stack_top(void) {
   if (pthread_attr_getstack(&attr, &addr, &size) == 0 && addr) {
     alaska::thread_tracking::my_state.stack_bottom = addr;
     alaska::thread_tracking::my_state.stack_top = (char*) addr + size;
+    alaska_stack_bottom = (uintptr_t)addr;
+    alaska_stack_top = (uintptr_t)addr + size;
   }
   pthread_attr_destroy(&attr);
 }
