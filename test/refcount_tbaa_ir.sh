@@ -3,7 +3,8 @@
 #
 # Which refcount barriers each store into the heap takes, by the name of the function in
 # <source.ll> that holds it: each full_* function must inc the new value and dec the old
-# one before its store, each inc_* function must only inc, each elide_* function (a word
+# one before its store (an atomic one, *_atomic*, must inc before and dec after the
+# exchange it becomes), each inc_* function must only inc, each elide_* function (a word
 # that fails the handle prefilter), each plain_* function (an integer store the store
 # design does not count) and each none_* function must have no barrier. Under
 # ALASKA_REFCOUNT_INT_STORES (--refcount-int-stores) inc_* and plain_* must do both, and
@@ -31,14 +32,18 @@ INT="${ALASKA_REFCOUNT_INT_STORES:-}"
 [ "$INT" = 0 ] && INT=
 BAD=0
 for F in $(grep -o '^define void @[a-z_0-9]*' "$SRC" | sed 's/.*@//'); do
-  # The events in F, in order: I(nc), D(ec), S(tore of %v).
+  # The events in F, in order: I(nc), D(ec), S(tore of %v, or the exchange of %v an
+  # atomic store becomes).
   SEQ="$(awk -v f="$F" '$0 ~ "^define .*@" f "\\(" { on = 1 } on && /^}/ { exit }
     on && /@alaska_inc_refcount(_slot)?\(/ { printf "I" }
     on && /@alaska_dec_refcount(_slot)?\(/ { printf "D" }
-    on && /^ *store .* %v, ptr/ { printf "S" }' "${OUT%.bc}.ll")"
+    on && /^ *store .* %v, ptr/ { printf "S" }
+    on && /= atomicrmw .*xchg ptr .*, .* %v / { printf "S" }' "${OUT%.bc}.ll")"
   case "$F" in
+    full_*atomic*) WANT='^I+SD+$' ;;
     full_*) WANT='^I+D+S$' ;;
     inc_*) WANT='^I+S$'; [ -n "$INT" ] && WANT='^I+D+S$' ;;
+    plain_*atomic*) WANT='^S$'; [ -n "$INT" ] && WANT='^I+SD+$' ;;
     plain_*) WANT='^S$'; [ -n "$INT" ] && WANT='^I+D+S$' ;;
     elide_*) WANT='^S$'; [ -n "$INT" ] && WANT='^D+S$' ;;
     none_*) WANT='^S$' ;;
