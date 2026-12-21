@@ -1,0 +1,52 @@
+// Handle copies the vectorisers turn into vector stores must be counted. The
+// driver's pre-transform opt -O3 runs the loop vectoriser (a pointer-copy loop's
+// body becomes `store <4 x ptr>`), and the SLP vectoriser (two adjacent pointer
+// fields copied together become `store <2 x ptr>`). See refcount_copy.h for the
+// checks.
+
+#define TEST "refcount_vector_copy"
+#include "refcount_copy.h"
+
+#if !ALASKA_ENABLE_REFCOUNT
+
+int main(void) {
+  printf("[" TEST "] ALASKA_ENABLE_REFCOUNT is off; skipping.\n");
+  return 0;
+}
+
+#else
+
+__attribute__((noinline)) static void copy_loop(void **dst, void **src, long n) {
+  for (long i = 0; i < n; i++) dst[i] = src[i];
+}
+
+__attribute__((noinline)) static void copy_reverse(void **dst, void **src, long n) {
+  for (long i = 0; i < n; i++) dst[n - 1 - i] = src[n - 1 - i];
+}
+
+struct pair {
+  void *a, *b;
+};
+
+// Not static: argument promotion would split it into scalar stores.
+__attribute__((noinline)) void pair_copy(struct pair *d, struct pair *s) {
+  d->a = s->a;
+  d->b = s->b;
+}
+
+static void copy_pairs(void **dst, void **src, long n) {
+  for (long i = 0; i + 1 < n; i += 2) pair_copy((struct pair *)&dst[i], (struct pair *)&src[i]);
+}
+
+static void **src, **dst;
+
+int main(void) {
+  src = (void **)halloc(N * sizeof(void *));
+  dst = (void **)halloc(N * sizeof(void *));
+  run_form("pointer loop", copy_loop, src, dst);
+  run_form("reverse loop", copy_reverse, src, dst);
+  run_form("pair copy", copy_pairs, src, dst);
+  return finish();
+}
+
+#endif  // ALASKA_ENABLE_REFCOUNT
