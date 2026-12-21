@@ -1,8 +1,8 @@
 // Handle copies the vectorisers turn into vector stores must be counted. The
 // driver's pre-transform opt -O3 runs the loop vectoriser (a pointer-copy loop's
 // body becomes `store <4 x ptr>`), and the SLP vectoriser (two adjacent pointer
-// fields copied together become `store <2 x ptr>`). See refcount_copy.h for the
-// checks.
+// fields copied together become `store <2 x ptr>`). A conditional copy loop becomes
+// a masked store on AVX2 hosts. See refcount_copy.h for the checks.
 
 #define TEST "refcount_vector_copy"
 #include "refcount_copy.h"
@@ -38,6 +38,18 @@ static void copy_pairs(void **dst, void **src, long n) {
   for (long i = 0; i + 1 < n; i += 2) pair_copy((struct pair *)&dst[i], (struct pair *)&src[i]);
 }
 
+// A conditional copy: with AVX2 (alaska-config passes -march=native) the loop
+// vectoriser makes it a masked store, llvm.masked.store <4 x ptr>.
+__attribute__((noinline)) static void cond_loop(void **restrict dst, void **restrict src,
+    int *restrict cond, long n) {
+  for (long i = 0; i < n; i++)
+    if (cond[i]) dst[i] = src[i];
+}
+
+static int *cond;
+
+static void copy_cond(void **dst, void **src, long n) { cond_loop(dst, src, cond, n); }
+
 static void **src, **dst;
 
 int main(void) {
@@ -46,6 +58,9 @@ int main(void) {
   run_form("pointer loop", copy_loop, src, dst);
   run_form("reverse loop", copy_reverse, src, dst);
   run_form("pair copy", copy_pairs, src, dst);
+  cond = (int *)halloc(N * sizeof(int));
+  for (int i = 0; i < N; i++) cond[i] = 1;
+  run_form("conditional loop", copy_cond, src, dst);
   return finish();
 }
 
