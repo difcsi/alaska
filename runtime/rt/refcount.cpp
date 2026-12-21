@@ -291,6 +291,7 @@ void alaska_dec_children_from(void *ptr, size_t from) {
   // for (not the slot's, nor its trailer); an untyped object's none (it leaks its children).
   // A huge object's lookup only now, get_size having found it alaska's and live. Each still
   // passes the live-handle check.
+  unsigned long long t0 = alaska_typed_timing() ? alaska_typed_now() : 0;
   alaska::Hold hold(ptr);  // while liballocs is asked for the type
   const alaska_type_layout *l = &alaska_typed_layout_of ? alaska_typed_layout_of(words) : nullptr;
   if (l == nullptr) {
@@ -306,6 +307,7 @@ void alaska_dec_children_from(void *ptr, size_t from) {
       if (i >= from && held(i)) alaska_dec_refcount(words[i]);
     });
   }
+  if (t0) alaska_typed_time(ALASKA_TYPED_TIME_FREE, alaska_typed_now() - t0);
 #else
   // Only decrement words that are validated live handles -- a raw word that merely
   // has the handle bit set is NOT safe to hand to dec_refcount (see above).
@@ -335,6 +337,8 @@ static void copy_leaks(int what, void **from, void **to) {
     }
 }
 
+static void typed_dec_handles_in_range(void *dst, size_t bytes);
+
 // The typed free's decrement for a byte copy into raw `dst` (RefcountInc calls it in place of
 // the module's __alaska_dec_handles_in_range, after its inc of the source): the destination's
 // old words on the 8-byte grid of [dst, dst + bytes) that its object's type marks, over the
@@ -345,8 +349,15 @@ static void copy_leaks(int what, void **from, void **to) {
 // copy into an object may ask liballocs for its type. The caller keeps the destination's handle live past the copy, so
 // the object does not move under the walk. Only an address inside the span of the huge objects'
 // mappings takes the huge allocator's lock, to find its object. The module calls it only when a
-// destination word passes the handle prefilter.
+// destination word passes the handle prefilter; ALASKA_TYPED_FREE_STATS=1 times it.
 void alaska_typed_dec_handles_in_range(void *dst, size_t bytes) {
+  if (!alaska_typed_timing()) return typed_dec_handles_in_range(dst, bytes);
+  unsigned long long t0 = alaska_typed_now();
+  typed_dec_handles_in_range(dst, bytes);
+  alaska_typed_time(ALASKA_TYPED_TIME_COPY, alaska_typed_now() - t0);
+}
+
+static void typed_dec_handles_in_range(void *dst, size_t bytes) {
   uintptr_t d = (uintptr_t)dst;
   if (d - alaska_stack_bottom < alaska_stack_top - alaska_stack_bottom) return;
   uintptr_t first = (d + 7) & ~7ULL, last = (d + bytes) & ~7ULL;

@@ -111,15 +111,41 @@ static void no_ref(const void *target, const void **from) { (void) target; (void
 #endif
 
 #if ALASKA_REFCOUNT_FREE_TYPED
-/* ALASKA_TYPED_FREE_STATS=1: the frees of each kind, on stderr at exit. Read once, at init. */
-static int stats;
+#include <time.h>
+/* ALASKA_TYPED_FREE_STATS=1: the frees of each kind and the time of each path, on stderr at
+ * exit. Read once, at init. */
+int alaska_typed_stats;
 static unsigned long n_typed, n_untyped;
+static unsigned long long ticks[ALASKA_TYPED_TIMES];
+/* The clock at init, ticks and ns, to give ticks in ms. */
+static unsigned long long start_ticks, start_ns;
+
+static unsigned long long now_ns(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1000000000ull + t.tv_nsec;
+}
+
+void alaska_typed_time(int what, unsigned long long t)
+{
+	if (what >= 0 && what < ALASKA_TYPED_TIMES) __atomic_fetch_add(&ticks[what], t, __ATOMIC_RELAXED);
+}
 
 static void print_stats(void)
 {
-	char buf[96];
+	char buf[256];
 	int n = snprintf(buf, sizeof buf, "alaska: typed free: %lu typed, %lu untyped frees\n",
 		__atomic_load_n(&n_typed, __ATOMIC_RELAXED), __atomic_load_n(&n_untyped, __ATOMIC_RELAXED));
+	if (n > 0 && n < (int) sizeof buf) (void)!write(STDERR_FILENO, buf, n);
+	unsigned long long dt = alaska_typed_now() - start_ticks, dns = now_ns() - start_ns;
+	double ms = dt ? (double) dns / dt / 1e6 : 0;
+	n = snprintf(buf, sizeof buf, "alaska: typed free: time in ms: free walks %.3f, record scans %.3f, "
+		"copy decrements %.3f, gc barriers %.3f, of %.3f since start\n",
+		__atomic_load_n(&ticks[ALASKA_TYPED_TIME_FREE], __ATOMIC_RELAXED) * ms,
+		__atomic_load_n(&ticks[ALASKA_TYPED_TIME_RECORD], __ATOMIC_RELAXED) * ms,
+		__atomic_load_n(&ticks[ALASKA_TYPED_TIME_COPY], __ATOMIC_RELAXED) * ms,
+		__atomic_load_n(&ticks[ALASKA_TYPED_TIME_BARRIER], __ATOMIC_RELAXED) * ms, dns / 1e6);
 	if (n > 0 && n < (int) sizeof buf) (void)!write(STDERR_FILENO, buf, n);
 }
 
@@ -130,7 +156,9 @@ static void stats_init(void)
 	done = 1;
 	const char *e = getenv("ALASKA_TYPED_FREE_STATS");
 	if (!e || strcmp(e, "1") != 0) return;
-	stats = 1;
+	start_ticks = alaska_typed_now();
+	start_ns = now_ns();
+	alaska_typed_stats = 1;
 	atexit(print_stats);
 }
 #endif
@@ -613,7 +641,7 @@ const struct alaska_type_layout *alaska_typed_layout_of_sized(void *backing_base
 
 void alaska_typed_free_typed(void)
 {
-	if (stats) __atomic_fetch_add(&n_typed, 1, __ATOMIC_RELAXED);
+	if (alaska_typed_stats) __atomic_fetch_add(&n_typed, 1, __ATOMIC_RELAXED);
 }
 
 /* Every leak's, with liballocs not loaded: one line for all. */
@@ -632,7 +660,7 @@ static void warn_not_live(void)
 
 void alaska_typed_free_untyped(void)
 {
-	if (stats) __atomic_fetch_add(&n_untyped, 1, __ATOMIC_RELAXED);
+	if (alaska_typed_stats) __atomic_fetch_add(&n_untyped, 1, __ATOMIC_RELAXED);
 	if (!live)
 	{
 		warn_not_live();
