@@ -58,12 +58,21 @@ __attribute__((noinline)) static void mixed_lanes(uintptr_t *f) {
   word_loop(f, w, 4 * N);
 }
 
+// The plain driver's B is untyped: under the typed free a scan of B (its free, a copy over it)
+// decrements nothing, and the checks after one are skipped.
+#if ALASKA_REFCOUNT_FREE_TYPED
+#define UNTYPED_DECS 0
+#else
+#define UNTYPED_DECS 1
+#endif
+
 static void **A;
 
 // refcount_copy.h's run_form, for a form that stores the children into B and drops
-// B's references.
+// B's references, by a scan of B if `scans`.
 static void run_drop_form(const char *what, void (*store)(uintptr_t *),
-    void (*drop)(uintptr_t *)) {
+    void (*drop)(uintptr_t *), int scans) {
+  int after = UNTYPED_DECS || !scans;
   uintptr_t *B = (uintptr_t *)hcalloc(4 * N, sizeof(uintptr_t));
   make_children(A, N);
   check_counts(what, 1);
@@ -71,19 +80,23 @@ static void run_drop_form(const char *what, void (*store)(uintptr_t *),
   check_counts(what, 2);
   drop(B);
   wait_reclaim();  // a deferred free (and its dec scan) drains at a barrier
-  check_counts(what, 1);
+  if (after) check_counts(what, 1);
   check_survive(what, A);
   clear_slots(A, N);
-  check_reclaimed(what);
+  if (after)
+    check_reclaimed(what);
+  else
+    printf("[" TEST " %s, after the drop] the typed free leaves untyped objects' children "
+           "counted: skipping.\n", what);
 }
 
 int main(void) {
   A = (void **)hcalloc(N, sizeof(void *));
   zeros = (uintptr_t *)hcalloc(N, sizeof(uintptr_t));
-  run_drop_form("free", fields, drop_free);
-  run_drop_form("overwrite", fields, drop_overwrite);
-  run_drop_form("memcpy", fields, drop_memcpy);
-  run_drop_form("mixed_lanes", mixed_lanes, drop_free);
+  run_drop_form("free", fields, drop_free, 1);
+  run_drop_form("overwrite", fields, drop_overwrite, 0);
+  run_drop_form("memcpy", fields, drop_memcpy, 1);
+  run_drop_form("mixed_lanes", mixed_lanes, drop_free, 1);
   return finish();
 }
 

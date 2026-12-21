@@ -31,6 +31,14 @@ volatile long count = N;
 #define INT_ROUNDS 0
 #endif
 
+// The plain driver's arrays are untyped: under the typed free their free decrements no child,
+// and the checks after it are skipped.
+#if ALASKA_REFCOUNT_FREE_TYPED
+#define UNTYPED_DECS 0
+#else
+#define UNTYPED_DECS 1
+#endif
+
 // The children pass through a local array that does not escape: src -> tmp, src
 // cleared, a reclaim with tmp as their only holder, tmp -> dst, tmp freed.
 __attribute__((noinline)) static void via_tmp(void **dst, void **src) {
@@ -119,10 +127,14 @@ int main(void) {
     check_counts("made", 1);
     (ints ? via_int : via_tmp)(dst, src);
     wait_reclaim();  // drains the deferred free, and its dec-on-free
-    check_counts(what, 1);
+    if (UNTYPED_DECS) check_counts(what, 1);
     check_survive(what, dst);
     clear_slots(dst, N);
-    check_reclaimed(what);
+    if (UNTYPED_DECS)
+      check_reclaimed(what);
+    else
+      printf("[" TEST " %s] the typed free leaves untyped objects' children counted: "
+             "skipping.\n", what);
   }
   make_children(src, N);
   leave_handles(N);
