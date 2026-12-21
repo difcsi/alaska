@@ -62,6 +62,9 @@ namespace alaska {
     // on the reserved tail (at base + requested_size) rather than on user data --
     // exactly like the sized heap reports its slot size. 0 if not ours.
     size_t backing_size_of(void* interior);
+    // The same for a huge object's base its caller holds (the free's), from its header: no
+    // lock, no walk. 0 when malloc-backed (no header).
+    size_t backing_size_of_base(void* base);
     // The size asked for, of `interior`'s object; 0 if not ours.
     size_t requested_size_of(void* interior);
     // fork(): held across it, so the child finds the list whole.

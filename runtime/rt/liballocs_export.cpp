@@ -93,6 +93,17 @@ extern "C" ALASKA_EXPORT unsigned long alaska_object_size(void *backing) {
   return (unsigned long)rt->heap.huge_allocator.backing_size_of(backing);
 }
 
+// alaska_object_size of an object's BASE its caller holds (the free's): no lock, so a
+// huge object, not in the page table, must be one (its header gives its size).
+extern "C" unsigned long alaska_object_size_of_base(void *base) {
+  if (!alaska::is_initialized()) return 0;
+  auto *rt = alaska::Runtime::get_ptr();
+  if (rt == nullptr) return 0;
+  alaska::HeapPage *page = rt->heap.pt.get_unaligned(base);
+  if (page != nullptr) return (unsigned long)page->size_of(base);
+  return (unsigned long)rt->heap.huge_allocator.backing_size_of_base(base);
+}
+
 // The size the caller asked for, for the object containing a raw BACKING pointer:
 // alaska_object_size less the insert reserve and the alignment padding (both kept in
 // the page's metadata, so it survives moves), or the huge object's exact size; 0 if

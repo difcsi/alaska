@@ -19,15 +19,25 @@
  * Built only with ALASKA_ENABLE_LIBALLOCS, against liballocs' headers. Every
  * liballocs symbol is referenced weakly, so with liballocs not loaded none of this
  * runs. Nothing here may call liballocs while the barrier has the world stopped.
+ *
+ * With ALASKA_REFCOUNT_FREE_TYPED it also keeps each typed allocation site's layout, by
+ * liballocs' site id, which the free finds from an object's trailer.
  */
 
 #define _GNU_SOURCE
+#include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #include <liballocs.h>
 #include <pageindex.h>
 #include <malloc-meta.h>
 #include <alaska/liballocs_allocator.h>
+#if ALASKA_REFCOUNT_FREE_TYPED
+#include <alaska/typed_layout.h>
+#endif
 
 #pragma weak __liballocs_global_init
 #pragma weak __liballocs_new_bigalloc
@@ -47,6 +57,7 @@
 /* rt/liballocs_export.cpp */
 extern void *alaska_object_base(void *backing);
 extern unsigned long alaska_object_size(void *backing);
+extern unsigned long alaska_object_size_of_base(void *base);
 extern unsigned long alaska_object_requested_size(void *backing);
 extern int alaska_stopped_the_world(void);
 extern void *alaska_handle_for(void *backing);
@@ -98,8 +109,36 @@ static void not_stopped(void)
 static void no_ref(const void *target, const void **from) { (void) target; (void) from; }
 #endif
 
+#if ALASKA_REFCOUNT_FREE_TYPED
+/* ALASKA_TYPED_FREE_STATS=1: the frees of each kind, on stderr at exit. Read once, at init. */
+static int stats;
+static unsigned long n_typed, n_untyped;
+
+static void print_stats(void)
+{
+	char buf[96];
+	int n = snprintf(buf, sizeof buf, "alaska: typed free: %lu typed, %lu untyped frees\n",
+		__atomic_load_n(&n_typed, __ATOMIC_RELAXED), __atomic_load_n(&n_untyped, __ATOMIC_RELAXED));
+	if (n > 0 && n < (int) sizeof buf) (void)!write(STDERR_FILENO, buf, n);
+}
+
+static void stats_init(void)
+{
+	static _Bool done;
+	if (done) return;
+	done = 1;
+	const char *e = getenv("ALASKA_TYPED_FREE_STATS");
+	if (!e || strcmp(e, "1") != 0) return;
+	stats = 1;
+	atexit(print_stats);
+}
+#endif
+
 void alaska_liballocs_init(void)
 {
+#if ALASKA_REFCOUNT_FREE_TYPED
+	stats_init();
+#endif
 	if (live) return;
 	if (!&__liballocs_global_init) return;
 	/* With libalaska a DT_NEEDED of the program our constructor runs before liballocs'
@@ -245,6 +284,63 @@ struct site_entry
 };
 static struct site_entry site_cache[SITE_CACHE_SIZE];
 
+#if ALASKA_REFCOUNT_FREE_TYPED
+/* The typed free's layout of each typed site, by liballocs' site id, which an object's trailer
+ * holds (15 bits signed: 0 to 16383). An entry is claimed by moving its type from NULL to the
+ * site's, built in place (its maps may point into it) by the claimer alone, then published by
+ * a release store of `published` and never written again. A reader that acquires `published`
+ * sees all of it; an entry not published reads as untyped, so no one waits on a builder. A
+ * type the builder cannot read is never published. One line an entry. */
+#define SITE_TABLE_SIZE 16384
+_Static_assert(SITE_TABLE_SIZE == 1 << 14, "one entry per id a trailer's alloc_site_id holds");
+struct site_layout
+{
+	struct alaska_type_layout layout;
+	const struct uniqtype *t;
+	int published;
+} __attribute__((aligned(64)));
+static struct site_layout site_table[SITE_TABLE_SIZE];
+
+static void warn_once(int *said, const char *msg, unsigned long len)
+{
+	if (!__atomic_exchange_n(said, 1, __ATOMIC_RELAXED))
+		(void)!write(STDERR_FILENO, msg, len);
+}
+#define WARN_ONCE(msg) do { static int said; warn_once(&said, msg, sizeof msg - 1); } while (0)
+
+/* From a site cache miss, outside the barrier: the build may allocate. */
+static void site_layout_build(const struct uniqtype *t, allocsite_id_t id)
+{
+	if (id >= SITE_TABLE_SIZE)
+	{
+		WARN_ONCE("alaska: typed free: allocation site without a usable id (liballocs numbered "
+			"it past the 16383 an object's trailer holds); its objects leak what they point to. "
+			"Fix: compile fewer of the program's files with allocscc, or widen alloc_site_id in "
+			"liballocs' struct insert\n");
+		return;
+	}
+	struct site_layout *s = &site_table[id];
+	const struct uniqtype *had = NULL;
+	if (!__atomic_compare_exchange_n(&s->t, &had, t, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+	{
+		/* Racing misses of this site claim it with the same type. Defensive: liballocs issues
+		 * ids in order and never reuses one (allocsites.c), so an id of two types is its bug. */
+		if (had != t)
+			WARN_ONCE("alaska: typed free: liballocs gave allocation sites of two types one id, "
+				"which it never should; the second site's objects leak what they point to. Fix: "
+				"report it as a liballocs bug\n");
+		return;
+	}
+	if (alaska_type_layout_build(t, &s->layout) == 0)
+		__atomic_store_n(&s->published, 1, __ATOMIC_RELEASE);
+	else
+		WARN_ONCE("alaska: typed free: an allocation site's type is one the typed free cannot "
+			"lay out (such as code, a cycle or nesting past 64, an element over 16 MiB, an unbounded "
+			"array not at the end of a struct); its objects leak what they point to. Fix: "
+			"allocate them as a plainer type, or teach rt/typed_layout.c to lay it out\n");
+}
+#endif
+
 static unsigned site_hash(const void *site)
 {
 	uintptr_t x = (uintptr_t) site;
@@ -350,6 +446,10 @@ static _Bool site_resolve(const void *site, unsigned since, struct site_entry *o
 		out->t = entry->uniqtype;
 		out->id = __liballocs_allocsite_id(site);
 	}
+#if ALASKA_REFCOUNT_FREE_TYPED
+	/* Before the cache entry: a site found there has had its layout built, or is having it. */
+	if (out->t) site_layout_build(out->t, out->id);
+#endif
 	if (told_of_unloads) site_cache_enter(out);
 found:
 	/* Its file may have gone while we looked, and what we found be another's. */
@@ -368,30 +468,38 @@ static _Bool has_trailer(void *base)
 	return base && alaska_object_size(base) >= sizeof (struct insert);
 }
 
-/* The type in a trailer, looked up now if it has not been. The object may move or be let go of
- * meanwhile: the exchange only ever replaces a site by what that site allocates. */
-static struct uniqtype *type_of(struct insert *ins)
+/* Look up the type of a trailer's object, if it has not been, and leave it there. Whether it is
+ * known now, and what the trailer has then. The object may move or be let go of meanwhile: the
+ * exchange only ever replaces a site by what that site allocates. */
+static _Bool look_up(struct insert *ins, struct insert *out)
 {
 	unsigned long *word = (unsigned long *) ins, old = __atomic_load_n(word, __ATOMIC_ACQUIRE);
 	while (1)
 	{
-		struct insert was;
-		__builtin_memcpy(&was, &old, sizeof was);
-		if (was.with_type.always_1) return UNIQTYPE_UNSHIFT_FROM_INSERT(was.with_type.uniqtype_shifted);
-		const void *site = (const void *)(uintptr_t) was.initial.alloc_site;
-		struct site_entry e;
-		if (!site || !site_resolve(site, was.initial.unused, &e)) return NULL;
+		__builtin_memcpy(out, &old, sizeof *out);
+		if (out->with_type.always_1) return 1;
+		const void *site = (const void *)(uintptr_t) out->initial.alloc_site;
+		struct site_entry e = { .id = (allocsite_id_t) -1 };
+		if (site && !site_resolve(site, out->initial.unused, &e)) return 0;
 		struct insert now = { .with_type = {
 			.always_1 = 1,
 			/* The trailer holds ids up to 16383; a bigger one is unknown, not another's. */
 			.alloc_site_id = e.id <= 16383 ? (short) e.id : -1,
 			.uniqtype_shifted = UNIQTYPE_SHIFT_FOR_INSERT(e.t),
-			.lifetime_policies = was.common.lifetime_policies
+			.lifetime_policies = out->common.lifetime_policies
 		} };
 		unsigned long new;
 		__builtin_memcpy(&new, &now, sizeof new);
-		if (__atomic_compare_exchange_n(word, &old, new, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return e.t;
+		if (!__atomic_compare_exchange_n(word, &old, new, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+		*out = now;
+		return 1;
 	}
+}
+
+static struct uniqtype *type_of(struct insert *ins)
+{
+	struct insert known;
+	return look_up(ins, &known) ? UNIQTYPE_UNSHIFT_FROM_INSERT(known.with_type.uniqtype_shifted) : NULL;
 }
 
 void alaska_liballocs_type_object(void *backing_base, int is_realloc)
@@ -406,6 +514,48 @@ void alaska_liballocs_type_object(void *backing_base, int is_realloc)
 	} };
 	if (__builtin_expect(eager(), 0)) (void) type_of(ins);
 }
+
+#if ALASKA_REFCOUNT_FREE_TYPED
+const struct alaska_type_layout *alaska_typed_layout_of(void *backing_base)
+{
+	if (!live || !backing_base) return NULL;
+	unsigned long size = alaska_object_size_of_base(backing_base);
+	/* No trailer (as alaska_liballocs_type_object). */
+	if (size < sizeof (struct insert)) return NULL;
+	struct insert ins;
+	if (!look_up(insert_for_chunk_and_caller_usable_size(backing_base,
+		caller_usable_size_for_chunk_and_usable_size(backing_base, size)), &ins)) return NULL;
+	if (!ins.with_type.uniqtype_shifted) return NULL;
+	/* -1: unknown; the field holds no id past the table. */
+	if (ins.with_type.alloc_site_id < 0) return NULL;
+	struct site_layout *s = &site_table[ins.with_type.alloc_site_id];
+	if (!__atomic_load_n(&s->published, __ATOMIC_ACQUIRE)) return NULL;
+	/* Defensive, as site_layout_build: an id of another type is not this type's layout. */
+	if (__atomic_load_n(&s->t, __ATOMIC_RELAXED) != UNIQTYPE_UNSHIFT_FROM_INSERT(ins.with_type.uniqtype_shifted)) return NULL;
+	return &s->layout;
+}
+
+void alaska_typed_free_typed(void)
+{
+	if (stats) __atomic_fetch_add(&n_typed, 1, __ATOMIC_RELAXED);
+}
+
+void alaska_typed_free_untyped(void)
+{
+	static int said;
+	static const char untyped[] = "alaska: typed free: objects freed without a type leak what they "
+		"point to. Fix: build them with allocscc; if they were, liballocs found no metadata for their "
+		"sites (check META_BASE), or an earlier 'alaska: typed free:' line names the cause, or a "
+		"thread freed one while its site's first allocation was still laying out the type\n";
+	static const char not_live[] = "alaska: typed free: liballocs is not loaded, so no object has "
+		"a type and every free leaks what the object points to. Fix: run under the liballocs "
+		"preload, LD_PRELOAD=<liballocs>/lib/liballocs_preload.so\n";
+	if (stats) __atomic_fetch_add(&n_untyped, 1, __ATOMIC_RELAXED);
+	if (__atomic_load_n(&said, __ATOMIC_RELAXED) || __atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) return;
+	if (live) (void)!write(STDERR_FILENO, untyped, sizeof untyped - 1);
+	else (void)!write(STDERR_FILENO, not_live, sizeof not_live - 1);
+}
+#endif
 
 /* Called by liballocs, maybe with the world stopped (stackscan's queries): then it takes no
  * lock, and a type not looked up yet may be missing. */

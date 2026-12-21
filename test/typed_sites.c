@@ -4,8 +4,17 @@
 // must not have the node's type but be __uninterpreted_byte, as a malloc(len) buffer is. An object
 // from a library allocscc never saw has no type. One PASS/FAIL line per form; exits non-zero on any FAIL.
 //
+// In a typed-free build (ALASKA_REFCOUNT_FREE_TYPED) libalaska also has each typed object's
+// layout, from its trailer: a node's and a huge array of nodes' (no handle) is the node's, a
+// byte buffer's marks nothing, the others have none (one whose type is too big to lay out is
+// warned of). Each object is then counted as the free
+// will (alaska_typed_free_typed/_untyped), which warns once of the untyped. A library's unload
+// takes nothing from the other sites. Run with
+// `no-preload` (liballocs not loaded): no object has a type, nor a layout.
+//
 // The same file builds the helper library (-DUNTYPED_LIB, the alaska driver alone).
 #include <alaska.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +41,7 @@ extern const char *__liballocs_uniqtype_name(const struct uniqtype *u);
 extern void *ts_untyped_alloc(size_t n);
 
 static int failed;
+static int no_preload;
 
 // The name of the type liballocs has for `h`'s object, NULL for none; liballocs types
 // malloc(sizeof (struct node)) as an array of them, __ARR_node.
@@ -44,6 +54,7 @@ static const char *type_of(void *h) {
 }
 
 static void check(const char *form, void *h, const char *want) {
+  if (no_preload) want = NULL;
   const char *got = type_of(h);
   int ok = want ? got && strcmp(got, want) == 0 : !got;
   printf("[typed-sites] %s %s", ok ? "PASS:" : "FAIL:", form);
@@ -51,6 +62,43 @@ static void check(const char *form, void *h, const char *want) {
   printf("\n");
   if (!ok) failed = 1;
 }
+
+#if ALASKA_REFCOUNT_FREE_TYPED
+// As runtime/include/alaska/typed_layout.h, which is not installed.
+struct alaska_type_layout {
+  uint32_t elem_bytes, tail_elem_bytes;
+  const uint64_t *elem_map, *tail_map;
+  uint64_t elem_inline, tail_inline;
+  uint8_t elem_has_pointers, tail_has_pointers;
+};
+extern const struct alaska_type_layout *alaska_typed_layout_of(void *backing_base);
+extern void alaska_typed_free_typed(void);
+extern void alaska_typed_free_untyped(void);
+
+// libalaska's layout of `h`'s object: elem bytes, word 0 of the map (all of it, and whether it
+// marks anything), no tail; elem 0 for none.
+static void check_layout(const char *form, void *h, uint32_t elem, uint64_t map) {
+  if (no_preload) elem = 0;
+  const struct alaska_type_layout *l = alaska_typed_layout_of(alaska_translate(h));
+  int ok = elem ? l && l->elem_bytes == elem && !l->tail_elem_bytes && l->elem_map && l->elem_map[0] == map &&
+                      l->elem_has_pointers == (map != 0)
+                : !l;
+  printf("[typed-sites] %s layout of %s", ok ? "PASS:" : "FAIL:", form);
+  if (!ok && l)
+    printf(": %u bytes, map %#llx, tail %u (want %u, %#llx)", l->elem_bytes,
+        l->elem_map ? (unsigned long long)l->elem_map[0] : 0ull, l->tail_elem_bytes, elem, (unsigned long long)map);
+  else if (!ok)
+    printf(": none (want %u bytes, map %#llx)", elem, (unsigned long long)map);
+  printf("\n");
+  if (!ok) failed = 1;
+  if (l) alaska_typed_free_typed();
+  else alaska_typed_free_untyped();
+}
+#else
+static void check_layout(const char *form, void *h, uint32_t elem, uint64_t map) {
+  (void)form, (void)h, (void)elem, (void)map;
+}
+#endif
 
 static void *(*volatile alloc_fn)(size_t) = malloc;
 
@@ -60,25 +108,74 @@ __attribute__((noinline)) static void sites(int argc) {
   // Bites only while this call's return address lands after obj's recorded site, in this function.
   void *ind = alloc_fn(len);
   char *buf = malloc(len);
+  // Huge (no handle): its trailer is past the mapping's object.
+  struct node *big = malloc(5000 * sizeof(struct node));
   check("typed site", obj, "node");
   check("site of a call through a pointer after a typed one", ind, "__uninterpreted_byte");
   check("byte buffer site", buf, "__uninterpreted_byte");
+  check("huge typed site", big, "node");
+  if (alaska_is_handle(big)) {
+    printf("[typed-sites] FAIL: the huge object has a handle\n");
+    failed = 1;
+  }
+  check_layout("typed site", obj, sizeof(struct node), 0x1);
+  check_layout("unrecorded site after a typed one", ind, 0, 0);
+  check_layout("byte buffer site", buf, 1, 0);
+  check_layout("huge typed site", big, sizeof(struct node), 0x1);
+  free(big);
   free(buf);
   free(ind);
   free(obj);
 }
 
-__attribute__((noinline)) static void untyped_lib(void) {
-  void *p = ts_untyped_alloc(sizeof(struct node));
-  check("site in a library allocscc never saw", p, NULL);
+// A type the typed free cannot lay out, an element over 16 MiB: untyped, and warned of.
+struct blob {
+  char b[17 << 20];
+};
+
+__attribute__((noinline)) static void unlaid(void) {
+  struct blob *p = malloc(sizeof(struct blob));
+  check("site of a type too big to lay out", p, "blob");
+  check_layout("site of a type too big to lay out", p, 0, 0);
   free(p);
 }
 
+__attribute__((noinline)) static void untyped_lib(void) {
+  void *p = ts_untyped_alloc(sizeof(struct node));
+  check("site in a library allocscc never saw", p, NULL);
+  check_layout("site in a library allocscc never saw", p, 0, 0);
+  free(p);
+}
+
+#if ALASKA_REFCOUNT_FREE_TYPED
+#include <dlfcn.h>
+// A library unloaded, then a site's first allocation. libutil.so.1, a glibc stub, is one the
+// program does not load.
+__attribute__((noinline)) static void unload(void) {
+  void *lib = dlopen("libutil.so.1", RTLD_NOW);
+  if (lib == NULL || dlclose(lib) != 0) {
+    printf("[typed-sites] FAIL: dlopen and dlclose libutil.so.1: %s\n", dlerror());
+    failed = 1;
+    return;
+  }
+  struct node *p = malloc(sizeof(struct node));
+  check_layout("site after an unload", p, sizeof(struct node), 0x1);
+  free(p);
+}
+#endif
+
 int main(int argc, char **argv) {
-  (void)argv;
   setvbuf(stdout, NULL, _IOLBF, 0);
+  no_preload = argc > 1 && strcmp(argv[1], "no-preload") == 0;
+#if !ALASKA_REFCOUNT_FREE_TYPED
+  printf("[typed-sites] ALASKA_REFCOUNT_FREE is not typed: skipping the layout checks.\n");
+#endif
   sites(argc);
+  unlaid();
   untyped_lib();
+#if ALASKA_REFCOUNT_FREE_TYPED
+  unload();
+#endif
   return failed;
 }
 

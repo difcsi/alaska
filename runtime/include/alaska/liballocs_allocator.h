@@ -37,6 +37,19 @@ int alaska_liballocs_let_go(void *backing_base, int referenced) __attribute__((w
 // already: the collector must leave it. Reads its trailer, so also with the world stopped.
 int alaska_liballocs_held(void *backing_base) __attribute__((weak));
 
+// The typed free (ALASKA_REFCOUNT_FREE=typed). The layout of an object's type, from its
+// trailer and its allocation site's entry; NULL if untyped (no type or no usable site id in
+// the trailer, the site's entry not yet published, liballocs not loaded, a malloc-backed huge
+// object). Of a live object's base, which the caller holds. The first time for an object, its
+// type is looked up, for which liballocs may be asked; not with the world stopped, when one
+// whose site was never looked up has none yet.
+struct alaska_type_layout;
+const struct alaska_type_layout *alaska_typed_layout_of(void *backing_base) __attribute__((weak));
+// Each free counts itself, for ALASKA_TYPED_FREE_STATS=1's line at exit; an untyped one also
+// warns, once. No lock, no allocation.
+void alaska_typed_free_typed(void) __attribute__((weak));
+void alaska_typed_free_untyped(void) __attribute__((weak));
+
 #ifdef __cplusplus
 }
 #endif
