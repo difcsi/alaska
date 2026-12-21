@@ -12,6 +12,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#if ALASKA_REFCOUNT_FREE_TYPED
+#include <alaska/liballocs_allocator.h>
+#include <alaska/typed_layout.h>
+#endif
 
 namespace alaska::gc { extern unsigned long g_mark_count; }
 
@@ -54,6 +58,11 @@ namespace alaska { size_t gc_barrier(alaska::ThreadCache &tc, bool collect, bool
 extern "C" void alaska_inc_refcount(void *ptr);
 extern "C" void alaska_dec_refcount(void *ptr);
 extern "C" void alaska_dec_children_from(void *ptr, size_t from);
+
+#if ALASKA_REFCOUNT_FREE_TYPED
+// liballocs_export.cpp: the size the object's caller asked for, from its backing.
+extern "C" unsigned long alaska_object_requested_size(void *backing);
+#endif
 
 
 extern "C" {
@@ -272,12 +281,30 @@ void alaska_dec_children_from(void *ptr, size_t from) {
   size_t size = tc->get_size(ptr);  // get_size resolves huge sizes via the huge allocator
   if (size < sizeof(void *)) return;
 
+#if ALASKA_REFCOUNT_FREE_TYPED
+  // The typed free: only the words the object's type marks as pointers, over the size asked
+  // for (not the slot's, nor its trailer); an untyped object's none (it leaks its children).
+  // A huge object's lookup only now, get_size having found it alaska's and live. Each still
+  // passes the live-handle check.
+  const alaska_type_layout *l = &alaska_typed_layout_of ? alaska_typed_layout_of(words) : nullptr;
+  if (l == nullptr) {
+    if (&alaska_typed_free_untyped) alaska_typed_free_untyped();
+  } else {
+    if (&alaska_typed_free_typed) alaska_typed_free_typed();
+    // A huge object's size is the size asked for already.
+    size_t bytes = (m != nullptr) ? alaska_object_requested_size(words) : size;
+    alaska::for_each_pointer_word(*l, bytes, [&](size_t i) {
+      if (words[i] != nullptr && word_is_live_handle(words[i])) alaska_dec_refcount(words[i]);
+    });
+  }
+#else
   // Only decrement words that are validated live handles -- a raw word that merely
   // has the handle bit set is NOT safe to hand to dec_refcount (see above).
   size_t n = size / sizeof(void *);
   for (size_t i = from; i < n; i++) {
     if (words[i] != nullptr && word_is_live_handle(words[i])) alaska_dec_refcount(words[i]);
   }
+#endif
   // `words` is ptr's raw backing, held live across this whole scan. The deferred drain and the
   // in-barrier reclaim run world-stopped and defer_free's bypasses hold the tc lock, so no barrier
   // lands; the inline free (ALASKA_NO_FREE_DEC_DEFER=1) holds no lock, and there keeping ptr's
