@@ -1,5 +1,6 @@
 #include <alaska/EscapeAnalysis.h>
 #include <alaska/Passes.h>
+#include <alaska/RefcountElision.h>
 #include <alaska/Translations.h>
 #include <alaska/Utils.h>
 #include <alaska/WrappedFunctions.h>
@@ -105,6 +106,110 @@ static bool traces_to_producer(Value *v, const SmallPtrSetImpl<Value *> &produce
 }
 
 
+#if ALASKA_ENABLE_REFCOUNT
+// Can `F` store into a kept region through an argument in a way the barriers count? A
+// store (masked too) that may put a handle or takes the full barrier (its dec would
+// read what libc left in the slot), a byte copy, or a call to anything but an
+// intrinsic.
+static bool functionMayCountStore(Function &F) {
+  if (F.isDeclaration()) return true;
+  for (auto &I : llvm::instructions(F)) {
+    if (auto *st = dyn_cast<StoreInst>(&I)) {
+      if (alaska::storeMayPutHandle(st)) return true;
+      if (alaska::storeBarrier(st, st->getValueOperand()->getType()) == alaska::StoreBarrier::Full)
+        return true;
+    } else if (isa<MemTransferInst>(&I)) {
+      return true;
+    } else if (auto m = alaska::maskedStore(&I)) {
+      if (m->kind == alaska::StoreBarrier::Full || alaska::maskedStoreMayPutHandle(&I)) return true;
+    } else if (auto *cb = dyn_cast<CallBase>(&I)) {
+      if (!isa<IntrinsicInst>(cb)) return true;
+    } else if (I.mayWriteToMemory() && !isa<FenceInst>(&I)) {
+      return true;  // atomicrmw / cmpxchg
+    }
+  }
+  return false;
+}
+
+// Can a handle be stored into the region `producers` make? The refcount barriers
+// would count a handle stored there, but libc's free runs no dec-on-free, and the
+// first store's dec reads whatever libc left in the slot, often a stale handle. So on
+// refcount builds only a region no handle can reach is kept raw, and the barriers skip
+// it (alaska::mayBeKeptRaw). A store the barriers would count (alaska::storeMayPutHandle,
+// masked too), a byte copy into it, a call that may write through it with a barrier
+// (functionMayCountStore; libc's functions never see a handle, its copy functions
+// excepted), a merge with another pointer, and any use not followed all count.
+static bool regionMayReceiveHandle(const SmallPtrSetImpl<Value *> &producers) {
+  SmallVector<Value *, 16> work(producers.begin(), producers.end());
+  SmallPtrSet<Value *, 16> seen(producers.begin(), producers.end());
+  SmallVector<Instruction *, 4> merges;
+  while (!work.empty()) {
+    Value *cur = work.pop_back_val();
+    for (Use &U : cur->uses()) {
+      auto *I = dyn_cast<Instruction>(U.getUser());
+      if (!I) return true;
+      if (isa<LoadInst>(I) || isa<ICmpInst>(I)) continue;
+      if (auto *st = dyn_cast<StoreInst>(I)) {
+        if (U.getOperandNo() != st->getPointerOperandIndex()) return true;  // stored itself
+        if (alaska::storeMayPutHandle(st)) return true;
+        continue;
+      }
+      if (isa<GetElementPtrInst>(I) || isa<BitCastInst>(I) || isa<AddrSpaceCastInst>(I) ||
+          isa<PHINode>(I) || isa<SelectInst>(I)) {
+        if (seen.insert(I).second) {
+          work.push_back(I);
+          if (isa<PHINode>(I) || isa<SelectInst>(I)) merges.push_back(I);
+        }
+        continue;
+      }
+      auto *cb = dyn_cast<CallBase>(I);
+      if (!cb) return true;  // ptrtoint, atomics, ...
+      if (auto *mt = dyn_cast<MemTransferInst>(cb)) {
+        if (&U == &mt->getRawDestUse()) return true;
+        continue;
+      }
+      if (auto *ii = dyn_cast<IntrinsicInst>(cb)) {
+        if (alaska::maskedStoreMayPutHandle(ii)) return true;
+        switch (ii->getIntrinsicID()) {
+          case Intrinsic::memset:
+          case Intrinsic::lifetime_start:
+          case Intrinsic::lifetime_end:
+          case Intrinsic::masked_store:  // of no handle
+          case Intrinsic::masked_scatter:
+          case Intrinsic::masked_compressstore:
+          case Intrinsic::vp_store:
+          case Intrinsic::vp_scatter:
+            continue;
+          default:
+            return true;
+        }
+      }
+      Function *f = cb->getCalledFunction();
+      if (f == nullptr) return true;
+      if (auto a = alaska::copyCallArgs(f->getName())) {
+        if (cb->isArgOperand(&U) && cb->getArgOperandNo(&U) == a->dst) return true;
+        continue;
+      }
+      if (f->isDeclaration()) continue;
+      if (cb->isArgOperand(&U) && cb->onlyReadsMemory(cb->getArgOperandNo(&U))) continue;
+      if (functionMayCountStore(*f)) return true;
+    }
+  }
+  // A phi or select that may also yield another pointer: the barriers would skip the
+  // stores through it (alaska::mayBeKeptRaw), the other object's too.
+  for (auto *m : merges) {
+    SmallVector<Value *, 4> in;
+    if (auto *sel = dyn_cast<SelectInst>(m))
+      in = {sel->getTrueValue(), sel->getFalseValue()};
+    else
+      for (Value *v : cast<PHINode>(m)->incoming_values()) in.push_back(v);
+    for (Value *v : in)
+      if (!seen.count(v) && !isa<ConstantPointerNull>(v) && !isa<UndefValue>(v)) return true;
+  }
+  return false;
+}
+#endif
+
 // Find malloc/calloc allocations whose region (the allocation, any realloc that
 // grows it, and the free/usable_size calls that consume it) provably does not
 // escape its function, and record that whole region in `dontReplace` so the
@@ -153,6 +258,10 @@ static void computeKeepRaw(Module &M, SmallPtrSetImpl<Instruction *> &dontReplac
         for (auto *c : esc.deallocUses)
           if (!traces_to_producer(c->getArgOperand(0), esc.regionProducers)) { clean = false; break; }
       if (!clean) continue;
+
+#if ALASKA_ENABLE_REFCOUNT
+      if (regionMayReceiveHandle(esc.regionProducers)) continue;
+#endif
 
       // Commit: keep the whole region (allocation + reallocs + frees) on libc,
       // and tag every producer so the translate analyses treat it like an alloca.
