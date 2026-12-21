@@ -1,0 +1,68 @@
+/*
+ * This file is part of the Alaska Handle-Based Memory Management System
+ *
+ * The typed free (ALASKA_REFCOUNT_FREE=typed): which 8-byte words of an object its
+ * liballocs type (uniqtype) marks as pointers, and the walk over an object by them.
+ */
+
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct uniqtype;
+
+// One bit per 8-byte word, word 0 the low bit of map[0]. A map of up to 64 words is
+// the entry's own *_inline, so an entry is built in place and never copied.
+struct alaska_type_layout {
+  uint32_t elem_bytes;        /* 0: untyped */
+  uint32_t tail_elem_bytes;   /* flexible trailing array's element; 0: none */
+  const uint64_t *elem_map;   /* one bit per 8-byte word of the element (fixed part) */
+  const uint64_t *tail_map;   /* the same for the tail element; NULL if none */
+  uint64_t elem_inline, tail_inline; /* storage when the map fits in 64 words */
+  uint8_t elem_has_pointers, tail_has_pointers; /* a map marks anything: a char array walks nothing */
+};
+
+// 0, or -1: untyped (out->elem_bytes 0). Allocates (libalaska's internal heap) for a
+// map over 64 words, never freed: not in the barrier.
+int alaska_type_layout_build(const struct uniqtype *t, struct alaska_type_layout *out);
+
+#ifdef __cplusplus
+}
+
+namespace alaska {
+  // f(word index) for each marked word of an object of object_bytes, by its layout:
+  // the element repeated when object_bytes is a whole multiple of it, else the first
+  // element only; with a flexible tail, the fixed part, then the tail element repeated
+  // to the end. Never a word past object_bytes, nor one not 8-aligned. No allocation,
+  // no lock.
+  template <typename F>
+  void for_each_pointer_word(const alaska_type_layout &l, size_t object_bytes, F f) {
+    // The marked words of one element of `bytes` (map) at byte `at`.
+    auto each = [&](const uint64_t *map, size_t bytes, size_t at) {
+      for (size_t i = 0; i * 64 * 8 < bytes; i++)
+        for (uint64_t m = map[i]; m; m &= m - 1) {
+          size_t off = at + (i * 64 + __builtin_ctzll(m)) * 8;
+          if (off + 8 > object_bytes) return;
+          if (!(off & 7)) f(off / 8);
+        }
+    };
+    size_t eb = l.elem_bytes;
+    if (eb == 0) return;
+    if (l.tail_elem_bytes == 0) {
+      size_t n = object_bytes % eb == 0 ? object_bytes / eb : 1;
+      if (!l.elem_has_pointers) return;
+      for (size_t r = 0; r < n; r++) each(l.elem_map, eb, r * eb);
+      return;
+    }
+    if (l.elem_has_pointers) each(l.elem_map, eb, 0);
+    size_t tb = l.tail_elem_bytes;
+    if (!l.tail_has_pointers) return;
+    for (size_t at = eb; at < object_bytes; at += tb) each(l.tail_map, tb, at);
+  }
+}  // namespace alaska
+#endif
