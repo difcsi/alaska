@@ -121,7 +121,7 @@ namespace alaska {
 
 
   alaska::HeapPage *HeapPageTable::get(void *page) {
-    auto *p = walk(page);
+    auto *p = walk(page, false);
     if (p == nullptr) return nullptr;
     return *p;
   }
@@ -130,15 +130,15 @@ namespace alaska {
     uintptr_t page_ind = heap_offset / alaska::page_size;
     void *page = (void *)((uintptr_t)heap_start + page_ind * alaska::page_size);
 
-    auto *p = walk(page);
+    auto *p = walk(page, false);
     if (p == nullptr) return nullptr;
     return *p;
   }
 
-  void HeapPageTable::set(void *page, alaska::HeapPage *hp) { *walk(page) = hp; }
+  void HeapPageTable::set(void *page, alaska::HeapPage *hp) { *walk(page, true) = hp; }
 
 
-  alaska::HeapPage **HeapPageTable::walk(void *vpage) {
+  alaska::HeapPage **HeapPageTable::walk(void *vpage, bool make) {
     // `page` here means the offset from the start of the heap.
     uintptr_t page_off = (uintptr_t)vpage - (uintptr_t)heap_start;
     // Extrac the page number (just an index into the page table structure)
@@ -161,6 +161,7 @@ namespace alaska {
     HeapPage **pt1 = root[ind1];
     // It is null, allocate a new entry and set it.
     if (unlikely(pt1 == nullptr)) {
+      if (!make) return NULL;
       // If the first level page table entry is null, we need to allocate a new page table.
       pt1 = (HeapPage **)allocate_page_table();
       root[ind1] = pt1;
