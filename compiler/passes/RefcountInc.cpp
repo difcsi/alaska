@@ -204,33 +204,22 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     auto voidTy = Type::getVoidTy(ctx);
     auto ptrTy = PointerType::getUnqual(ctx);
     auto i64Ty = Type::getInt64Ty(ctx);
-    auto &DL = M->getDataLayout();
 
     // void alaska_inc_refcount_slot(void *handle, void *slot): skips a slot on the thread's
     // stack, as RefcountDec's barrier does.
     auto incRefcountType = FunctionType::get(voidTy, {ptrTy, ptrTy}, false);
     auto incRefcountFunc = M->getOrInsertFunction("alaska_inc_refcount_slot", incRefcountType);
 
-    for (auto [storeInst, value] : toInstrument) {
-      IRBuilder<> builder(storeInst);
-      // Insert a call to alaska_inc_refcount_slot before the store, one per word that can
-      // be a handle.
-      SmallVector<Value *, 4> words;
-      alaska::handleWords(builder, value, words);
-      for (auto *w : words)
-        if (!alaska::wordFailsHandlePrefilter(w, DL))
-          builder.CreateCall(incRefcountFunc, {w, storeInst->getPointerOperand()});
-    }
+    // Insert a call to alaska_inc_refcount_slot before the store, one per word that can be
+    // a handle.
+    for (auto [storeInst, value] : toInstrument)
+      incWords(storeInst, value, incRefcountFunc, storeInst->getPointerOperand());
 
     for (auto &[inst, m] : maskedToInstrument) {
       IRBuilder<> builder(inst);
       Value *lanes = alaska::maskedStoreLanes(builder, m);
       Value *written = builder.CreateSelect(lanes, m.val, Constant::getNullValue(m.val->getType()));
-      SmallVector<Value *, 8> words;
-      alaska::handleWords(builder, written, words);
-      Value *slot = alaska::maskedStoreSlot(m);
-      for (auto *w : words)
-        if (!alaska::wordFailsHandlePrefilter(w, DL)) builder.CreateCall(incRefcountFunc, {w, slot});
+      incWords(inst, written, incRefcountFunc, alaska::maskedStoreSlot(m));
     }
 
     if (!copiesToInstrument.empty()) {
@@ -291,6 +280,34 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
         if (isa<Instruction>(h) || isa<Argument>(h)) builder.CreateCall(keep, {h});
       }
     }
+  }
+
+  // Increment the words of `v` that can be handles, stored into `slot`, before `at`. An
+  // integer vector of two or more such words tests them once, its lanes against the
+  // handle prefilter, and increments them (the runtime tests each again) only if one may
+  // be a handle: a copy of integer data takes a compare and a branch, not a call per word.
+  void incWords(Instruction *at, Value *v, FunctionCallee inc, Value *slot) {
+    auto &DL = M->getDataLayout();
+    IRBuilder<> b(at);
+    auto *vt = dyn_cast<FixedVectorType>(v->getType());
+    unsigned bits = vt && vt->getElementType()->isIntegerTy() ? DL.getTypeSizeInBits(vt) : 0;
+    if (bits >= 128 && bits % 64 == 0) {
+      auto *wt = FixedVectorType::get(b.getInt64Ty(), bits / 64);
+      v = b.CreateBitCast(v, wt);
+      unsigned live = 0;
+      for (unsigned k = 0; k < bits / 64; k++) live += !alaska::laneFailsHandlePrefilter(v, k, DL);
+      if (live >= 2) {
+        Value *masked = b.CreateAnd(v, ConstantInt::get(wt, alaska::handlePrefilterMask()));
+        Value *any = b.CreateOrReduce(b.CreateICmpEQ(masked, ConstantInt::get(wt, 1ULL << 63)));
+        DebugLoc loc = b.getCurrentDebugLocation();
+        b.SetInsertPoint(SplitBlockAndInsertIfThen(any, at, /*Unreachable=*/false));
+        b.SetCurrentDebugLocation(loc);
+      }
+    }
+    SmallVector<Value *, 8> words;
+    alaska::handleWords(b, v, words);
+    for (auto *w : words)
+      if (!alaska::wordFailsHandlePrefilter(w, DL)) b.CreateCall(inc, {w, slot});
   }
 
   // The handle a (translated) copy operand points into: the alaska_translate under
