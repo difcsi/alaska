@@ -22,6 +22,7 @@ add_custom_target(refcount-copy
   ${_refcount_copy_ir}
   COMMAND ${CMAKE_COMMAND} -E env "LDFLAGS=-fuse-ld=bfd $ENV{LDFLAGS}" ${CMAKE_INSTALL_PREFIX}/bin/alaska -O3 --refcount-int-stores ${CMAKE_SOURCE_DIR}/test/refcount_uintptr_copy.c -o ${CMAKE_BINARY_DIR}/refcount_uintptr_copy
   COMMAND ${CMAKE_BINARY_DIR}/refcount_uintptr_copy
+  COMMAND ${CMAKE_COMMAND} -E env ALASKA_REFCOUNT_INT_STORES=1 bash ${CMAKE_SOURCE_DIR}/test/refcount_masked_ir.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/refcount_masked_ir.ll ${CMAKE_BINARY_DIR}
   COMMAND ${CMAKE_COMMAND} -E env ALASKA_REFCOUNT_INT_STORES=1 bash ${CMAKE_SOURCE_DIR}/test/refcount_tbaa_ir.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/refcount_tbaa_ir.ll ${CMAKE_BINARY_DIR}
   COMMAND ${CMAKE_COMMAND} -E env ALASKA_REFCOUNT_INT_STORES=1 bash ${CMAKE_SOURCE_DIR}/test/refcount_tbaa_ir.sh ${CMAKE_INSTALL_PREFIX} ${CMAKE_SOURCE_DIR}/test/refcount_pointer_ir.ll ${CMAKE_BINARY_DIR}
   COMMENT "Building and running the handle-copy tests"
