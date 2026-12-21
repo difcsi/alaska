@@ -285,3 +285,28 @@ TEST(TypedLayout, WalkFlexible) {
   auto l = build(flexible());
   EXPECT_EQ(walk(l, 16 + 24), (std::vector<size_t>{0, 2, 3, 4}));
 }
+
+TEST(TypedLayout, WalkRange) {
+  // Each [lo, hi) walks the whole walk's words in it: repeated, char tail, packed (an element
+  // off the word grid), flexible, over the inline map.
+  std::vector<std::pair<struct uniqtype *, size_t>> cases = {
+      {pointer_and_long(), 48},
+      {pointer_and_long(), 21},
+      {composite(12, {{ptr(), 0}, {base(4), 8}}), 12 * 9},
+      {flexible(), 16 + 40},
+      {composite(640, {{array(base(8), 70), 0}, {ptr(), 560}, {array(base(8), 9), 568}}), 640 * 3},
+  };
+  for (auto &[t, bytes] : cases) {
+    // Built in place: a layout's map may be its own inline word.
+    auto l = build(t);
+    auto whole = walk(l, bytes);
+    for (size_t lo = 0; lo <= bytes / 8 + 1; lo++)
+      for (size_t hi = lo; hi <= bytes / 8 + 2; hi++) {
+        std::vector<size_t> want, got;
+        for (size_t w : whole)
+          if (w >= lo && w < hi) want.push_back(w);
+        alaska::for_each_pointer_word(l, bytes, lo, hi, [&](size_t w) { got.push_back(w); });
+        EXPECT_EQ(got, want) << "bytes " << bytes << " [" << lo << ", " << hi << ")";
+      }
+  }
+}
