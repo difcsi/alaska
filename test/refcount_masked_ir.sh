@@ -5,7 +5,8 @@
 # into the heap is counted as a store of its value is: each function of <source.ll>
 # must inc the written lanes and dec the overwritten ones, before the store; each inc_*
 # function only inc, each plain_* function (an integer store the store design does not
-# count) neither.
+# count) neither. Under ALASKA_REFCOUNT_INT_STORES (--refcount-int-stores) inc_* and
+# plain_* must do both.
 set -uo pipefail
 
 PFX="$1"
@@ -25,6 +26,8 @@ llvm-as "$SRC" -o "$BC" || exit 1
   exit 1
 }
 
+INT="${ALASKA_REFCOUNT_INT_STORES:-}"
+[ "$INT" = 0 ] && INT=
 BAD=0
 for F in $(grep -o '^define void @[a-z_0-9]*' "$SRC" | sed 's/.*@//'); do
   # The events in F, in order: I(nc), D(ec), S(tore).
@@ -33,8 +36,8 @@ for F in $(grep -o '^define void @[a-z_0-9]*' "$SRC" | sed 's/.*@//'); do
     on && /@alaska_dec_refcount(_slot)?\(/ { printf "D" }
     on && /@llvm\.(masked\.(store|scatter|compressstore)|vp\.store)\./ && !/declare/ { printf "S" }' "${OUT%.bc}.ll")"
   case "$F" in
-    inc_*) WANT='^I+S$' ;;
-    plain_*) WANT='^S$' ;;
+    inc_*) WANT='^I+S$'; [ -n "$INT" ] && WANT='^I+D+S$' ;;
+    plain_*) WANT='^S$'; [ -n "$INT" ] && WANT='^I+D+S$' ;;
     *) WANT='^I+D+S$' ;;
   esac
   if ! [[ "$SEQ" =~ $WANT ]]; then

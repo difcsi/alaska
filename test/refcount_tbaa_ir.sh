@@ -5,7 +5,8 @@
 # <source.ll> that holds it: each full_* function must inc the new value and dec the old
 # one before its store, each inc_* function must only inc, each plain_* function (an
 # integer store the store design does not count) and each none_* function must have no
-# barrier.
+# barrier. Under ALASKA_REFCOUNT_INT_STORES (--refcount-int-stores) inc_* and plain_*
+# must do both.
 set -uo pipefail
 
 PFX="$1"
@@ -25,6 +26,8 @@ llvm-as "$SRC" -o "$BC" || exit 1
   exit 1
 }
 
+INT="${ALASKA_REFCOUNT_INT_STORES:-}"
+[ "$INT" = 0 ] && INT=
 BAD=0
 for F in $(grep -o '^define void @[a-z_0-9]*' "$SRC" | sed 's/.*@//'); do
   # The events in F, in order: I(nc), D(ec), S(tore of %v).
@@ -34,8 +37,8 @@ for F in $(grep -o '^define void @[a-z_0-9]*' "$SRC" | sed 's/.*@//'); do
     on && /^ *store .* %v, ptr/ { printf "S" }' "${OUT%.bc}.ll")"
   case "$F" in
     full_*) WANT='^I+D+S$' ;;
-    inc_*) WANT='^I+S$' ;;
-    plain_*) WANT='^S$' ;;
+    inc_*) WANT='^I+S$'; [ -n "$INT" ] && WANT='^I+D+S$' ;;
+    plain_*) WANT='^S$'; [ -n "$INT" ] && WANT='^I+D+S$' ;;
     none_*) WANT='^S$' ;;
     *)
       echo "[refcount-tbaa-ir] FAIL: $F is not named full_*, inc_*, plain_* or none_*"
@@ -49,4 +52,8 @@ for F in $(grep -o '^define void @[a-z_0-9]*' "$SRC" | sed 's/.*@//'); do
   fi
 done
 [ "$BAD" -eq 0 ] || exit 1
-echo "[refcount-tbaa-ir] PASS: $(basename "$SRC")"
+if [ -n "$INT" ]; then
+  echo "[refcount-tbaa-ir] PASS: $(basename "$SRC"), under --refcount-int-stores"
+else
+  echo "[refcount-tbaa-ir] PASS: $(basename "$SRC")"
+fi

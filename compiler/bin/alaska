@@ -190,6 +190,14 @@ do
 				shift
 				;;
 
+			# Count integer stores that can hold a handle whatever their !tbaa says
+			# (a program that keeps handles in uintptr_t or long). Read by the
+			# refcount passes.
+			--refcount-int-stores)
+				export ALASKA_REFCOUNT_INT_STORES=1
+				shift
+				;;
+
 			-O*)
 				OPT="$1"
 				shift
