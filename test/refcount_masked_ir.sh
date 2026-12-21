@@ -4,9 +4,10 @@
 # A masked vector store (llvm.masked.store, scatter, compressstore, llvm.vp.store)
 # into the heap is counted as a store of its value is: each function of <source.ll>
 # must inc the written lanes and dec the overwritten ones, before the store; each inc_*
-# function only inc, each plain_* function (an integer store the store design does not
-# count) neither. Under ALASKA_REFCOUNT_INT_STORES (--refcount-int-stores) inc_* and
-# plain_* must do both.
+# function only inc, each elide_* function (words that fail the handle prefilter) and each
+# plain_* function (an integer store the store design does not count) neither. Under
+# ALASKA_REFCOUNT_INT_STORES (--refcount-int-stores) inc_* and plain_* must do both, and
+# elide_* must still dec what it overwrites.
 set -uo pipefail
 
 PFX="$1"
@@ -38,6 +39,7 @@ for F in $(grep -o '^define void @[a-z_0-9]*' "$SRC" | sed 's/.*@//'); do
   case "$F" in
     inc_*) WANT='^I+S$'; [ -n "$INT" ] && WANT='^I+D+S$' ;;
     plain_*) WANT='^S$'; [ -n "$INT" ] && WANT='^I+D+S$' ;;
+    elide_*) WANT='^S$'; [ -n "$INT" ] && WANT='^D+S$' ;;
     *) WANT='^I+D+S$' ;;
   esac
   if ! [[ "$SEQ" =~ $WANT ]]; then
