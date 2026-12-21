@@ -32,6 +32,10 @@
 #include <alaska/NoStop.h>
 #include <alaska/Runtime.hpp>
 #include <alaska/ThreadCache.hpp>
+#if ALASKA_REFCOUNT_FREE_TYPED
+#include <alaska/liballocs_allocator.h>
+#include <alaska/typed_layout.h>
+#endif
 
 // The stackscan's present bitmap (rt/gc_bitmaps.cpp). Weak because this
 // translation unit links into alaska_core_static, which the unit tests build
@@ -138,7 +142,9 @@ namespace alaska {
   // a word that merely looks like a handle is treated as one. Because the
   // algorithm only ever *trial* decrements and then restores live nodes, a false
   // edge can at worst keep real garbage alive -- it can never free a live
-  // object whose refcount is accurate.
+  // object whose refcount is accurate. Under the typed free, only the words the
+  // object's type marks are edges (below): a store the type does not mark as a
+  // pointer is not counted, so its false edge could free a live object.
   void CycleCollector::visit_children(
       alaska::ThreadCache &tc, alaska::Mapping *m, ck::vec<alaska::Mapping *> &out) {
     if (m == nullptr || m->is_free()) return;
@@ -148,12 +154,38 @@ namespace alaska {
 
     void **words = (void **)m->get_pointer();
     if (words == nullptr) return;
+#if ALASKA_REFCOUNT_FREE_TYPED
+    // The typed free's edges, as ThreadCache's deferred free walks them: only the words the
+    // object's type marks, over the size asked for.
+    const alaska_type_layout *l = &alaska_typed_layout_of ? alaska_typed_layout_of(words) : nullptr;
+    // A huge object's size is the size asked for already.
+    auto *page = rt.heap.pt.get_unaligned(words);
+    size_t bytes = page != nullptr ? page->requested_size_of(words) : size;
+    if (l == nullptr) {
+      // An untyped object has none: a cycle through it leaks, warned of once, at the first such
+      // object holding a live handle.
+      static int said;
+      if (__atomic_load_n(&said, __ATOMIC_RELAXED)) return;
+      for (size_t i = 0; i < bytes / sizeof(void *); i++)
+        if (is_collectable(alaska::Mapping::from_handle_safe(words[i]))) {
+          __atomic_store_n(&said, 1, __ATOMIC_RELAXED);
+          if (&alaska_typed_leak) alaska_typed_leak(ALASKA_TYPED_LEAK_COLLECT_UNTYPED);
+          return;
+        }
+      return;
+    }
+    alaska::for_each_pointer_word(*l, bytes, [&](size_t i) {
+      auto *child = alaska::Mapping::from_handle_safe(words[i]);
+      if (is_collectable(child)) out.push(child);
+    });
+#else
     size_t n = size / sizeof(void *);
     for (size_t i = 0; i < n; i++) {
       auto *child = alaska::Mapping::from_handle_safe(words[i]);
       if (not is_collectable(child)) continue;
       out.push(child);
     }
+#endif
   }
 
   // A handle proven to be part of a garbage cycle. We deliberately do NOT free it
