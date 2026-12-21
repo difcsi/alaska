@@ -112,6 +112,11 @@ constexpr uint64_t handlePrefilterMask() {
   return (1ULL << 63) | (7ULL << (ALASKA_SIZE_BITS - ALASKA_SQUEEZE_BITS));
 }
 
+// Do the known bits `k` of a 64-bit word fail the handle prefilter?
+inline bool knownBitsFailHandlePrefilter(const llvm::KnownBits &k) {
+  return k.Zero[63] || !(k.One & llvm::APInt(64, handlePrefilterMask() & ~(1ULL << 63))).isZero();
+}
+
 // The refcount barrier a store `I` of a value of type `t` takes:
 //   None:    no word of it can be a handle.
 //   IncOnly: increment the handles it stores (RefcountInc).
@@ -346,8 +351,14 @@ inline bool wordFailsHandlePrefilter(llvm::Value *w, const llvm::DataLayout &DL)
     v = op->getOperand(0);
   if (v->getType()->isPointerTy()) return valueIsNeverHandle(v);
   if (!v->getType()->isIntegerTy(64)) return false;
-  KnownBits k = computeKnownBits(v, DL);
-  return k.Zero[63] || !(k.One & APInt(64, handlePrefilterMask() & ~(1ULL << 63))).isZero();
+  return knownBitsFailHandlePrefilter(computeKnownBits(v, DL));
+}
+
+// Does lane `k` of the <N x i64> `v` provably fail the handle prefilter?
+inline bool laneFailsHandlePrefilter(llvm::Value *v, unsigned k, const llvm::DataLayout &DL) {
+  using namespace llvm;
+  unsigned n = cast<FixedVectorType>(v->getType())->getNumElements();
+  return knownBitsFailHandlePrefilter(computeKnownBits(v, APInt::getOneBitSet(n, k), DL));
 }
 
 // Like underlyingThroughTranslate, but also accumulates the *constant byte offset* from
