@@ -87,6 +87,17 @@ inline TbaaKind tbaaKind(const llvm::Instruction *I) {
   return TbaaKind::Scalar;
 }
 
+// ALASKA_REFCOUNT_INT_STORES (alaska --refcount-int-stores) counts every integer store
+// that can hold a handle, whatever the store design: for programs that keep handles in
+// uintptr_t or long. Unset, empty or "0" is off.
+inline bool countIntStores() {
+  static bool set = [] {
+    llvm::StringRef s = getenv("ALASKA_REFCOUNT_INT_STORES");  // NULL is empty.
+    return !s.empty() && s != "0";
+  }();
+  return set;
+}
+
 // The refcount barrier a store `I` of a value of type `t` takes:
 //   None:    no word of it can be a handle.
 //   IncOnly: increment the handles it stores (RefcountInc).
@@ -95,8 +106,8 @@ inline TbaaKind tbaaKind(const llvm::Instruction *I) {
 // or aggregate that can hold a 64-bit word can copy a handle too (InstCombine copies a
 // pointer-sized struct as an i64, the vectorisers pointers as <N x i64>): which barrier
 // it takes is the rule of the store design the build is configured with
-// (ALASKA_REFCOUNT_STORE_DESIGN), intStoreBarrier. The value is a store's, or a masked
-// store's first argument.
+// (ALASKA_REFCOUNT_STORE_DESIGN), intStoreBarrier; under countIntStores the full barrier.
+// The value is a store's, or a masked store's first argument.
 enum class StoreBarrier { None, IncOnly, Full };
 
 // The value a store or masked store `I` writes.
@@ -124,7 +135,7 @@ inline StoreBarrier intStoreBarrier(const llvm::Instruction *) { return StoreBar
 
 inline StoreBarrier storeBarrier(const llvm::Instruction *I, llvm::Type *t) {
   if (!typeMayHoldHandle(t)) return StoreBarrier::None;
-  if (t->isPtrOrPtrVectorTy()) return StoreBarrier::Full;
+  if (t->isPtrOrPtrVectorTy() || countIntStores()) return StoreBarrier::Full;
   return intStoreBarrier(I);
 }
 
