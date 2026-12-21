@@ -53,6 +53,11 @@ promote_free.add_argument('--no-promote-free', dest='promote_free', action='stor
 parser.add_argument('--no-keep-raw', dest='no_keep_raw', action='store_true',
     help='Disable the keep-raw optimization (promote every malloc/calloc to a handle).')
 
+# Count every integer store that can hold a handle, whatever its !tbaa (read by the
+# refcount passes): for programs that keep handles in uintptr_t or long.
+parser.add_argument('--refcount-int-stores', dest='refcount_int_stores', action='store_true',
+    help='Count integer stores of handles whatever their type (uintptr_t, long).')
+
 # The program was built with -fno-strict-aliasing: its !tbaa (kept for the refcount
 # barriers) must not be used to optimise.
 parser.add_argument('--no-tbaa', dest='no_tbaa', action='store_true',
@@ -80,6 +85,8 @@ if args.promote_free is not None:
   os.environ['ALASKA_STACK_PROMOTE_FREE'] = '1' if args.promote_free else '0'
 if args.no_keep_raw:
   os.environ['ALASKA_NO_KEEP_RAW'] = '1'
+if args.refcount_int_stores:
+  os.environ['ALASKA_REFCOUNT_INT_STORES'] = '1'
 
 # print(args)
 
