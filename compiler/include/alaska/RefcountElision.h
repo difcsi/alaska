@@ -117,6 +117,62 @@ inline bool knownBitsFailHandlePrefilter(const llvm::KnownBits &k) {
   return k.Zero[63] || !(k.One & llvm::APInt(64, handlePrefilterMask() & ~(1ULL << 63))).isZero();
 }
 
+// Does every 64-bit word of constant `c` (an integer or integer vector) fail the handle
+// prefilter, so that none can be a live handle?
+inline bool constantHoldsNoHandle(const llvm::Constant *c) {
+  using namespace llvm;
+  if (isa<UndefValue>(c) || c->isNullValue()) return true;
+  APInt bits;
+  if (auto *ci = dyn_cast<ConstantInt>(c)) {
+    bits = ci->getValue();
+  } else if (auto *vt = dyn_cast<FixedVectorType>(c->getType())) {
+    unsigned w = vt->getScalarSizeInBits(), n = vt->getNumElements();
+    if (!vt->getElementType()->isIntegerTy()) return false;
+    bits = APInt(w * n, 0);
+    for (unsigned k = 0; k < n; k++) {
+      const Constant *e = c->getAggregateElement(k);
+      if (e && isa<UndefValue>(e)) continue;
+      auto *ei = dyn_cast_or_null<ConstantInt>(e);
+      if (!ei) return false;
+      bits.insertBits(ei->getValue(), k * w);
+    }
+  } else {
+    return false;
+  }
+  for (unsigned k = 0; k + 64 <= bits.getBitWidth(); k += 64)
+    if (!knownBitsFailHandlePrefilter(KnownBits::makeConstant(bits.extractBits(64, k))))
+      return false;
+  return true;
+}
+
+// Is `v` built only from integers narrower than 64 bits, loads whose !tbaa names a
+// non-pointer scalar, and constants that cannot be live handles, through casts,
+// arithmetic, vector and aggregate inserts and extracts, selects and phis? Then it is
+// integer data, no copy of a handle: a store design's provenance rule (intStoreBarrier)
+// can take an untagged store of it for one of an integer type.
+inline bool builtFromNonHandles(const llvm::Value *v,
+                                llvm::SmallPtrSetImpl<const llvm::Value *> &seen,
+                                unsigned depth = 0) {
+  using namespace llvm;
+  if (auto *it = dyn_cast<IntegerType>(v->getType()))
+    if (it->getBitWidth() < 64) return true;
+  if (auto *c = dyn_cast<Constant>(v)) return constantHoldsNoHandle(c);
+  if (v->getType()->isPtrOrPtrVectorTy() || depth > 12) return false;
+  if (!seen.insert(v).second) return true;  // a phi cycle: its other inputs decide.
+  auto from = [&](const Value *o) { return builtFromNonHandles(o, seen, depth + 1); };
+  if (auto *ld = dyn_cast<LoadInst>(v)) return tbaaKind(ld) == TbaaKind::Scalar;
+  if (isa<PtrToIntInst>(v)) return false;
+  if (isa<CastInst>(v) || isa<FreezeInst>(v) || isa<ExtractElementInst>(v))
+    return from(cast<User>(v)->getOperand(0));
+  if (isa<BinaryOperator>(v) || isa<InsertElementInst>(v) || isa<ShuffleVectorInst>(v) ||
+      isa<InsertValueInst>(v))
+    return from(cast<User>(v)->getOperand(0)) && from(cast<User>(v)->getOperand(1));
+  if (auto *ev = dyn_cast<ExtractValueInst>(v)) return from(ev->getAggregateOperand());
+  if (auto *sel = dyn_cast<SelectInst>(v)) return from(sel->getTrueValue()) && from(sel->getFalseValue());
+  if (auto *phi = dyn_cast<PHINode>(v)) return all_of(phi->incoming_values(), from);
+  return false;
+}
+
 // The refcount barrier a store `I` of a value of type `t` takes:
 //   None:    no word of it can be a handle.
 //   IncOnly: increment the handles it stores (RefcountInc).
