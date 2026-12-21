@@ -45,9 +45,35 @@ static void show_string(const char *msg) { write(1, msg, strlen(msg)); }
 //
 // Runtime C++ may hold an object's raw backing address across a point where a barrier can stop it
 // only under the thread cache's lock (with_barrier takes every tc lock before signalling), with the
-// world stopped, or with the handle kept live on purpose by this macro. A raw address handed out to
-// code outside the runtime is that caller's to pin.
+// world stopped, with the handle in an alaska::Hold, or kept live by this macro where the thread
+// cannot be parked in a system call in between (see Hold). A raw address the program hands out is
+// the program's to pin; one the runtime hands out (to liballocs) is the runtime's to hold.
 #define ALASKA_KEEP_HANDLE_ALIVE(h) __asm__ __volatile__("" : : "r"((void *)(h)) : "memory")
+
+namespace alaska {
+  // Keep a handle's object in place while runtime C++ uses its raw address. The handle sits in a
+  // stack slot from here to the end of the scope, where the barrier's scan finds and holds it
+  // however the thread was stopped: a thread parked in a system call liballocs trapped is scanned
+  // from the stack pointer systrap saved, without its registers, so a handle kept live only in a
+  // register (ALASKA_KEEP_HANDLE_ALIVE) is not found there. PinTracking's pin cells do the same
+  // for compiled code. The program's pin bit (alaska_pin) is left as it is.
+  class Hold {
+   public:
+    explicit Hold(void *handle)
+        : slot(handle) {
+      __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    }
+    ~Hold() {
+      __atomic_signal_fence(__ATOMIC_SEQ_CST);
+      slot = nullptr;
+    }
+    Hold(const Hold &) = delete;
+    Hold &operator=(const Hold &) = delete;
+
+   private:
+    void *volatile slot;
+  };
+}  // namespace alaska
 
 // Fwd decl stuff
 namespace alaska {

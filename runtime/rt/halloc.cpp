@@ -75,13 +75,17 @@ static inline void alaska_liballocs_notify_free_base(void *base) {
     __liballocs_notify_alaska_free(base);
 }
 
+// liballocs works through the base (writes the insert, looks up the handle) after taking its
+// own locks: hold the object there until it is done.
 static inline void alaska_liballocs_notify_alloc(void *handle, size_t requested_size) {
   if (__liballocs_notify_alaska_alloc == nullptr) return;  // liballocs not loaded
+  alaska::Hold hold(handle);
   alaska_liballocs_notify_alloc_base(alaska_liballocs_backing_base(handle), requested_size);
 }
 
 static inline void alaska_liballocs_notify_free(void *handle) {
   if (__liballocs_notify_alaska_free == nullptr) return;  // liballocs not loaded
+  alaska::Hold hold(handle);
   alaska_liballocs_notify_free_base(alaska_liballocs_backing_base(handle));
 }
 
@@ -203,6 +207,8 @@ void *hrealloc(void *handle, size_t new_size) {
     errno = ENOMEM;
     return NULL;
   }
+  // The new base goes to liballocs below (see alaska_liballocs_notify_alloc).
+  alaska::Hold hold(handle);
 
   // Seed liballocs metadata for any realloc that touches a HUGE object on either
   // side. ThreadCache::hrealloc only relocates/seeds the trailing insert for the
