@@ -79,6 +79,14 @@ void defs(void) {
 #endif
   printf("-DALASKA_ENABLE_LIBALLOCS=%d\n", ALASKA_ENABLE_LIBALLOCS);
   printf("-DALASKA_LIBALLOCS_INSERT_RESERVE=%d\n", ALASKA_LIBALLOCS_INSERT_RESERVE);
+  // The refcount store design: what the store barriers count of integer stores.
+#if ALASKA_REFCOUNT_STORE_DESIGN_TBAA
+  printf("-DALASKA_REFCOUNT_STORE_DESIGN_TBAA=1\n");
+#elif ALASKA_REFCOUNT_STORE_DESIGN_A
+  printf("-DALASKA_REFCOUNT_STORE_DESIGN_A=1\n");
+#else
+  printf("-DALASKA_REFCOUNT_STORE_DESIGN_POINTER=1\n");
+#endif
 }
 
 
