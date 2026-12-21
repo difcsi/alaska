@@ -3,10 +3,11 @@
 #
 # Which refcount barriers each store into the heap takes, by the name of the function in
 # <source.ll> that holds it: each full_* function must inc the new value and dec the old
-# one before its store, each inc_* function must only inc, each plain_* function (an
-# integer store the store design does not count) and each none_* function must have no
-# barrier. Under ALASKA_REFCOUNT_INT_STORES (--refcount-int-stores) inc_* and plain_*
-# must do both.
+# one before its store, each inc_* function must only inc, each elide_* function (a word
+# that fails the handle prefilter), each plain_* function (an integer store the store
+# design does not count) and each none_* function must have no barrier. Under
+# ALASKA_REFCOUNT_INT_STORES (--refcount-int-stores) inc_* and plain_* must do both, and
+# elide_* must still dec what it overwrites.
 set -uo pipefail
 
 PFX="$1"
@@ -39,9 +40,10 @@ for F in $(grep -o '^define void @[a-z_0-9]*' "$SRC" | sed 's/.*@//'); do
     full_*) WANT='^I+D+S$' ;;
     inc_*) WANT='^I+S$'; [ -n "$INT" ] && WANT='^I+D+S$' ;;
     plain_*) WANT='^S$'; [ -n "$INT" ] && WANT='^I+D+S$' ;;
+    elide_*) WANT='^S$'; [ -n "$INT" ] && WANT='^D+S$' ;;
     none_*) WANT='^S$' ;;
     *)
-      echo "[refcount-tbaa-ir] FAIL: $F is not named full_*, inc_*, plain_* or none_*"
+      echo "[refcount-tbaa-ir] FAIL: $F is not named full_*, inc_*, plain_*, elide_* or none_*"
       BAD=1
       continue
       ;;
