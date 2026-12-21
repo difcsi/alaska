@@ -67,8 +67,45 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     bool translate;  // the operands may be handles: translate them for the scans
   };
   std::vector<Copy> copiesToInstrument;
+  // Calls returning through an sret slot that is not a stack slot. The callee does
+  // not count its stores there (visitStoreInst), but C++17 passes the object under
+  // construction as the slot (`new T(f())`, a member or global initialized with
+  // f()): after the call, the caller counts the handles the callee left in it, as
+  // it would count its own stores there. The slot was raw storage: nothing to dec.
+  struct Sret {
+    CallBase *call;
+    Value *dst;
+    uint64_t bytes;
+  };
+  std::vector<Sret> sretsToInstrument;
 
   RefcountIncVisitor(llvm::Module *M) : M(M) {}
+
+  // PinTracking has replaced sret on a statepoint's arguments with the slot's size.
+  void recordSret(CallBase &I) {
+    unsigned first = 0, n = I.arg_size();
+    if (auto *sp = dyn_cast<GCStatepointInst>(&I)) {
+      first = GCStatepointInst::CallArgsBeginPos;
+      n = sp->actual_arg_size();
+    }
+    for (unsigned i = first; i < first + n; i++) {
+      uint64_t bytes = 0;
+      if (Type *t = I.getParamStructRetType(i))
+        bytes = M->getDataLayout().getTypeAllocSize(t);
+      else if (I.getParamAttr(i, alaska::kSretBytesAttr).isValid())
+        I.getParamAttr(i, alaska::kSretBytesAttr).getValueAsString().getAsInteger(10, bytes);
+      if (bytes == 0) continue;
+      // The same stack slots the store barriers skip; our own sret slot is counted
+      // by our caller.
+      auto *underlying = underlyingThroughTranslate(I.getArgOperand(i));
+      if (isa<AllocaInst>(underlying)) continue;
+      if (auto *arg = dyn_cast<Argument>(underlying))
+        if (arg->hasStructRetAttr()) continue;
+      sretsToInstrument.push_back({&I, I.getArgOperand(i), bytes});
+    }
+  }
+
+  void visitInvokeInst(llvm::InvokeInst &I) { recordSret(I); }
 
   // Record a byte copy for instrumentation unless its destination is a stack
   // slot / sret temporary -- mirroring the heap-only rule for stores, since the
@@ -94,6 +131,7 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
   // module and takes handles: the operands are translated for the scans (a raw
   // pointer translates to itself).
   void visitCallInst(llvm::CallInst &I) {
+    recordSret(I);
     Function *callee = I.getCalledFunction();
     SmallVector<Value *, 4> args(I.args());
     if (auto *sp = dyn_cast<GCStatepointInst>(&I)) {
@@ -138,7 +176,8 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     // An sret return slot is a caller-stack temporary (see RefcountDec for the
     // full rationale). Skip it here too, so inc/dec stay balanced: RefcountDec
     // skips the matching store, and an inc with no balancing dec would leak the
-    // refcount and prevent reclamation.
+    // refcount and prevent reclamation. A caller that passes heap memory as the
+    // slot counts what it holds after the call (recordSret).
     if (auto *arg = dyn_cast<Argument>(underlying)) {
       if (arg->hasStructRetAttr()) {
         return;
@@ -165,7 +204,7 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
   }
 
   void instrument() {
-    if (toInstrument.empty() && copiesToInstrument.empty()) return;
+    if (toInstrument.empty() && copiesToInstrument.empty() && sretsToInstrument.empty()) return;
 
     auto &ctx = M->getContext();
     auto voidTy = Type::getVoidTy(ctx);
@@ -212,6 +251,32 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
           Value *h = handleOf(end);
           if (isa<Instruction>(h) || isa<Argument>(h)) builder.CreateCall(keep, {h});
         }
+      }
+    }
+
+    if (!sretsToInstrument.empty()) {
+      Function *incRangeFunc = getGridScan(/*inc=*/true);
+      auto translate =
+          M->getOrInsertFunction("alaska_translate", FunctionType::get(ptrTy, {ptrTy}, false));
+      auto keep = InlineAsm::get(FunctionType::get(voidTy, {ptrTy}, false), "", "r", true);
+      for (auto &s : sretsToInstrument) {
+        Instruction *at = s.call->getNextNode();
+        if (auto *inv = dyn_cast<InvokeInst>(s.call)) {
+          BasicBlock *dest = inv->getNormalDest();
+          if (!dest->getSinglePredecessor()) dest = SplitEdge(inv->getParent(), dest);
+          at = &*dest->getFirstInsertionPt();
+        }
+        IRBuilder<> builder(at);
+        builder.SetCurrentDebugLocation(s.call->getDebugLoc());
+        if (!s.call->getDebugLoc())
+          if (auto *sp = s.call->getFunction()->getSubprogram())
+            builder.SetCurrentDebugLocation(DILocation::get(M->getContext(), 0, 0, sp));
+        // The callee may have moved the object: translate it now.
+        Value *dst = builder.CreateCall(translate, {s.dst});
+        builder.CreateCall(incRangeFunc, {dst, dst, builder.getInt64(s.bytes)});
+        // Keep the object's handle live past the scan.
+        Value *h = handleOf(s.dst);
+        if (isa<Instruction>(h) || isa<Argument>(h)) builder.CreateCall(keep, {h});
       }
     }
   }

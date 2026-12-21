@@ -1,4 +1,5 @@
 #include <alaska/Passes.h>
+#include <alaska/RefcountElision.h>
 #include <alaska/Translations.h>
 #include <alaska/Utils.h>
 #include <optional>
@@ -28,8 +29,8 @@ static constexpr Attribute::AttrKind FnAttrsToStrip[] = {
 
 // Create new attribute set containing only attributes which can be transferred
 // from original call to the safepoint.
-static AttributeList legalizeCallAttributes(
-    LLVMContext &Ctx, AttributeList OrigAL, AttributeList StatepointAL, int argc) {
+static AttributeList legalizeCallAttributes(LLVMContext &Ctx, const DataLayout &DL,
+    AttributeList OrigAL, AttributeList StatepointAL, int argc) {
   if (OrigAL.isEmpty()) return StatepointAL;
 
   // Remove the readonly, readnone, and statepoint function attributes.
@@ -51,6 +52,8 @@ static AttributeList legalizeCallAttributes(
 
   for (int ind = 0; ind < argc; ind++) {
     AttrBuilder ParamAttrs(Ctx, OrigAL.getParamAttrs(ind));
+    if (Type *T = ParamAttrs.getStructRetType())
+      ParamAttrs.addAttribute(alaska::kSretBytesAttr, std::to_string(DL.getTypeAllocSize(T)));
     ParamAttrs.removeAttribute(Attribute::AttrKind::StructRet);
     ParamAttrs.removeAttribute(Attribute::AttrKind::AllocSize);
     StatepointAL = StatepointAL.addParamAttributes(Ctx, ind + 5, ParamAttrs);
@@ -286,7 +289,8 @@ PreservedAnalyses PinTrackingPass::run(Module &M, ModuleAnalysisManager &AM) {
         // set up function attrs directly on statepoint and return attrs later for
         // gc_result intrinsic.
         statepointInvoke->setAttributes(legalizeCallAttributes(invoke->getContext(),
-            invoke->getAttributes(), statepointInvoke->getAttributes(), invoke->arg_size()));
+            invoke->getModule()->getDataLayout(), invoke->getAttributes(),
+            statepointInvoke->getAttributes(), invoke->arg_size()));
 
 
         BasicBlock *normalDest = statepointInvoke->getNormalDest();
@@ -314,8 +318,9 @@ PreservedAnalyses PinTrackingPass::run(Module &M, ModuleAnalysisManager &AM) {
 
         SPCall->setTailCallKind(CI->getTailCallKind());
         SPCall->setCallingConv(CI->getCallingConv());
-        SPCall->setAttributes(legalizeCallAttributes(
-            CI->getContext(), CI->getAttributes(), SPCall->getAttributes(), CI->arg_size()));
+        SPCall->setAttributes(legalizeCallAttributes(CI->getContext(),
+            CI->getModule()->getDataLayout(), CI->getAttributes(), SPCall->getAttributes(),
+            CI->arg_size()));
 
 
 
