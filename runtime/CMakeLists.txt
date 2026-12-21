@@ -192,6 +192,14 @@ endif(ALASKA_HTLB_SIM)
       COMPILE_OPTIONS "-isystem;${ALASKA_LIBALLOCS_PREFIX}/contrib/libsystrap/contrib/librunt/include;-isystem;${ALASKA_LIBALLOCS_PREFIX}/contrib/libmallochooks/include;-isystem;${ALASKA_LIBALLOCS_PREFIX}/contrib/liballocstool/include")
   endif()
 
+  # The typed free's bitmap of a uniqtype: C, for uniqtype-defs.h; libalaska's, like its
+  # free path.
+  if(ALASKA_REFCOUNT_FREE STREQUAL "typed")
+    list(APPEND SOURCES rt/typed_layout.c)
+    set_source_files_properties(rt/typed_layout.c PROPERTIES
+      INCLUDE_DIRECTORIES "${ALASKA_LIBALLOCS_PREFIX}/contrib/liballocstool/include")
+  endif()
+
   add_library(alaska SHARED ${SOURCES})
   if(TARGET liballocs-build)
     add_dependencies(alaska liballocs-build)
@@ -370,6 +378,13 @@ if (ALASKA_ENABLE_TESTING)
 	# The cycle collector test only makes sense when cycle collection is built.
 	if(ALASKA_ENABLE_CYCLE_COLLECTION)
 		target_sources(alaska_test PRIVATE test/cycle_test.cpp)
+	endif()
+
+	# The typed free's bitmap of a uniqtype; the test makes uniqtypes by hand.
+	if(ALASKA_REFCOUNT_FREE STREQUAL "typed")
+		target_sources(alaska_test PRIVATE test/typed_layout_test.cpp rt/typed_layout.c)
+		set_source_files_properties(test/typed_layout_test.cpp rt/typed_layout.c PROPERTIES
+			INCLUDE_DIRECTORIES "${ALASKA_LIBALLOCS_PREFIX}/contrib/liballocstool/include")
 	endif()
 
 	# The reuse cache is gated on refcount (see ThreadCache); its test needs the same.
