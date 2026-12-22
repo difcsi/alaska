@@ -285,6 +285,11 @@ done
 [ "$PLAIN" == "true" ] && phase="plain"
 # Only for the bitcode the pipeline below transforms.
 BC_FLAGS=(-Xclang -disable-O0-optnone -fno-slp-vectorize -fno-discard-value-names)
+# gclang builds each object twice: the bitcode, which must stay unoptimized, and
+# the object the first link below uses. That one gets clang's passes: without the
+# always-inliner it calls always_inline functions a library need not export
+# (libstdc++'s basic_string::_M_use_local_data), and the link fails.
+export LLVM_BITCODE_GENERATION_FLAGS="-Xclang -disable-llvm-passes ${LLVM_BITCODE_GENERATION_FLAGS:-}"
 COLLECT_CLANG_ARGS+=(-gdwarf-4)
 # COLLECT_CLANG_ARGS+=("$OPT ")
 
@@ -316,7 +321,7 @@ elif [ "$phase" = "reloc" ]; then
 	$CLANG -no-pie -Wno-unused-command-line-argument "${COLLECT_CLANG_ARGS[@]}" ${LDFLAGS}
 	exit $?
 elif [ "$phase" = "compile" ]; then
-	$GCLANG -O1 -Xclang -disable-llvm-passes -Wno-unused-command-line-argument "-I${PFX}/include" -c "${COLLECT_CLANG_ARGS[@]}" "${BC_FLAGS[@]}" "${ALASKA_CFG_FLAGS[@]}"
+	$GCLANG -O1 -Wno-unused-command-line-argument "-I${PFX}/include" -c "${COLLECT_CLANG_ARGS[@]}" "${BC_FLAGS[@]}" "${ALASKA_CFG_FLAGS[@]}"
 	exit
 else
 
@@ -327,7 +332,7 @@ else
 
 	# If the program is being linked, link it as the user requests, then
 	# use get-bc to run our pass on it behind the scenes :)
-	$GCLANG -O1 -Xclang -disable-llvm-passes -Wno-unused-command-line-argument "-I${PFX}/include" "${COLLECT_CLANG_ARGS[@]}" "${BC_FLAGS[@]}" "${ALASKA_CFG_FLAGS[@]}" ${LDFLAGS}
+	$GCLANG -O1 -Wno-unused-command-line-argument "-I${PFX}/include" "${COLLECT_CLANG_ARGS[@]}" "${BC_FLAGS[@]}" "${ALASKA_CFG_FLAGS[@]}" ${LDFLAGS}
 
 	get-bc "$OUTFILE" >/dev/null
 	TMPFILE="${OUTFILE}.bc"
