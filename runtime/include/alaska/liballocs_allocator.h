@@ -45,6 +45,12 @@ int alaska_liballocs_held(void *backing_base) __attribute__((weak));
 // whose site was never looked up has none yet.
 struct alaska_type_layout;
 const struct alaska_type_layout *alaska_typed_layout_of(void *backing_base) __attribute__((weak));
+// With the world stopped: is the object's type yet to be looked up, which cannot be done now? The
+// barrier then leaves it be until alaska_typed_look_up_pending, called once the world runs again,
+// has done it: how many of the sites met it found. A site liballocs still knows nothing of then is
+// untyped, and no longer waited for.
+int alaska_typed_pending(void *backing_base) __attribute__((weak));
+int alaska_typed_look_up_pending(void) __attribute__((weak));
 // Each free counts itself, for ALASKA_TYPED_FREE_STATS=1's line at exit; an untyped one also
 // warns, once. No lock, no allocation.
 void alaska_typed_free_typed(void) __attribute__((weak));

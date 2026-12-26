@@ -157,6 +157,12 @@ namespace alaska {
 #if ALASKA_REFCOUNT_FREE_TYPED
     // The typed free's edges, as ThreadCache's deferred free walks them: only the words the
     // object's type marks, over the size asked for.
+    // One whose type nobody has asked for yet has no edges in this collection, which keeps what
+    // it points to, and is looked at again once the type is known.
+    if (&alaska_typed_pending && alaska_typed_pending(words)) {
+      watched_roots.add(m);
+      return;
+    }
     const alaska_type_layout *l = &alaska_typed_layout_of ? alaska_typed_layout_of(words) : nullptr;
     // A huge object's size is the size asked for already.
     auto *page = rt.heap.pt.get_unaligned(words);

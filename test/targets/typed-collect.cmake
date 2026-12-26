@@ -1,7 +1,7 @@
 # typed-collect: the cycle collector follows only the words an object's type marks as pointers:
 # a typed cycle is freed, one through an untyped object is not, and a long holding a live
 # handle's bits is no edge, so that handle survives with its count unchanged; a word
-# past an object's type is none either; the edges this loses are warned of once. Runs with
+# past an object's type is none either; an object's type need not have been asked for before. The edges this loses are warned of once. Runs with
 # ALASKA_RECLAIM_TRACE=1, its lines in run.stderr. Skips unless ALASKA_REFCOUNT_FREE is typed.
 if(ALASKA_REFCOUNT_FREE STREQUAL "typed")
   add_custom_target(typed-collect

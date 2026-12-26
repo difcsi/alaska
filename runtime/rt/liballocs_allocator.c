@@ -542,15 +542,55 @@ void alaska_liballocs_type_object(void *backing_base, int is_realloc)
 }
 
 #if ALASKA_REFCOUNT_FREE_TYPED
+/* NULL: none (as alaska_liballocs_type_object). */
+static struct insert *trailer_of_sized(void *backing_base, unsigned long size)
+{
+	return !live || !backing_base || size < sizeof (struct insert) ? NULL
+		: insert_for_chunk_and_caller_usable_size(backing_base,
+			caller_usable_size_for_chunk_and_usable_size(backing_base, size));
+}
+
+/* Sites the barrier met before anyone looked them up: it may not ask liballocs. The barrier's
+ * thread only, or whoever forces one, under init.cpp's gc_lock. */
+#define MAX_PENDING 256
+static struct { const void *site; _Bool tried; } pending[MAX_PENDING];
+static unsigned n_pending;
+
+int alaska_typed_pending(void *backing_base)
+{
+	struct insert *t = live && backing_base
+		? trailer_of_sized(backing_base, alaska_object_size_of_base(backing_base)) : NULL, ins;
+	if (!t || !alaska_stopped_the_world() || look_up(t, &ins)) return 0;
+	const void *site = (const void *)(uintptr_t) ins.initial.alloc_site;
+	for (unsigned i = 0; i < n_pending; ++i)
+		if (pending[i].site == site) return !pending[i].tried;
+	if (n_pending == MAX_PENDING) return 0;
+	pending[n_pending].site = site;
+	pending[n_pending++].tried = 0;
+	return 1;
+}
+
+int alaska_typed_look_up_pending(void)
+{
+	int found = 0;
+	unsigned kept = 0;
+	for (unsigned i = 0; i < n_pending; ++i)
+	{
+		struct site_entry e;
+		if (site_resolve(pending[i].site, __atomic_load_n(&unloads, __ATOMIC_ACQUIRE), &e)) { ++found; continue; }
+		/* In no file liballocs knows, now that it could have been told. */
+		pending[kept].site = pending[i].site;
+		pending[kept++].tried = 1;
+	}
+	n_pending = kept;
+	return found;
+}
+
 const struct alaska_type_layout *alaska_typed_layout_of(void *backing_base)
 {
 	if (!live || !backing_base) return NULL;
-	unsigned long size = alaska_object_size_of_base(backing_base);
-	/* No trailer (as alaska_liballocs_type_object). */
-	if (size < sizeof (struct insert)) return NULL;
-	struct insert ins;
-	if (!look_up(insert_for_chunk_and_caller_usable_size(backing_base,
-		caller_usable_size_for_chunk_and_usable_size(backing_base, size)), &ins)) return NULL;
+	struct insert *t = trailer_of_sized(backing_base, alaska_object_size_of_base(backing_base)), ins;
+	if (!t || !look_up(t, &ins)) return NULL;
 	if (!ins.with_type.uniqtype_shifted) return NULL;
 	/* -1: unknown; the field holds no id past the table. */
 	if (ins.with_type.alloc_site_id < 0) return NULL;
