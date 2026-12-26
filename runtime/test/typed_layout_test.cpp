@@ -205,6 +205,18 @@ TEST(TypedLayout, Uninterpretable) {
   EXPECT_EQ(alaska_type_layout_build(many(flexible()), 0, &l), -1);
 }
 
+TEST(TypedLayout, Uninterpreted) {
+  // allocscc's type of what it cannot tell, and a char's, of its size.
+  auto *byte = base(1);
+  byte->un.base.enc = 0;
+  struct alaska_type_layout l;
+  EXPECT_EQ(alaska_type_layout_build(many(byte), 0, &l), -1);
+  EXPECT_EQ(alaska_type_layout_build(byte, 0, &l), -1);
+  auto c = build(many(base(1)));
+  EXPECT_EQ(c.elem_bytes, 1u);
+  EXPECT_FALSE(c.elem_has_pointers);
+}
+
 TEST(TypedLayout, SumOfSizes) {
   // n * sizeof (long) + n * sizeof (void *), either way round, sizeof (T) + n * sizeof (void *),
   // and one more: the object may hold them in another order.
