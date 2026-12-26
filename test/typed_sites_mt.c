@@ -22,7 +22,7 @@ struct alaska_type_layout {
   uint32_t elem_bytes, tail_elem_bytes;
   const uint64_t *elem_map, *tail_map;
   uint64_t elem_inline, tail_inline;
-  uint8_t elem_has_pointers, tail_has_pointers;
+  uint8_t elem_has_pointers, tail_has_pointers, is_array;
 };
 extern const struct alaska_type_layout *alaska_typed_layout_of(void *backing_base);
 

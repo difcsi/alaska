@@ -60,6 +60,9 @@ namespace {
     return u;
   }
 
+  // T[], as liballocs gives malloc(n * sizeof (T)).
+  struct uniqtype *many(struct uniqtype *t) { return array(t, UNIQTYPE_ARRAY_LENGTH_UNBOUNDED); }
+
   struct alaska_type_layout build(const struct uniqtype *t) {
     struct alaska_type_layout l;
     memset(&l, 0, sizeof l);
@@ -94,7 +97,7 @@ TEST(TypedLayout, PointerAndLong) {
 TEST(TypedLayout, NoPointers) {
   // { long a[70]; char c[8]; }, over the inline map, and { void *p; char tail[]; }: their
   // maps mark nothing, so no walk reads them.
-  auto l = build(composite(568, {{array(base(8), 70), 0}, {array(base(1), 8), 560}}));
+  auto l = build(many(composite(568, {{array(base(8), 70), 0}, {array(base(1), 8), 560}})));
   EXPECT_EQ(l.elem_bytes, 568u);
   EXPECT_NE(l.elem_map, &l.elem_inline);
   EXPECT_FALSE(l.elem_has_pointers);
@@ -196,15 +199,29 @@ TEST(TypedLayout, Uninterpretable) {
   auto *odd = base(8);
   odd->un.info.kind = 0xe;
   EXPECT_EQ(alaska_type_layout_build(composite(16, {{ptr(), 0}, {odd, 8}}), &l), -1);
+  // An array of structs that end in a flexible array.
+  EXPECT_EQ(alaska_type_layout_build(many(flexible()), &l), -1);
 }
 
 TEST(TypedLayout, WalkRepeats) {
-  auto l = build(pointer_and_long());
+  auto l = build(many(pointer_and_long()));
   EXPECT_EQ(walk(l, 48), (std::vector<size_t>{0, 2, 4}));
 }
 
-TEST(TypedLayout, WalkCharTail) {
+TEST(TypedLayout, WalkOnce) {
+  // offsetof (T, m) + n is one T, though it is a multiple of T's size.
   auto l = build(pointer_and_long());
+  EXPECT_EQ(walk(l, 48), (std::vector<size_t>{0}));
+  // { void *p; long n; char data[8]; } + 24.
+  auto d = build(composite(24, {{ptr(), 0}, {base(8), 8}, {array(base(1), 8), 16}}));
+  EXPECT_EQ(walk(d, 24 * 2), (std::vector<size_t>{0}));
+  // { void *tail[]; } is all array.
+  auto t = build(composite(UINT_MAX, {{many(ptr()), 0}}));
+  EXPECT_EQ(walk(t, 24), (std::vector<size_t>{0, 1, 2}));
+}
+
+TEST(TypedLayout, WalkCharTail) {
+  auto l = build(many(pointer_and_long()));
   EXPECT_EQ(walk(l, 21), (std::vector<size_t>{0}));
 }
 

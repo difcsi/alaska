@@ -8,12 +8,14 @@
 // layout, from its trailer: a node's and a huge array of nodes' (no handle) is the node's, a
 // byte buffer's marks nothing, the others have none (one whose type is too big to lay out is
 // warned of). Each object is then counted as the free
-// will (alaska_typed_free_typed/_untyped), which warns once of the untyped. A library's unload
+// will (alaska_typed_free_typed/_untyped), which warns once of the untyped. offsetof
+// (T, m) + n is one T, not an array of them. A library's unload
 // takes nothing from the other sites. Run with
 // `no-preload` (liballocs not loaded): no object has a type, nor a layout.
 //
 // The same file builds the helper library (-DUNTYPED_LIB, the alaska driver alone).
 #include <alaska.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +30,18 @@ void *ts_untyped_alloc(size_t n) { return malloc(n); }
 struct node {
   void *p;
   long n;
+};
+
+struct off {
+  void *p;
+  long n;
+  char data[8];
+};
+
+struct flex {
+  long n;
+  void *p;
+  struct node *tail[];
 };
 
 struct allocator;
@@ -69,24 +83,27 @@ struct alaska_type_layout {
   uint32_t elem_bytes, tail_elem_bytes;
   const uint64_t *elem_map, *tail_map;
   uint64_t elem_inline, tail_inline;
-  uint8_t elem_has_pointers, tail_has_pointers;
+  uint8_t elem_has_pointers, tail_has_pointers, is_array;
 };
 extern const struct alaska_type_layout *alaska_typed_layout_of(void *backing_base);
 extern void alaska_typed_free_typed(void);
 extern void alaska_typed_free_untyped(void);
 
 // libalaska's layout of `h`'s object: elem bytes, word 0 of the map (all of it, and whether it
-// marks anything), no tail; elem 0 for none.
-static void check_layout(const char *form, void *h, uint32_t elem, uint64_t map) {
+// marks anything), whether it repeats, the bytes of the tail's element (one pointer: 8; 0: no
+// tail); elem 0 for none.
+static void check_shape(const char *form, void *h, uint32_t elem, uint64_t map, int is_array, uint32_t tail) {
   if (no_preload) elem = 0;
   const struct alaska_type_layout *l = alaska_typed_layout_of(alaska_translate(h));
-  int ok = elem ? l && l->elem_bytes == elem && !l->tail_elem_bytes && l->elem_map && l->elem_map[0] == map &&
-                      l->elem_has_pointers == (map != 0)
+  int ok = elem ? l && l->elem_bytes == elem && l->elem_map && l->elem_map[0] == map &&
+                      l->elem_has_pointers == (map != 0) && l->is_array == is_array &&
+                      l->tail_elem_bytes == tail && (!tail || l->tail_map[0] == 1)
                 : !l;
   printf("[typed-sites] %s layout of %s", ok ? "PASS:" : "FAIL:", form);
   if (!ok && l)
-    printf(": %u bytes, map %#llx, tail %u (want %u, %#llx)", l->elem_bytes,
-        l->elem_map ? (unsigned long long)l->elem_map[0] : 0ull, l->tail_elem_bytes, elem, (unsigned long long)map);
+    printf(": %u bytes, map %#llx, array %d, tail %u (want %u, %#llx, %d, %u)", l->elem_bytes,
+        l->elem_map ? (unsigned long long)l->elem_map[0] : 0ull, l->is_array, l->tail_elem_bytes, elem,
+        (unsigned long long)map, is_array, tail);
   else if (!ok)
     printf(": none (want %u bytes, map %#llx)", elem, (unsigned long long)map);
   printf("\n");
@@ -95,10 +112,15 @@ static void check_layout(const char *form, void *h, uint32_t elem, uint64_t map)
   else alaska_typed_free_untyped();
 }
 #else
-static void check_layout(const char *form, void *h, uint32_t elem, uint64_t map) {
-  (void)form, (void)h, (void)elem, (void)map;
+static void check_shape(const char *form, void *h, uint32_t elem, uint64_t map, int is_array, uint32_t tail) {
+  (void)form, (void)h, (void)elem, (void)map, (void)is_array, (void)tail;
 }
 #endif
+
+// An array's, with no tail.
+static void check_layout(const char *form, void *h, uint32_t elem, uint64_t map) {
+  check_shape(form, h, elem, map, 1, 0);
+}
 
 static void *(*volatile alloc_fn)(size_t) = malloc;
 
@@ -126,6 +148,18 @@ __attribute__((noinline)) static void sites(int argc) {
   free(buf);
   free(ind);
   free(obj);
+}
+
+__attribute__((noinline)) static void one_type(int argc) {
+  size_t n = 2 + (size_t)argc;
+  struct off *off = malloc(offsetof(struct off, data) + 48);
+  struct flex *flex = malloc(sizeof(struct flex) + n * 8);
+  off->n = flex->n = 0;  // so the types are in the program's metadata
+  check("offsetof site", off, "off");
+  check_shape("offsetof site", off, sizeof(struct off), 0x1, 0, 0);
+  check_shape("site of a flexible array", flex, sizeof(struct flex), 0x2, 0, 8);
+  free(flex);
+  free(off);
 }
 
 // A type the typed free cannot lay out, an element over 16 MiB: untyped, and warned of.
@@ -171,6 +205,7 @@ int main(int argc, char **argv) {
   printf("[typed-sites] ALASKA_REFCOUNT_FREE is not typed: skipping the layout checks.\n");
 #endif
   sites(argc);
+  one_type(argc);
   unlaid();
   untyped_lib();
 #if ALASKA_REFCOUNT_FREE_TYPED
