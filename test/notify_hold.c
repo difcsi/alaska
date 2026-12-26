@@ -1,7 +1,8 @@
-// Integration test: an object stays in place while alaska asks liballocs for its site's type.
+// Integration test: an object stays in place while halloc or hrealloc asks liballocs for its type.
 //
-// halloc and hrealloc find the object's trailer from its raw address, and write the type of the
-// allocation site there. A site not seen before is first looked up in liballocs, which takes its own
+// They do so when liballocs does not say when a library is unloaded, as this program does not; else
+// the first query asks. They find the object's trailer from its raw address, and leave the type of the
+// allocation site there. The site is first looked up in liballocs, which takes its own
 // locks. Under liballocs every system call is trapped, and a barrier scans a thread parked in one
 // from the stack pointer systrap saved (__systrap_current_saved_sp), without its registers, which
 // are the trap's: a handle the runtime keeps only in a register across the lookup is not found. This
@@ -40,7 +41,8 @@ static __thread void *saved_sp;  // set: parked in a "trapped system call"
 void *__systrap_current_saved_sp(void) { return saved_sp; }
 
 extern unsigned long alaska_object_size(void *backing);
-extern void alaska_liballocs_type_object(void *backing_base, int is_realloc);
+extern void alaska_liballocs_init(void);
+extern int alaska_liballocs_held(void *backing_base);
 
 static uintptr_t fillers[FILLERS];  // handle ^ MASK
 static int armed;                   // the next lookup parks
@@ -64,12 +66,15 @@ __attribute__((noinline)) static void fill(size_t size) {
 }
 
 // liballocs, as far as libalaska asks it: loaded and initialised, knowing no mapping (libalaska
-// says so on stderr), with no lifetime policies, and one type for every site.
+// says so on stderr) but every site's file, with no lifetime policies, and one type for every site.
 _Bool __liballocs_is_initialized = 1;
 void __liballocs_global_init(void) {}
 __thread void *volatile __current_allocsite;  // the compiler takes malloc not to read it
 char __mmap_allocator[1024];
-void *__lookup_bigalloc_from_root(const void *addr, void *a, void **out) { return NULL; }
+char __static_file_allocator[1024];
+void *__lookup_bigalloc_from_root(const void *addr, void *a, void **out) {
+  return a == __static_file_allocator ? a : NULL;
+}
 static _Alignas(16) char type[64];
 static struct allocsite_entry {
   unsigned long allocsite_vaddr;
@@ -77,15 +82,17 @@ static struct allocsite_entry {
 } the_entry = {0, type};
 unsigned short __liballocs_allocsite_id(const void *site) { return SITE_ID; }
 
-// The stack pointer where halloc or hrealloc called alaska_liballocs_type_object: the frame after it
-// in a backtrace has it as its CFA.
+// The stack pointer where halloc or hrealloc called into libalaska's liballocs allocator (its file has
+// its functions between these two): the frame after its last one in a backtrace has it as its CFA.
 static _Unwind_Reason_Code find_sp(struct _Unwind_Context *c, void *arg) {
   void **sp = arg;
-  if (*sp) {
+  uintptr_t f = _Unwind_GetRegionStart(c);
+  if (f >= (uintptr_t)alaska_liballocs_init && f <= (uintptr_t)alaska_liballocs_held) {
+    *sp = c;
+  } else if (*sp) {
     *sp = (void *)_Unwind_GetCFA(c);
     return _URC_END_OF_STACK;
   }
-  if (_Unwind_GetRegionStart(c) == (uintptr_t)alaska_liballocs_type_object) *sp = c;
   return _URC_NO_REASON;
 }
 
@@ -98,7 +105,7 @@ struct allocsite_entry *__liballocs_find_allocsite_entry_at(const void *site) {
     void *sp = NULL;
     _Unwind_Backtrace(find_sp, &sp);
     if (!sp) {
-      printf("[notify_hold] FAIL: no alaska_liballocs_type_object on the stack\n");
+      printf("[notify_hold] FAIL: libalaska's liballocs allocator is not on the stack\n");
       exit(1);
     }
     saved_sp = sp;

@@ -176,7 +176,7 @@ __attribute__((noinline)) static void realloc_type(void) {
   realloc_slot = n;
   lq_untyped_realloc(&realloc_slot, 2 * sizeof(struct node));
   void *m = realloc_slot;
-  int ok = is(m, 2 * sizeof(struct node), "node");
+  int ok = is(m, 2 * sizeof(struct node), NULL);  // the realloc's type, as with liballocs' malloc
   if (!ok) {
     char w[600];
     snprintf(w, sizeof w, "untyped realloc: %s", why);
