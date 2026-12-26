@@ -17,6 +17,8 @@
 # alaska driver or the frees come out untyped, GAP is dropped and the reason printed.
 # Env: BENCH_SRC (dir holding Olden/ and GAP/, default <repo>/bench/src), CHECK_ONLY=1 (only the
 # GAP check, no timing, no load check), KERNELS_OLDEN (default: all but bh).
+# Refuses two prefixes of different store designs (alaska-config's ALASKA_REFCOUNT_STORE_DESIGN_*):
+# their difference would be the stores' too.
 # Refuses to run when the 1-minute load average is above 2, before building and again before the timed
 # loop. Failed runs stay in the CSV (rc != 0) but are left out of the medians. Exit 2: bad arguments/prefixes.
 set -euo pipefail
@@ -30,11 +32,26 @@ load_ok() {
   awk -v l="$load" 'BEGIN{exit !(l > 2)}' && { echo "bench_typed_free: load average $load > 2, machine is busy: not timing" >&2; return 1; }
   return 0
 }
+OLDEN_ARGS_treeadd="20"; OLDEN_ARGS_bisort="200000"; OLDEN_ARGS_mst="500"; OLDEN_ARGS_em3d="256 250 35"
+OLDEN_ARGS_health="8 15 1"; OLDEN_ARGS_perimeter="9"; OLDEN_ARGS_power=""; OLDEN_ARGS_tsp="102400"
+OLDEN_ARGS_voronoi="10000 20 32 7"; OLDEN_ARGS_bh="20000 20"
+KERNELS_OLDEN="${KERNELS_OLDEN:-treeadd bisort mst em3d health perimeter power tsp voronoi}"
+for k in $KERNELS_OLDEN; do
+  a="OLDEN_ARGS_$k"
+  [ -n "${!a+set}" ] || die "KERNELS_OLDEN: no arguments known for '$k' (set OLDEN_ARGS_$k in $0)"
+done
 [ -n "${CHECK_ONLY:-}" ] || load_ok || exit 3
 CONS="$(realpath -m "$1")"; TYPED="$(realpath -m "$2")"; LA="$(realpath -m "$3")"
 for f in "$CONS/bin/alaska" "$TYPED/bin/alaska" "$LA/tools/lang/c/bin/allocscc" "$LA/tools/lang/c++/bin/allocsc++" "$LA/lib/liballocs_preload.so"; do
   [ -e "$f" ] || die "missing $f (check the prefix / liballocs tree arguments)"
 done
+store_design() {
+  "$1/bin/alaska-config" --cflags | sed -n 's/^-DALASKA_REFCOUNT_STORE_DESIGN_\([A-Z]*\)=1$/\1/p' | tr A-Z a-z
+}
+CONS_DESIGN="$(store_design "$CONS")"; TYPED_DESIGN="$(store_design "$TYPED")"
+[ -n "$CONS_DESIGN" ] || die "$CONS/bin/alaska-config names no store design (ALASKA_REFCOUNT_STORE_DESIGN)"
+[ "$CONS_DESIGN" = "$TYPED_DESIGN" ] || die "the prefixes' store designs differ: $CONS is $CONS_DESIGN, $TYPED is" \
+  "${TYPED_DESIGN:-none}. Configure both with the same -DALASKA_REFCOUNT_STORE_DESIGN"
 case "$RUNS" in ''|*[!0-9]*|0) die "runs must be a positive integer, got '$RUNS'" ;; esac
 SRC="$(realpath -m "${BENCH_SRC:-$REPO/bench/src}")"
 OLDEN="$SRC/Olden/MultiSource/Benchmarks/Olden"
@@ -115,14 +132,12 @@ check_gap || GAP_OK=0
 # --- build everything
 declare -A BIN ARGS CWD
 KERNELS=()
-OLDEN_ARGS_treeadd="20"; OLDEN_ARGS_bisort="200000"; OLDEN_ARGS_mst="500"; OLDEN_ARGS_em3d="256 250 35"
-OLDEN_ARGS_health="8 15 1"; OLDEN_ARGS_perimeter="9"; OLDEN_ARGS_power=""; OLDEN_ARGS_tsp="102400"
-OLDEN_ARGS_voronoi="10000 20 32 7"
-for k in ${KERNELS_OLDEN:-treeadd bisort mst em3d health perimeter power tsp voronoi}; do
+for k in $KERNELS_OLDEN; do
+  flags=; [ "$k" = bh ] && flags=-fcommon
   for v in cons typed; do
     pfx=$CONS; [ $v = typed ] && pfx=$TYPED
     mkdir -p "$OUT/bin/$v"
-    if ! build_c "$pfx" "$OUT/bin/$v/olden-$k" "$OLDEN/$k"/*.c -I"$OLDEN/$k" >"$OUT/build-olden-$k-$v.log" 2>&1; then
+    if ! build_c "$pfx" "$OUT/bin/$v/olden-$k" "$OLDEN/$k"/*.c -I"$OLDEN/$k" $flags >"$OUT/build-olden-$k-$v.log" 2>&1; then
       echo "bench_typed_free: Olden $k ($v) failed to build (see $OUT/build-olden-$k-$v.log), dropped"; continue 2
     fi
   done
