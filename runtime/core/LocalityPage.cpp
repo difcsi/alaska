@@ -192,6 +192,29 @@ namespace alaska {
     return md->size - ALASKA_LIBALLOCS_INSERT_RESERVE - md->pad;
   }
 
+  void *LocalityPage::object_base(void *ptr) {
+    if (ptr < data || ptr >= data_bump_next) return nullptr;
+    // The metadata is in address order: find the last object starting at or before ptr.
+    int lo = 0, hi = num_allocated();
+    while (hi - lo > 1) {
+      int mid = lo + (hi - lo) / 2;
+      if (get_ptr(mid) <= ptr)
+        lo = mid;
+      else
+        hi = mid;
+    }
+    auto md = get_md(lo);
+    if (!md->allocated) return nullptr;
+    void *base = md->get_data();
+    if (ptr < base || (uintptr_t)ptr >= (uintptr_t)base + md->size) return nullptr;
+    return base;
+  }
+
+  alaska::Mapping *LocalityPage::mapping_of(void *ptr) {
+    auto md = find_md(ptr);
+    return md->allocated ? md->mapping : nullptr;
+  }
+
 
 
   void LocalityPage::dump_html(FILE *stream) {
