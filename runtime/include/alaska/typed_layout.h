@@ -25,6 +25,7 @@ struct alaska_type_layout {
   const uint64_t *tail_map;   /* the same for the tail element; NULL if none */
   uint64_t elem_inline, tail_inline; /* storage when the map fits in 64 words */
   uint8_t elem_has_pointers, tail_has_pointers; /* a map marks anything: a char array walks nothing */
+  uint8_t is_array;           /* the element repeats; else there is one, and what follows is unknown */
 };
 
 // 0, or -1: untyped (out->elem_bytes 0). Allocates (libalaska's internal heap) for a
@@ -36,10 +37,10 @@ int alaska_type_layout_build(const struct uniqtype *t, struct alaska_type_layout
 
 namespace alaska {
   // f(word index) for each marked word of an object of object_bytes, by its layout:
-  // the element repeated when object_bytes is a whole multiple of it, else the first
-  // element only; with a flexible tail, the fixed part, then the tail element repeated
-  // to the end. Never a word past object_bytes, nor one not 8-aligned. No allocation,
-  // no lock.
+  // an array's element repeated when object_bytes is a whole multiple of it, else the
+  // first element only; with a flexible tail, the fixed part, then the tail element
+  // repeated to the end. Never a word past object_bytes, nor one not 8-aligned. No
+  // allocation, no lock.
   template <typename F>
   void for_each_pointer_word(const alaska_type_layout &l, size_t object_bytes, F f) {
     // The marked words of one element of `bytes` (map) at byte `at`.
@@ -54,7 +55,7 @@ namespace alaska {
     size_t eb = l.elem_bytes;
     if (eb == 0) return;
     if (l.tail_elem_bytes == 0) {
-      size_t n = object_bytes % eb == 0 ? object_bytes / eb : 1;
+      size_t n = l.is_array && object_bytes % eb == 0 ? object_bytes / eb : 1;
       if (!l.elem_has_pointers) return;
       for (size_t r = 0; r < n; r++) each(l.elem_map, eb, r * eb);
       return;

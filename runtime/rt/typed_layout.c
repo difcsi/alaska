@@ -18,6 +18,8 @@
  * anywhere but as that tail, an unbounded composite without one, a member at an
  * absolute address (a frame's). Untyped leaks the object's children; a wrong map frees
  * a live one.
+ *
+ * T is an array only as T[]: allocscc gives offsetof (T, m) + n plain T.
  */
 
 #include <stdint.h>
@@ -178,13 +180,25 @@ static int build_map(const struct uniqtype *t, unsigned long bytes, int skip,
 	return 0;
 }
 
+static int untyped(struct alaska_type_layout *out)
+{
+	if (out->elem_map && out->elem_map != &out->elem_inline && out->elem_map != out->tail_map)
+		alaska_internal_free((void *) out->elem_map);
+	if (out->tail_map && out->tail_map != &out->tail_inline)
+		alaska_internal_free((void *) out->tail_map);
+	memset(out, 0, sizeof *out);
+	return -1;
+}
+
 int alaska_type_layout_build(const struct uniqtype *t, struct alaska_type_layout *out)
 {
 	memset(out, 0, sizeof *out);
-	if (!t) return -1;
 	/* malloc(n * sizeof (T)) as T[]: the element is T. */
-	if (unbounded_array(t)) t = t->related[0].un.t.ptr;
-	if (!t || unbounded_array(t)) return -1;
+	if (t && unbounded_array(t)) {
+		t = t->related[0].un.t.ptr;
+		out->is_array = 1;
+	}
+	if (!t || unbounded_array(t)) return untyped(out);
 
 	/* A flexible trailing array: the member at the greatest offset, unbounded or of no
 	 * elements (GNU T tail[0]); a struct's, not a union's, whose arms all start at 0. */
@@ -200,15 +214,17 @@ int alaska_type_layout_build(const struct uniqtype *t, struct alaska_type_layout
 			tail = last;
 			fixed = t->related[last].un.memb.off;
 			te = m->related[0].un.t.ptr;
-			if (!te || unbounded_array(te) || te->pos_maxoff == UINT_MAX) return -1;
-			if (te->pos_maxoff == 0 || te->pos_maxoff > MAX_BYTES) return -1;
+			if (!te || unbounded_array(te) || te->pos_maxoff == UINT_MAX) return untyped(out);
+			if (te->pos_maxoff == 0 || te->pos_maxoff > MAX_BYTES) return untyped(out);
 		}
 	}
-	if (fixed == UINT_MAX || fixed > MAX_BYTES) return -1;
+	/* An array of these is not C: which of them the tail follows is unknown. */
+	if (te && out->is_array) return untyped(out);
+	if (fixed == UINT_MAX || fixed > MAX_BYTES) return untyped(out);
 
 	if (te) {
 		if (build_map(te, te->pos_maxoff, -1, &out->tail_inline, &out->tail_map, &out->tail_has_pointers))
-			return -1;
+			return untyped(out);
 		out->tail_elem_bytes = te->pos_maxoff;
 		/* No fixed part: the first element is the tail's. */
 		if (fixed == 0) {
@@ -216,15 +232,12 @@ int alaska_type_layout_build(const struct uniqtype *t, struct alaska_type_layout
 			out->elem_map = out->tail_map == &out->tail_inline ? &out->elem_inline : out->tail_map;
 			out->elem_bytes = out->tail_elem_bytes;
 			out->elem_has_pointers = out->tail_has_pointers;
+			out->is_array = 1;
 			return 0;
 		}
 	}
-	if (fixed == 0 || build_map(t, fixed, tail, &out->elem_inline, &out->elem_map, &out->elem_has_pointers)) {
-		if (out->tail_map && out->tail_map != &out->tail_inline)
-			alaska_internal_free((void *) out->tail_map);
-		memset(out, 0, sizeof *out);
-		return -1;
-	}
+	if (fixed == 0 || build_map(t, fixed, tail, &out->elem_inline, &out->elem_map, &out->elem_has_pointers))
+		return untyped(out);
 	out->elem_bytes = fixed;
 	return 0;
 }
