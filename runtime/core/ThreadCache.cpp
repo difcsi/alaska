@@ -662,12 +662,15 @@ namespace alaska {
           // A handle's object is in a page, never huge (those bypass the queue above).
           auto *page = this->runtime.heap.pt.get_unaligned(words);
           ALASKA_ASSERT(page != nullptr, "a queued handle's object is in a heap page");
-          alaska::for_each_pointer_word(*l, page->requested_size_of(words), [&](size_t i) {
-            void *w = words[i];
-            if (w == nullptr) return;
-            alaska::Mapping *cm = alaska::Mapping::from_handle_safe(w);
-            if (this->runtime.handle_table.is_live_handle(cm)) deferred_child_decs.push(w);
+          size_t bytes = page->requested_size_of(words);
+          auto held = [&](size_t i) {
+            return words[i] != nullptr &&
+                   this->runtime.handle_table.is_live_handle(alaska::Mapping::from_handle_safe(words[i]));
+          };
+          alaska::for_each_pointer_word(*l, bytes, [&](size_t i) {
+            if (held(i)) deferred_child_decs.push(words[i]);
           });
+          alaska::warn_past_type(*l, bytes, 0, bytes / 8, held);
         }
       }
 #else

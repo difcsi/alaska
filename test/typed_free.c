@@ -13,12 +13,22 @@
 //   huge:              5000 of struct s, a huge object (no handle): every child drops;
 //   realloc_grow:      2 of struct s grown by hrealloc to 6000 (huge): every child drops;
 //   compacted:         a struct s compaction moved: its child drops;
+//   offsetof_once:     offsetof (struct off, data) + 48 bytes, twice struct off's size: the one
+//                      struct off is walked, a long past it holding a handle is not decremented;
+//   flexible:          a struct flex and 3 of its flexible array: every child drops;
+//   sizes_added:       n * sizeof (long) + n * sizeof (struct s *), the longs holding handles, in
+//                      no known order: neither they nor the children drop;
+//   hack_added:        sizeof (struct hack) + 2 * sizeof (struct s *), which its trailing array
+//                      goes on into: every child drops;
+//   no_sizeof:         a struct s of a size that names no type: its child does not drop;
+//   realloc_no_sizeof: 2 of struct s grown by such a realloc to 4: every child drops;
 //   untyped:           a struct s from a library allocscc never saw: its child does not drop
 //                      (the target checks the one-time warning).
 // One PASS/FAIL line per check, naming it; exits non-zero on any FAIL.
 //
 // The same file builds the helper library (-DUNTYPED_LIB, the alaska driver alone).
 #include <alaska.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,11 +53,27 @@ struct s {
   void *p;
 };
 
+struct off {
+  void *p;
+  long n;
+  char data[16];
+};
+
+struct flex {
+  long x;
+  struct s *tail[];
+};
+
+struct hack {
+  long x;
+  struct s *tail[1];
+};
+
 extern void *tf_untyped_alloc(size_t n);
 
 #define HUGE 5000
 #define GROWN 6000
-#define KEEP (2 + 3 + 2 + HUGE + GROWN + 2)
+#define KEEP (2 + 3 + 2 + HUGE + GROWN + 2 + 2 + 3 + 4 + 3 + 1 + 4)
 #define FILLERS 256
 
 static int failed;
@@ -206,6 +232,71 @@ __attribute__((noinline)) static void compacted(void) {
   report("compacted", dropped(moved_kid, 1, 1), why);
 }
 
+__attribute__((noinline)) static void set_long(volatile long *o, long x) { *o = x; }
+__attribute__((noinline)) static void set_ptr(struct s **o, void *p) { *o = p; }
+
+__attribute__((noinline)) static void offsetof_once(void) {
+  struct off *o = halloc(offsetof(struct off, data) + 48);
+  int p = kid(), d = kid();
+  o->p = keep[p];
+  o->n = 0;
+  set_long((long *)(o + 1), (long)keep[d]);
+  counts(p, 2);
+  alaska_hfree_now(o);
+  int ok = dropped(p, 1, 1);
+  if (ok) ok = dropped(d, 1, 0);
+  report("offsetof_once", ok, why);
+}
+
+__attribute__((noinline)) static void flexible(void) {
+  struct flex *f = halloc(sizeof(struct flex) + 3 * 8);
+  int k = kids;
+  f->x = 0;
+  for (int i = 0; i < 3; i++) set_ptr(&f->tail[i], keep[kid()]);
+  counts(k, 3);
+  alaska_hfree_now(f);
+  report("flexible", dropped(k, 3, 1), why);
+}
+
+__attribute__((noinline)) static void sizes_added(size_t n) {
+  long *o = halloc(n * sizeof(long) + n * sizeof(struct s *));
+  int k = kids;
+  for (size_t i = 0; i < n; i++) set_long(&o[i], (long)keep[kid()]);
+  for (size_t i = 0; i < n; i++) set_ptr((struct s **)&o[n + i], keep[kid()]);
+  counts(k, 2 * n);
+  alaska_hfree_now(o);
+  report("sizes_added", dropped(k, 2 * n, 0), why);
+}
+
+__attribute__((noinline)) static void hack_added(size_t n) {
+  struct hack *h = halloc(sizeof(struct hack) + n * sizeof(struct s *));
+  int k = kids;
+  h->x = 0;
+  for (size_t i = 0; i < n + 1; i++) set_ptr(&h->tail[i], keep[kid()]);
+  counts(k, n + 1);
+  alaska_hfree_now(h);
+  report("hack_added", dropped(k, n + 1, 1), why);
+}
+
+__attribute__((noinline)) static void no_sizeof(size_t bytes) {
+  struct s *o = halloc(bytes);
+  int c = kid();
+  set_s(o, 0, keep[c]);
+  counts(c, 1);
+  alaska_hfree_now(o);
+  report("no_sizeof", dropped(c, 1, 0), why);
+}
+
+__attribute__((noinline)) static void realloc_no_sizeof(size_t bytes) {
+  struct s *r = hcalloc(2, sizeof(struct s));
+  int k = kids;
+  r = hrealloc(r, bytes);
+  for (int i = 0; i < 4; i++) set_s(&r[i], 0, keep[kid()]);
+  counts(k, 4);
+  alaska_hfree_now(r);
+  report("realloc_no_sizeof", dropped(k, 4, 1), why);
+}
+
 __attribute__((noinline)) static void untyped(void) {
   struct s *u = tf_untyped_alloc(sizeof(struct s));
   int c = kid();
@@ -224,6 +315,12 @@ int main(void) {
   huge();
   realloc_grow();
   compacted();
+  offsetof_once();
+  flexible();
+  sizes_added(2);
+  hack_added(2);
+  no_sizeof(16);
+  realloc_no_sizeof(64);
   untyped();
   return failed;
 }
