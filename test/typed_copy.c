@@ -19,10 +19,9 @@
 //                 have its p: that handle unchanged, the copied p rises;
 //   global:       over a global struct s whose p held child c: c unchanged, the copied p rises;
 //   locality:     over a typed struct s localize_structure moved into a locality page, whose p
-//                 held child c: c unchanged (the typed free cannot find such an object from an
-//                 address in it), the copied p rises.
-// One PASS/FAIL line per check, naming it; exits non-zero on any FAIL. The untyped, past_type,
-// global and locality copies leak the handle they overwrite, each warned of once (typed-copy.cmake). If
+//                 held child c: c falls, the copied p rises.
+// One PASS/FAIL line per check, naming it; exits non-zero on any FAIL. The untyped, past_type and
+// global copies leak the handle they overwrite, each warned of once (typed-copy.cmake). If
 // localize_structure does not move the object within 5 s, the locality check skips.
 // Without anchorage there are no locality pages: that check is left out.
 //
@@ -247,8 +246,7 @@ __attribute__((noinline)) static void locality(void) {
   uintptr_t was = raw_d();
   // Its barrier is not forced: it runs only past the last one's minimum interval (250 ms),
   // which the periodic barrier keeps renewing. Polled, for up to 5 s; the move is only the
-  // check's precondition, so on a machine too loaded for it the check skips, and so does
-  // typed-copy.cmake's check of its warning.
+  // check's precondition, so on a machine too loaded for it the check skips.
   int moved = 0;
   for (int t = 0; t < 1000 && !moved; t++) {
     usleep(5 * 1000);
@@ -261,7 +259,7 @@ __attribute__((noinline)) static void locality(void) {
   }
   counts();
   copy((struct s *)(g_d ^ MASK), src);
-  int ok = changed(c, 0);
+  int ok = changed(c, -1);
   if (ok) ok = changed(q, 1);
   report("locality", ok, why);
 }
