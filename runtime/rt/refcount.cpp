@@ -53,6 +53,7 @@ namespace alaska { size_t gc_barrier(alaska::ThreadCache &tc, bool collect, bool
 // in-library callers below (alaska_hfree_dec_children).
 extern "C" void alaska_inc_refcount(void *ptr);
 extern "C" void alaska_dec_refcount(void *ptr);
+extern "C" void alaska_dec_children_from(void *ptr, size_t from);
 
 
 extern "C" {
@@ -237,7 +238,10 @@ static inline bool word_is_live_handle(void *p) {
   return alaska::Runtime::get().handle_table.is_live_handle(m);
 }
 
-void alaska_hfree_dec_children(void *ptr) {
+void alaska_hfree_dec_children(void *ptr) { alaska_dec_children_from(ptr, 0); }
+
+// The same for the object's words from `from` on (a shrinking hrealloc: ThreadCache::hrealloc).
+void alaska_dec_children_from(void *ptr, size_t from) {
   // DEFAULT ON (opt out with ALASKA_NO_FREE_DEC=1): dropping an aggregate's outgoing
   // handle references on free is required for refcounts to actually reach 0 and be
   // reclaimed (a stored-once handle is otherwise inc'd but never dec'd). It is paired
@@ -271,7 +275,7 @@ void alaska_hfree_dec_children(void *ptr) {
   // Only decrement words that are validated live handles -- a raw word that merely
   // has the handle bit set is NOT safe to hand to dec_refcount (see above).
   size_t n = size / sizeof(void *);
-  for (size_t i = 0; i < n; i++) {
+  for (size_t i = from; i < n; i++) {
     if (words[i] != nullptr && word_is_live_handle(words[i])) alaska_dec_refcount(words[i]);
   }
   // `words` is ptr's raw backing, held live across this whole scan. The deferred drain and the

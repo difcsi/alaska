@@ -32,6 +32,8 @@ extern "C" void alaska_nullcount_forget(void *handle) __attribute__((weak));
 // reason as alaska_nullcount_forget above. Internally a no-op if ALASKA_NO_FREE_DEC is set.
 // Used by the deferred dec-on-free path (defer_free / drain_deferred).
 extern "C" void alaska_hfree_dec_children(void *handle) __attribute__((weak));
+// The same for the words from `from` on: the part a shrinking hrealloc cuts off.
+extern "C" void alaska_dec_children_from(void *handle, size_t from) __attribute__((weak));
 
 // The plain decrement barrier (rt/refcount.cpp), used by the record-at-enqueue drain to
 // replay the child decrements captured at enqueue time. Weak + address-guarded for the same
@@ -329,6 +331,15 @@ namespace alaska {
       memset((char *)data + copy_size, 0, slot - copy_size);
     };
 
+    // A shrink frees the part it cuts off: drop the references held there, as dec-on-free would.
+    // Before the old data goes. A handle cut in two is dropped too: what is left of it isn't one.
+    auto drop_cut = [&] {
+#if ALASKA_ENABLE_REFCOUNT
+      if (new_size < original_size && &alaska_dec_children_from)
+        alaska_dec_children_from(handle, new_size / sizeof(void *));
+#endif
+    };
+
 
     // So now we have the original data and size, we need to make a new allocation and copy things
     // across. This has four major cases:
@@ -358,6 +369,7 @@ namespace alaska {
       if (ALASKA_LIBALLOCS_INSERT_RESERVE && this->runtime.heap.huge_allocator.has_reserve())
         memcpy((char *)new_data + new_size, (char *)original_data + original_size,
                ALASKA_LIBALLOCS_INSERT_RESERVE);
+      drop_cut();                                                       // Drop what was cut off
       this->runtime.heap.huge_allocator.free(original_data);            // Free the original
       return_value = new_data;
     } else if (old_was_handle and not new_data_is_huge) {
@@ -385,6 +397,7 @@ namespace alaska {
                (char *) original_data + (original_size - ALASKA_LIBALLOCS_INSERT_RESERVE),
                ALASKA_LIBALLOCS_INSERT_RESERVE);
       }
+      drop_cut();                                            // Drop what was cut off
       free_allocation(*m);                                   // Free the original allocation
       m->set_pointer(new_data);                              // Update the handle
       return_value = handle;
@@ -407,6 +420,7 @@ namespace alaska {
                (char *)original_data + original_size, ALASKA_LIBALLOCS_INSERT_RESERVE);
       }
       m->set_pointer(new_data);                               // Update the handle
+      drop_cut();                                             // Drop what was cut off
       this->runtime.heap.huge_allocator.free(original_data);  // Free the original huge object
       return_value = m->to_handle();
     }
