@@ -10,7 +10,7 @@
 // as in the pointer design, and so does an untagged or char-tagged one whose value is
 // built from non-handles (see builtFromNonHandles), such as a pair of int packed into an
 // i64; any other (a pointer tag, or untagged or char-tagged: a lost tag never becomes a
-// premature free) the full barrier. A handle kept in a uintptr_t or long, or rebuilt
+// premature free), an atomic one and one of null the full barrier. A handle kept in a uintptr_t or long, or rebuilt
 // from narrower integers, is not counted: such programs need --refcount-int-stores.
 
 namespace alaska {
@@ -25,8 +25,13 @@ inline StoreBarrier intStoreBarrier(const llvm::Instruction *I) {
     case TbaaKind::Unknown:
       break;
   }
+  // One of null may clear a pointer slot (std::atomic<T*>'s store(nullptr), a small memset), as
+  // may any atomic one: it has nothing to increment, but the pointer it overwrites was counted.
+  auto *v = storedValue(I);
+  if (isa<StoreInst>(I) && cast<StoreInst>(I)->isAtomic()) return StoreBarrier::Full;
+  if (isa<Constant>(v) && cast<Constant>(v)->isNullValue()) return StoreBarrier::Full;
   SmallPtrSet<const Value *, 16> seen;
-  return builtFromNonHandles(storedValue(I), seen) ? StoreBarrier::None : StoreBarrier::Full;
+  return builtFromNonHandles(v, seen) ? StoreBarrier::None : StoreBarrier::Full;
 }
 
 }  // namespace alaska
