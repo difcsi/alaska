@@ -689,6 +689,14 @@ namespace alaska {
       ALASKA_KEEP_HANDLE_ALIVE(handle);
     }
 
+#if ALASKA_REFCOUNT_FREE_TYPED
+    // Else the drain scans it, where a type not known yet cannot be asked for: now, then.
+    if (!defer_record_enabled() && &alaska_typed_layout_of) {
+      alaska_typed_layout_of(m->get_pointer());
+      ALASKA_KEEP_HANDLE_ALIVE(handle);
+    }
+#endif
+
     deferred_frees.push(handle);
     deferred_bytes += size;
 

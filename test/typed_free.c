@@ -23,7 +23,8 @@
 //   hack_added:        sizeof (struct hack) + 2 * sizeof (struct s *), which its trailing array
 //                      goes on into: every child drops;
 //   no_sizeof:         a struct s of a size that names no type: its child does not drop;
-//   realloc_no_sizeof: 2 of struct s grown by such a realloc to 4: every child drops;
+//   realloc_no_sizeof: 2 of struct s grown by such a realloc to 4, whose type it then has:
+//                      none drops;
 //   untyped:           a struct s from a library allocscc never saw: its child does not drop
 //                      (the target checks the one-time warning).
 // One PASS/FAIL line per check, naming it; exits non-zero on any FAIL.
@@ -310,7 +311,7 @@ __attribute__((noinline)) static void realloc_no_sizeof(size_t bytes) {
   for (int i = 0; i < 4; i++) set_s(&r[i], 0, keep[kid()]);
   counts(k, 4);
   alaska_hfree_now(r);
-  report("realloc_no_sizeof", dropped(k, 4, 1), why);
+  report("realloc_no_sizeof", dropped(k, 4, 0), why);
 }
 
 __attribute__((noinline)) static void untyped(void) {

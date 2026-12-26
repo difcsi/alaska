@@ -286,6 +286,7 @@ void alaska_dec_children_from(void *ptr, size_t from) {
   // for (not the slot's, nor its trailer); an untyped object's none (it leaks its children).
   // A huge object's lookup only now, get_size having found it alaska's and live. Each still
   // passes the live-handle check.
+  alaska::Hold hold(ptr);  // while liballocs is asked for the type
   const alaska_type_layout *l = &alaska_typed_layout_of ? alaska_typed_layout_of(words) : nullptr;
   if (l == nullptr) {
     if (&alaska_typed_free_untyped) alaska_typed_free_untyped();
