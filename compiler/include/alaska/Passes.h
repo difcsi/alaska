@@ -74,6 +74,18 @@ class AlaskaNormalizePass : public llvm::PassInfoMixin<AlaskaNormalizePass> {
   llvm::PreservedAnalyses run(llvm::Module &M, llvm::ModuleAnalysisManager &AM);
 };
 
+/**
+ * AlaskaExpandGathersPass - Expand gathers and scatters (accesses through a vector of
+ * pointers) into a load or store per lane. Translation only follows scalar pointers: it
+ * would leave the raw handles in the vector, and the access would fault on them.
+ */
+class AlaskaExpandGathersPass : public llvm::PassInfoMixin<AlaskaExpandGathersPass> {
+ public:
+  llvm::PreservedAnalyses run(llvm::Module &M, llvm::ModuleAnalysisManager &AM);
+  static bool isRequired() { return true; }
+};
+
+
 class AlaskaEscapePass : public llvm::PassInfoMixin<AlaskaEscapePass> {
  public:
   llvm::PreservedAnalyses run(llvm::Module &M, llvm::ModuleAnalysisManager &AM);
