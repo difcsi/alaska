@@ -13,7 +13,9 @@
 //                      once by `keep`: the cycle is freed, that handle is not and its count is
 //                      unchanged;
 //   past_type:         so too with that long past an object's type, offsetof (struct off, data) + 48
-//                      bytes, where a second struct off would have its p.
+//                      bytes, where a second struct off would have its p;
+//   dead_object:       a typed object nobody asked the type of, dropped to a count of 0: the
+//                      handle in its p loses the count.
 // One PASS/FAIL line per check, naming it; exits non-zero on any FAIL.
 //
 // The same file builds the helper library (-DUNTYPED_LIB, the alaska driver alone).
@@ -174,6 +176,26 @@ __attribute__((noinline)) static void past_type(void) {
   report("past_type", n == 2 && now == before && before != 0, why);
 }
 
+__attribute__((noinline)) static void dead_build(void) {
+  struct s *a = hcalloc(1, sizeof(struct s));
+  set_s(a, 0, keep[0]);
+  alaska_inc_refcount(a);
+  alaska_dec_refcount(a);
+}
+
+__attribute__((noinline)) static void dead_object(void) {
+  unsigned long before = alaska_get_refcount(keep[0]);
+  dead_build();
+  unsigned long with = alaska_get_refcount(keep[0]), now = with;
+  for (int i = 0; i < TRIES && now != before; i++) {
+    scrub();
+    alaska_collect_cycles();
+    now = alaska_get_refcount(keep[0]);
+  }
+  snprintf(why, sizeof why, "the handle's count %lu -> %lu -> %lu, want back", before, with, now);
+  report("dead_object", with == before + 1 && now == before, why);
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   keep = hcalloc(1, sizeof(void *));
@@ -181,6 +203,7 @@ int main(void) {
   untyped_cycle();
   long_holds_handle();
   past_type();
+  dead_object();
   return failed;
 }
 
