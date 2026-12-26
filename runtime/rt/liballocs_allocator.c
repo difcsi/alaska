@@ -45,6 +45,7 @@
 #pragma weak __lookup_bigalloc_from_root
 #pragma weak __liballocs_find_allocsite_entry_at
 #pragma weak __liballocs_allocsite_id
+#pragma weak __liballocs_uniqtype_name
 #pragma weak __liballocs_register_gc_policy
 #pragma weak __mmap_allocator
 #pragma weak __liballocs_notify_unknown_static_address
@@ -308,6 +309,15 @@ static void warn_once(int *said, const char *msg, unsigned long len)
 }
 #define WARN_ONCE(msg) do { static int said; warn_once(&said, msg, sizeof msg - 1); } while (0)
 
+/* Whether allocscc made `t` up for a size that adds the sizeofs of several types; or it may have,
+ * a struct with no name to tell by. */
+static _Bool is_sum(const struct uniqtype *t)
+{
+	if (UNIQTYPE_KIND(t) != COMPOSITE) return 0;
+	const char *n = &__liballocs_uniqtype_name ? __liballocs_uniqtype_name(t) : NULL;
+	return !n || n[0] == '(' || strncmp(n, "dumpallocs_synthetic_", sizeof "dumpallocs_synthetic_" - 1) == 0;
+}
+
 /* From a site cache miss, outside the barrier: the build may allocate. */
 static void site_layout_build(const struct uniqtype *t, allocsite_id_t id)
 {
@@ -331,8 +341,13 @@ static void site_layout_build(const struct uniqtype *t, allocsite_id_t id)
 				"report it as a liballocs bug\n");
 		return;
 	}
-	if (alaska_type_layout_build(t, &s->layout) == 0)
+	_Bool sum = is_sum(t);
+	if (alaska_type_layout_build(t, sum, &s->layout) == 0)
 		__atomic_store_n(&s->published, 1, __ATOMIC_RELEASE);
+	else if (sum)
+		WARN_ONCE("alaska: typed free: an allocation site's size adds the sizeofs of several types, "
+			"which does not say where each lies; its objects leak what they point to. Fix: allocate "
+			"a struct of them, or one that ends in an array of the last\n");
 	else
 		WARN_ONCE("alaska: typed free: an allocation site's type is one the typed free cannot "
 			"lay out (such as code, a cycle or nesting past 64, an element over 16 MiB, an unbounded "

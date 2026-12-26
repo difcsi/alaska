@@ -8,9 +8,10 @@
 // layout, from its trailer: a node's and a huge array of nodes' (no handle) is the node's, a
 // byte buffer's marks nothing, the others have none (one whose type is too big to lay out is
 // warned of). Each object is then counted as the free
-// will (alaska_typed_free_typed/_untyped), which warns once of the untyped. offsetof
-// (T, m) + n is one T, not an array of them. A library's unload
-// takes nothing from the other sites. Run with
+// will (alaska_typed_free_typed/_untyped), which warns once of the untyped. allocscc's guesses are
+// not taken for types: a size that adds the sizeofs of two types has none, unless the first ends in
+// an array of the second; and offsetof (T, m) + n is one T, not an array of them. A library's
+// unload takes nothing from the other sites. Run with
 // `no-preload` (liballocs not loaded): no object has a type, nor a layout.
 //
 // The same file builds the helper library (-DUNTYPED_LIB, the alaska driver alone).
@@ -42,6 +43,12 @@ struct flex {
   long n;
   void *p;
   struct node *tail[];
+};
+
+struct hack {
+  long n;
+  void *p;
+  struct node *tail[1];
 };
 
 struct allocator;
@@ -150,14 +157,23 @@ __attribute__((noinline)) static void sites(int argc) {
   free(obj);
 }
 
-__attribute__((noinline)) static void one_type(int argc) {
+__attribute__((noinline)) static void guesses(int argc) {
   size_t n = 2 + (size_t)argc;
   struct off *off = malloc(offsetof(struct off, data) + 48);
   struct flex *flex = malloc(sizeof(struct flex) + n * 8);
-  off->n = flex->n = 0;  // so the types are in the program's metadata
+  struct hack *hack = malloc(sizeof(struct hack) + n * sizeof(struct node *));
+  off->n = flex->n = hack->n = 0;  // so the types are in the program's metadata
+  void *longs_first = malloc(n * sizeof(long) + n * sizeof(struct node *));
+  void *nodes_first = malloc(n * sizeof(struct node *) + n * sizeof(long));
   check("offsetof site", off, "off");
   check_shape("offsetof site", off, sizeof(struct off), 0x1, 0, 0);
   check_shape("site of a flexible array", flex, sizeof(struct flex), 0x2, 0, 8);
+  check_shape("site of a trailing array, sizes added", hack, offsetof(struct hack, tail), 0x2, 0, 8);
+  check_layout("site of longs and pointers", longs_first, 0, 0);
+  check_layout("site of pointers and longs", nodes_first, 0, 0);
+  free(nodes_first);
+  free(longs_first);
+  free(hack);
   free(flex);
   free(off);
 }
@@ -205,7 +221,7 @@ int main(int argc, char **argv) {
   printf("[typed-sites] ALASKA_REFCOUNT_FREE is not typed: skipping the layout checks.\n");
 #endif
   sites(argc);
-  one_type(argc);
+  guesses(argc);
   unlaid();
   untyped_lib();
 #if ALASKA_REFCOUNT_FREE_TYPED
