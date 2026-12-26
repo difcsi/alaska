@@ -383,7 +383,8 @@ static struct uniqtype *type_of(struct insert *ins)
 		if (!site || !site_resolve(site, was.initial.unused, &e)) return NULL;
 		struct insert now = { .with_type = {
 			.always_1 = 1,
-			.alloc_site_id = e.id,
+			/* The trailer holds ids up to 16383; a bigger one is unknown, not another's. */
+			.alloc_site_id = e.id <= 16383 ? (short) e.id : -1,
 			.uniqtype_shifted = UNIQTYPE_SHIFT_FOR_INSERT(e.t),
 			.lifetime_policies = was.common.lifetime_policies
 		} };
