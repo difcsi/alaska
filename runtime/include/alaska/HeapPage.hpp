@@ -72,9 +72,10 @@ namespace alaska {
     virtual size_t size_of(void* ptr) = 0;
     // The size the object was asked for: size_of() less the liballocs reserve and the pad.
     virtual size_t requested_size_of(void* ptr) = 0;
-    // Return the start of the object containing `ptr` (which may be an interior
-    // pointer), or NULL if this page type cannot resolve an object base. Used by
-    // the liballocs integration to report allocation bases for backing pointers.
+    // Return the start of the object containing `ptr`, any address in the page, or
+    // NULL if there is none there (or this page type cannot tell). The others here
+    // take only an object's address. Used by the liballocs integration, which is
+    // asked about any address.
     virtual void* object_base(void* ptr) { return nullptr; }
     // Return the Mapping (handle-table slot) owning the object containing `ptr`
     // (interior pointers allowed), or NULL if this page type has no handle for it.

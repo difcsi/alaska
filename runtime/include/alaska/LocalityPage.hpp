@@ -56,6 +56,8 @@ namespace alaska {
     bool release_local(const alaska::Mapping &m, void *ptr) override;
     size_t size_of(void *) override;
     size_t requested_size_of(void *) override;
+    void *object_base(void *ptr) override;
+    alaska::Mapping *mapping_of(void *ptr) override;
     inline size_t available() const { return get_free_space() - sizeof(Metadata); }
 
 
