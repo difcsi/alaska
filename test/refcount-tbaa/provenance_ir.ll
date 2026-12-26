@@ -1,7 +1,7 @@
 ; Input to refcount_tbaa_ir.sh, store design tbaa: an untagged or char-tagged integer
 ; store into the heap is not counted if its value is built only from integers narrower
 ; than 64 bits, loads tagged as a non-pointer scalar, and constants that cannot be
-; handles. The functions named full_* must get both barriers, plain_* none (but under
+; handles. The functions named full_* must get both barriers, dec_* only the decrement, plain_* none (but under
 ; --refcount-int-stores, which counts them all), elide_* (whose words also fail the
 ; handle prefilter) none (under --refcount-int-stores only the decrement).
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -63,6 +63,18 @@ loop:
   %done = icmp eq i64 %j, %n
   br i1 %done, label %exit, label %loop
 exit:
+  ret void
+}
+
+; Null clears a pointer slot as well as an integer one: a small memset, and an atomic store of
+; a null pointer.
+define void @dec_null(ptr %d) {
+  store i64 0, ptr %d, align 8
+  ret void
+}
+
+define void @dec_atomic_null(ptr %d) {
+  store atomic i64 0, ptr %d release, align 8
   ret void
 }
 
