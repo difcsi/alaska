@@ -247,8 +247,15 @@ size_t alaska::gc_barrier(alaska::ThreadCache &tc, bool collect, bool compact, b
   // reason -- it only matters for the stackscan reclaim.
   alaska_gc_present_scan_set(0);
 #endif
+#if ALASKA_REFCOUNT_FREE_TYPED
+  // The types this round needed and did not know. Who forces a round wants the cycles through
+  // such objects as well: another one, then.
+  bool again = &alaska_typed_look_up_pending && alaska_typed_look_up_pending() > 0 && force;
+#else
+  bool again = false;
+#endif
   pthread_mutex_unlock(&gc_lock);
-  return cycle_freed;
+  return again ? cycle_freed + gc_barrier(tc, collect, compact, force) : cycle_freed;
 }
 
 static void *barrier_thread_func(void *) {

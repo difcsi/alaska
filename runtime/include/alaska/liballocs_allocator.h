@@ -45,12 +45,29 @@ int alaska_liballocs_held(void *backing_base) __attribute__((weak));
 // whose site was never looked up has none yet.
 struct alaska_type_layout;
 const struct alaska_type_layout *alaska_typed_layout_of(void *backing_base) __attribute__((weak));
+// With the world stopped: is the object's type yet to be looked up, which cannot be done now? The
+// barrier then leaves it be until alaska_typed_look_up_pending, called once the world runs again,
+// has done it: how many of the sites met it found. A site liballocs still knows nothing of then is
+// untyped, and no longer waited for.
+int alaska_typed_pending(void *backing_base) __attribute__((weak));
+int alaska_typed_look_up_pending(void) __attribute__((weak));
 // Each free counts itself, for ALASKA_TYPED_FREE_STATS=1's line at exit; an untyped one also
 // warns, once. No lock, no allocation.
 void alaska_typed_free_typed(void) __attribute__((weak));
 void alaska_typed_free_untyped(void) __attribute__((weak));
 // Warns, once, that an object holds handles past its type (typed_layout.h's warn_past_type).
 void alaska_typed_past_type(void) __attribute__((weak));
+// The typed free's other leaks by design, each warned of once, naming its cause and fix; with
+// liballocs not loaded, the one warning that says so. Callers call it only when a live handle
+// leaks. write(2), no lock: callable with the world stopped.
+enum {
+  ALASKA_TYPED_LEAK_COPY_UNTYPED,   /* a copy over an object without a type */
+  ALASKA_TYPED_LEAK_COPY_UNOWNED,   /* a copy over memory not in alaska's heap: a global, ... */
+  ALASKA_TYPED_LEAK_COPY_LOCALITY,  /* a copy into an object in a locality page */
+  ALASKA_TYPED_LEAK_COLLECT_UNTYPED, /* the cycle collector at an object without a type */
+  ALASKA_TYPED_LEAKS
+};
+void alaska_typed_leak(int what) __attribute__((weak));
 
 #ifdef __cplusplus
 }

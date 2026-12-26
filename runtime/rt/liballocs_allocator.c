@@ -310,9 +310,10 @@ struct site_layout
 } __attribute__((aligned(64)));
 static struct site_layout site_table[SITE_TABLE_SIZE];
 
+/* A load first: the free path calls it each time, and must not write the line. */
 static void warn_once(int *said, const char *msg, unsigned long len)
 {
-	if (!__atomic_exchange_n(said, 1, __ATOMIC_RELAXED))
+	if (!__atomic_load_n(said, __ATOMIC_RELAXED) && !__atomic_exchange_n(said, 1, __ATOMIC_RELAXED))
 		(void)!write(STDERR_FILENO, msg, len);
 }
 #define WARN_ONCE(msg) do { static int said; warn_once(&said, msg, sizeof msg - 1); } while (0)
@@ -541,15 +542,55 @@ void alaska_liballocs_type_object(void *backing_base, int is_realloc)
 }
 
 #if ALASKA_REFCOUNT_FREE_TYPED
+/* NULL: none (as alaska_liballocs_type_object). */
+static struct insert *trailer_of_sized(void *backing_base, unsigned long size)
+{
+	return !live || !backing_base || size < sizeof (struct insert) ? NULL
+		: insert_for_chunk_and_caller_usable_size(backing_base,
+			caller_usable_size_for_chunk_and_usable_size(backing_base, size));
+}
+
+/* Sites the barrier met before anyone looked them up: it may not ask liballocs. The barrier's
+ * thread only, or whoever forces one, under init.cpp's gc_lock. */
+#define MAX_PENDING 256
+static struct { const void *site; _Bool tried; } pending[MAX_PENDING];
+static unsigned n_pending;
+
+int alaska_typed_pending(void *backing_base)
+{
+	struct insert *t = live && backing_base
+		? trailer_of_sized(backing_base, alaska_object_size_of_base(backing_base)) : NULL, ins;
+	if (!t || !alaska_stopped_the_world() || look_up(t, &ins)) return 0;
+	const void *site = (const void *)(uintptr_t) ins.initial.alloc_site;
+	for (unsigned i = 0; i < n_pending; ++i)
+		if (pending[i].site == site) return !pending[i].tried;
+	if (n_pending == MAX_PENDING) return 0;
+	pending[n_pending].site = site;
+	pending[n_pending++].tried = 0;
+	return 1;
+}
+
+int alaska_typed_look_up_pending(void)
+{
+	int found = 0;
+	unsigned kept = 0;
+	for (unsigned i = 0; i < n_pending; ++i)
+	{
+		struct site_entry e;
+		if (site_resolve(pending[i].site, __atomic_load_n(&unloads, __ATOMIC_ACQUIRE), &e)) { ++found; continue; }
+		/* In no file liballocs knows, now that it could have been told. */
+		pending[kept].site = pending[i].site;
+		pending[kept++].tried = 1;
+	}
+	n_pending = kept;
+	return found;
+}
+
 const struct alaska_type_layout *alaska_typed_layout_of(void *backing_base)
 {
 	if (!live || !backing_base) return NULL;
-	unsigned long size = alaska_object_size_of_base(backing_base);
-	/* No trailer (as alaska_liballocs_type_object). */
-	if (size < sizeof (struct insert)) return NULL;
-	struct insert ins;
-	if (!look_up(insert_for_chunk_and_caller_usable_size(backing_base,
-		caller_usable_size_for_chunk_and_usable_size(backing_base, size)), &ins)) return NULL;
+	struct insert *t = trailer_of_sized(backing_base, alaska_object_size_of_base(backing_base)), ins;
+	if (!t || !look_up(t, &ins)) return NULL;
 	if (!ins.with_type.uniqtype_shifted) return NULL;
 	/* -1: unknown; the field holds no id past the table. */
 	if (ins.with_type.alloc_site_id < 0) return NULL;
@@ -565,27 +606,65 @@ void alaska_typed_free_typed(void)
 	if (stats) __atomic_fetch_add(&n_typed, 1, __ATOMIC_RELAXED);
 }
 
-void alaska_typed_free_untyped(void)
+/* Every leak's, with liballocs not loaded: one line for all. */
+static void warn_not_live(void)
 {
 	static int said;
-	static const char untyped[] = "alaska: typed free: objects freed without a type leak what they "
-		"point to. Fix: build them with allocscc, their sizes written with a sizeof (it cannot tell the "
-		"type of a malloc(len)); if they were, liballocs found no metadata for their sites (check "
-		"META_BASE), or an earlier 'alaska: typed free:' line names the cause, or a thread "
-		"freed one while its site's first allocation was still laying out the type\n";
 	static const char not_live[] = "alaska: typed free: liballocs is not loaded, so no object has "
-		"a type and every free leaks what the object points to. Fix: run under the liballocs "
-		"preload, LD_PRELOAD=<liballocs>/lib/liballocs_preload.so\n";
+		"a type and every free, copy over an object and cycle leaks what the objects point to. Fix: "
+		"run under the liballocs preload, LD_PRELOAD=<liballocs>/lib/liballocs_preload.so\n";
+	warn_once(&said, not_live, sizeof not_live - 1);
+}
+
+#define UNTYPED_FIX "Fix: build them with allocscc, their sizes written with a sizeof (it cannot tell " \
+	"the type of a malloc(len)); if they were, liballocs found no metadata for their sites (check " \
+	"META_BASE), or an earlier 'alaska: typed free:' line names the cause"
+
+void alaska_typed_free_untyped(void)
+{
 	if (stats) __atomic_fetch_add(&n_untyped, 1, __ATOMIC_RELAXED);
-	if (__atomic_load_n(&said, __ATOMIC_RELAXED) || __atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) return;
-	if (live) (void)!write(STDERR_FILENO, untyped, sizeof untyped - 1);
-	else (void)!write(STDERR_FILENO, not_live, sizeof not_live - 1);
+	if (!live)
+	{
+		warn_not_live();
+		return;
+	}
+	WARN_ONCE("alaska: typed free: objects freed without a type leak what they point to. "
+		UNTYPED_FIX ", or a thread freed one while its site's first allocation was still laying out "
+		"the type\n");
+}
+
+void alaska_typed_leak(int what)
+{
+	static int said[ALASKA_TYPED_LEAKS];
+	static const char *const msg[ALASKA_TYPED_LEAKS] = {
+		[ALASKA_TYPED_LEAK_COPY_UNTYPED] = "alaska: typed free: copies over objects without a type "
+			"leak the handles they overwrite. " UNTYPED_FIX "\n",
+		[ALASKA_TYPED_LEAK_COPY_UNOWNED] = "alaska: typed free: copies over handles held outside "
+			"alaska's heap (globals, other allocators' memory) leak the handles they overwrite: the "
+			"typed free has no type for that memory. Fix: keep the handles such copies overwrite in "
+			"heap objects built with allocscc\n",
+		[ALASKA_TYPED_LEAK_COPY_LOCALITY] = "alaska: typed free: copies into objects moved to a "
+			"locality page (localize_structure, the hotness feed) leak the handles they overwrite: "
+			"the typed free cannot find such an object from an address in it. Fix: do not localize "
+			"objects that hold handles under the typed free\n",
+		[ALASKA_TYPED_LEAK_COLLECT_UNTYPED] = "alaska: typed free: the cycle collector follows no "
+			"handle out of an object without a type, so cycles through such objects are never "
+			"collected (they leak). " UNTYPED_FIX "\n",
+	};
+	if (!live)
+	{
+		warn_not_live();
+		return;
+	}
+	if (what < 0 || what >= ALASKA_TYPED_LEAKS) return;
+	warn_once(&said[what], msg[what], strlen(msg[what]));
 }
 
 void alaska_typed_past_type(void)
 {
 	WARN_ONCE("alaska: typed free: objects allocated with more bytes than their type (sizeof (T) + n, "
-		"offsetof (T, m) + n) leak the handles stored in the rest, whose type is unknown. Fix: "
+		"offsetof (T, m) + n) leak the handles stored in the rest, and cycles through them, as its "
+		"type is unknown. Fix: "
 		"declare the rest as a flexible array at the end of the type\n");
 }
 #endif
