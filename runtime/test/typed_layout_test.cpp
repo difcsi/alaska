@@ -63,15 +63,17 @@ namespace {
   // T[], as liballocs gives malloc(n * sizeof (T)).
   struct uniqtype *many(struct uniqtype *t) { return array(t, UNIQTYPE_ARRAY_LENGTH_UNBOUNDED); }
 
-  struct alaska_type_layout build(const struct uniqtype *t) {
+  struct alaska_type_layout build(const struct uniqtype *t, int is_sum = 0) {
     struct alaska_type_layout l;
     memset(&l, 0, sizeof l);
-    EXPECT_EQ(alaska_type_layout_build(t, &l), 0);
+    EXPECT_EQ(alaska_type_layout_build(t, is_sum, &l), 0);
     return l;
   }
 
   // { void *p; long l; }
   struct uniqtype *pointer_and_long() { return composite(16, {{ptr(), 0}, {base(8), 8}}); }
+
+  struct uniqtype *pointer = ptr();
 
   // { void *p; long n; void *tail[]; }
   struct uniqtype *flexible() {
@@ -191,16 +193,50 @@ TEST(TypedLayout, Uninterpretable) {
   // A composite containing itself.
   auto *cyc = composite(16, {{ptr(), 0}, {nullptr, 8}});
   cyc->related[1].un.memb.ptr = cyc;
-  EXPECT_EQ(alaska_type_layout_build(cyc, &l), -1);
+  EXPECT_EQ(alaska_type_layout_build(cyc, 0, &l), -1);
   EXPECT_EQ(l.elem_bytes, 0u);
   // Unbounded, with no unbounded trailing array.
-  EXPECT_EQ(alaska_type_layout_build(composite(UINT_MAX, {{ptr(), 0}, {base(8), 8}}), &l), -1);
+  EXPECT_EQ(alaska_type_layout_build(composite(UINT_MAX, {{ptr(), 0}, {base(8), 8}}), 0, &l), -1);
   // A kind there is none of.
   auto *odd = base(8);
   odd->un.info.kind = 0xe;
-  EXPECT_EQ(alaska_type_layout_build(composite(16, {{ptr(), 0}, {odd, 8}}), &l), -1);
+  EXPECT_EQ(alaska_type_layout_build(composite(16, {{ptr(), 0}, {odd, 8}}), 0, &l), -1);
   // An array of structs that end in a flexible array.
-  EXPECT_EQ(alaska_type_layout_build(many(flexible()), &l), -1);
+  EXPECT_EQ(alaska_type_layout_build(many(flexible()), 0, &l), -1);
+}
+
+TEST(TypedLayout, SumOfSizes) {
+  // n * sizeof (long) + n * sizeof (void *), either way round, sizeof (T) + n * sizeof (void *),
+  // and one more: the object may hold them in another order.
+  struct alaska_type_layout l;
+  auto *longs = composite(UINT_MAX, {{base(8), 0}, {many(ptr()), 8}});
+  auto *ptrs = composite(UINT_MAX, {{ptr(), 0}, {many(base(8)), 8}});
+  auto *hdr = composite(UINT_MAX, {{pointer_and_long(), 0}, {many(ptr()), 16}});
+  auto *three = composite(24, {{base(8), 0}, {ptr(), 8}, {base(8), 16}});
+  for (auto *t : {longs, ptrs, hdr, three}) {
+    EXPECT_EQ(alaska_type_layout_build(t, 1, &l), -1);
+    EXPECT_EQ(l.elem_bytes, 0u);
+  }
+  // No pointer in any order.
+  auto n = build(composite(UINT_MAX, {{base(8), 0}, {many(base(4)), 8}}), 1);
+  EXPECT_EQ(walk(n, 8 + 64), (std::vector<size_t>{}));
+}
+
+TEST(TypedLayout, SumFlexible) {
+  // sizeof (T) + n * sizeof (void *), T ending in a void *[], [0] or [2]: T, however far it goes.
+  auto of = [](struct uniqtype *t) { return composite(UINT_MAX, {{t, 0}, {many(pointer), 16}}); };
+  for (auto *t : {composite(UINT_MAX, {{base(8), 0}, {ptr(), 8}, {many(pointer), 16}}),
+           composite(16, {{base(8), 0}, {ptr(), 8}, {array(pointer, 0), 16}}),
+           composite(32, {{base(8), 0}, {ptr(), 8}, {array(pointer, 2), 16}})}) {
+    auto l = build(of(t), 1);
+    EXPECT_EQ(l.elem_bytes, 16u);
+    EXPECT_EQ(l.tail_elem_bytes, 8u);
+    EXPECT_EQ(walk(l, 16 + 32), (std::vector<size_t>{1, 2, 3, 4, 5}));
+  }
+  // Its array is of something else.
+  struct alaska_type_layout l;
+  auto *other = composite(UINT_MAX, {{ptr(), 0}, {many(base(8)), 8}});
+  EXPECT_EQ(alaska_type_layout_build(of(other), 1, &l), -1);
 }
 
 TEST(TypedLayout, WalkRepeats) {

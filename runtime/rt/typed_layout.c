@@ -19,7 +19,9 @@
  * absolute address (a frame's). Untyped leaks the object's children; a wrong map frees
  * a live one.
  *
- * T is an array only as T[]: allocscc gives offsetof (T, m) + n plain T.
+ * Nor is a guess of allocscc's taken for a type. T is an array only as T[]: it gives
+ * offsetof (T, m) + n plain T. And a size that adds sizeofs is a struct of them as they
+ * are written, not as they lie: read only if that is known, or marks nothing.
  */
 
 #include <stdint.h>
@@ -190,7 +192,10 @@ static int untyped(struct alaska_type_layout *out)
 	return -1;
 }
 
-int alaska_type_layout_build(const struct uniqtype *t, struct alaska_type_layout *out)
+/* `more`: t's trailing array is of these and goes on past t, whatever its bound; untyped if
+ * it has no such array. */
+static int build_layout(const struct uniqtype *t, const struct uniqtype *more,
+	struct alaska_type_layout *out)
 {
 	memset(out, 0, sizeof *out);
 	/* malloc(n * sizeof (T)) as T[]: the element is T. */
@@ -210,7 +215,8 @@ int alaska_type_layout_build(const struct uniqtype *t, struct alaska_type_layout
 		for (unsigned i = 1; i < t->un.composite.nmemb; i++)
 			if (t->related[i].un.memb.off >= t->related[last].un.memb.off) last = i;
 		const struct uniqtype *m = t->related[last].un.memb.ptr;
-		if (m && (unbounded_array(m) || (UNIQTYPE_IS_ARRAY_TYPE(m) && m->un.array.nelems == 0))) {
+		if (m && (unbounded_array(m) || (UNIQTYPE_IS_ARRAY_TYPE(m) &&
+				(m->un.array.nelems == 0 || (more && m->related[0].un.t.ptr == more))))) {
 			tail = last;
 			fixed = t->related[last].un.memb.off;
 			te = m->related[0].un.t.ptr;
@@ -218,6 +224,7 @@ int alaska_type_layout_build(const struct uniqtype *t, struct alaska_type_layout
 			if (te->pos_maxoff == 0 || te->pos_maxoff > MAX_BYTES) return untyped(out);
 		}
 	}
+	if (more && te != more) return untyped(out);
 	/* An array of these is not C: which of them the tail follows is unknown. */
 	if (te && out->is_array) return untyped(out);
 	if (fixed == UINT_MAX || fixed > MAX_BYTES) return untyped(out);
@@ -240,4 +247,17 @@ int alaska_type_layout_build(const struct uniqtype *t, struct alaska_type_layout
 		return untyped(out);
 	out->elem_bytes = fixed;
 	return 0;
+}
+
+int alaska_type_layout_build(const struct uniqtype *t, int is_sum, struct alaska_type_layout *out)
+{
+	if (!is_sum) return build_layout(t, NULL, out);
+	/* sizeof (T) + n * sizeof (U) with T ending in a U[]: T says where they lie. */
+	if (t && UNIQTYPE_KIND(t) == COMPOSITE && t->un.composite.nmemb == 2) {
+		const struct uniqtype *rest = t->related[1].un.memb.ptr;
+		if (rest && unbounded_array(rest) && rest->related[0].un.t.ptr &&
+			build_layout(t->related[0].un.memb.ptr, rest->related[0].un.t.ptr, out) == 0) return 0;
+	}
+	if (build_layout(t, NULL, out)) return -1;
+	return out->elem_has_pointers || out->tail_has_pointers ? untyped(out) : 0;
 }

@@ -11,6 +11,7 @@ if(ALASKA_REFCOUNT_FREE STREQUAL "typed")
   set(_typed_sites_checks
     --stderr-once "alaska: typed free: objects freed without a type .*"
     --stderr-once "alaska: typed free: an allocation site's type is one the typed free cannot lay out .*"
+    --stderr-once "alaska: typed free: an allocation site's size adds the sizeofs of several types.*"
     --stderr-once "alaska: typed free: a library was unloaded .*"
     --stderr-once "alaska: typed free: [1-9][0-9]* typed, [1-9][0-9]* untyped frees")
   set(_typed_sites_no_preload

@@ -28,9 +28,10 @@ struct alaska_type_layout {
   uint8_t is_array;           /* the element repeats; else there is one, and what follows is unknown */
 };
 
-// 0, or -1: untyped (out->elem_bytes 0). Allocates (libalaska's internal heap) for a
-// map over 64 words, never freed: not in the barrier.
-int alaska_type_layout_build(const struct uniqtype *t, struct alaska_type_layout *out);
+// 0, or -1: untyped (out->elem_bytes 0). is_sum: `t` is the struct allocscc makes up for a size
+// that adds sizeofs. Allocates (libalaska's internal heap) for a map over 64 words, never freed:
+// not in the barrier.
+int alaska_type_layout_build(const struct uniqtype *t, int is_sum, struct alaska_type_layout *out);
 
 #ifdef __cplusplus
 }
