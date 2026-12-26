@@ -23,6 +23,20 @@ define void @full_ptr_vector(ptr %d, <2 x ptr> %v) {
   ret void
 }
 
+; An atomic store becomes an exchange, and the value it returns is decremented.
+define void @full_ptr_atomic(ptr %d, ptr %v) {
+  store atomic ptr %v, ptr %d release, align 8
+  ret void
+}
+
+; x.store(x.load()) of a std::atomic<T*> is no self-copy: another thread's exchange can
+; come between the load and the store.
+define void @full_ptr_atomic_self_copy(ptr %d) {
+  %v = load atomic ptr, ptr %d seq_cst, align 8
+  store atomic ptr %v, ptr %d seq_cst, align 8
+  ret void
+}
+
 ; A stack slot takes no barrier (volatile: the store is kept).
 define void @none_alloca_ptr(ptr %v) {
   %s = alloca ptr
