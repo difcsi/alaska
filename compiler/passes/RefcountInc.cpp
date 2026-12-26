@@ -219,7 +219,7 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
       IRBuilder<> builder(inst);
       Value *lanes = alaska::maskedStoreLanes(builder, m);
       Value *written = builder.CreateSelect(lanes, m.val, Constant::getNullValue(m.val->getType()));
-      incWords(inst, written, incRefcountFunc, alaska::maskedStoreSlot(m));
+      incWords(inst, written, incRefcountFunc, m.ptr);
     }
 
     if (!copiesToInstrument.empty()) {

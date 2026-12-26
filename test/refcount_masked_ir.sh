@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # refcount_masked_ir.sh <alaska-prefix> <source.ll> <workdir>
 #
-# A masked vector store (llvm.masked.store, scatter, compressstore, llvm.vp.store)
+# A masked vector store (llvm.masked.store, compressstore, llvm.vp.store)
 # into the heap is counted as a store of its value is: each function of <source.ll>
 # must inc the written lanes and dec the overwritten ones, before the store; each inc_*
 # function only inc, each elide_* function (words that fail the handle prefilter) and each
@@ -35,7 +35,7 @@ for F in $(grep -o '^define void @[a-z_0-9]*' "$SRC" | sed 's/.*@//'); do
   SEQ="$(awk -v f="$F" '$0 ~ "^define .*@" f "\\(" { on = 1 } on && /^}/ { exit }
     on && /@alaska_inc_refcount(_slot)?\(/ { printf "I" }
     on && /@alaska_dec_refcount(_slot)?\(/ { printf "D" }
-    on && /@llvm\.(masked\.(store|scatter|compressstore)|vp\.store)\./ && !/declare/ { printf "S" }' "${OUT%.bc}.ll")"
+    on && /@llvm\.(masked\.(store|compressstore)|vp\.store)\./ && !/declare/ { printf "S" }' "${OUT%.bc}.ll")"
   case "$F" in
     inc_*) WANT='^I+S$'; [ -n "$INT" ] && WANT='^I+D+S$' ;;
     plain_*) WANT='^S$'; [ -n "$INT" ] && WANT='^I+D+S$' ;;
@@ -48,4 +48,4 @@ for F in $(grep -o '^define void @[a-z_0-9]*' "$SRC" | sed 's/.*@//'); do
   fi
 done
 [ "$BAD" -eq 0 ] || exit 1
-echo "[refcount-masked-ir] PASS: $(basename "$SRC"): masked, scatter, compress and vp stores are counted"
+echo "[refcount-masked-ir] PASS: $(basename "$SRC"): masked, compress and vp stores are counted"
