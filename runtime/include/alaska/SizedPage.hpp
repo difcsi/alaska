@@ -26,10 +26,11 @@ namespace alaska {
     ~SizedPage(void) override;
 
 
-    void *alloc(const alaska::Mapping &m, alaska::AlignedSize size) override;
+    void *alloc(const alaska::Mapping &m, alaska::AlignedSize size, uint8_t pad) override;
     bool release_local(const alaska::Mapping &m, void *ptr) override;
     bool release_remote(const alaska::Mapping &m, void *ptr) override;
     size_t size_of(void *ptr) override;
+    size_t requested_size_of(void *ptr) override;
     void *object_base(void *ptr) override;
     alaska::Mapping *mapping_of(void *ptr) override;
 
@@ -44,8 +45,10 @@ namespace alaska {
     // Rewrite an already-allocated slot's recorded size for a new (same-class) request.
     // Used by the reuse cache: a reused backing block keeps its Header mapping, but the
     // new allocation's size within the class differs, so size_of() must reflect it.
-    inline void update_size_slack(void *ptr, alaska::AlignedSize requested) {
-      ind_to_header(object_to_ind(ptr))->size_slack = this->object_size - requested;
+    inline void update_size_slack(void *ptr, alaska::AlignedSize requested, uint8_t pad) {
+      auto *h = ind_to_header(object_to_ind(ptr));
+      h->size_slack = this->object_size - requested;
+      h->pad = pad;
     }
 
     void dump_html(FILE *stream) override;
@@ -62,12 +65,18 @@ namespace alaska {
    private:
     struct Header {
       uint64_t _mapping : (64 - ALASKA_SIZE_BITS);
-      uint32_t size_slack : ALASKA_SIZE_BITS;
+      uint32_t size_slack : ALASKA_SIZE_BITS - 4;
+      uint32_t pad : 4;  // what AlignedSize added to the request (and reserve)
 
       inline void set_mapping(alaska::Mapping *m) { _mapping = (uint64_t)m / 8; }
       inline auto get_mapping(void) const { return (alaska::Mapping *)((uint64_t)(_mapping) * 8); }
       inline bool is_free(void) const { return get_mapping() == NULL; }
     };
+    static_assert(sizeof(Header) == 8, "a slot's header is one word");
+    // A slot's slack is less than the step from the 64 KiB class to the 80 KiB one, the
+    // last a request under the huge threshold reaches.
+    static_assert((1ul << (ALASKA_SIZE_BITS - 4)) >= 81920 - 65536,
+        "size_slack, ALASKA_SIZE_BITS less the pad's 4 bits, holds up to 16 KiB: ALASKA_SIZE_BITS >= 18");
 
     long header_to_ind(Header *h);
     Header *ind_to_header(long oid);

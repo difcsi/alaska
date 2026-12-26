@@ -23,27 +23,18 @@
 #include <alaska/ThreadCache.hpp>
 #include <alaska/EventCounters.hpp>
 #include <alaska.h>
+#include <alaska/NoStop.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
+#if ALASKA_ENABLE_LIBALLOCS
+#include <alaska/liballocs_allocator.h>
+#endif
 
 
 
 // TODO: don't have this be global!
 static __thread alaska::ThreadCache *g_tc = nullptr;
-
-// liballocs integration (weak: builds/runs without liballocs). On each
-// halloc/hfree we hand liballocs the object's *backing base* so it can bind the
-// pending allocation site (stashed by allocscc in liballocs' __current_allocsite)
-// to that object, enabling typed metadata queries. See
-// contrib/liballocs/src/allocators/alaska.c.
-extern "C" void __liballocs_notify_alaska_alloc(void *backing_base, unsigned long requested_size)
-    __attribute__((weak));
-extern "C" void __liballocs_notify_alaska_free(void *backing_base) __attribute__((weak));
-// A handle kept its identity across hrealloc but has a new backing and size:
-// liballocs' record of the object (keyed by backing base) has to follow it.
-extern "C" void __liballocs_notify_alaska_realloc(void *old_base, void *new_base,
-    unsigned long requested_size) __attribute__((weak));
 
 #if ALASKA_ENABLE_REFCOUNT
 // Defined in refcount.cpp: on free, decrement the reference counts of the handles
@@ -51,44 +42,21 @@ extern "C" void __liballocs_notify_alaska_realloc(void *old_base, void *new_base
 extern "C" void alaska_hfree_dec_children(void *ptr);
 #endif
 
-// The backing base liballocs should bind metadata to. For a sized object that is
+#if ALASKA_ENABLE_LIBALLOCS
+// rt/liballocs_export.cpp
+extern "C" unsigned long alaska_object_size(void *backing);
+
+// The base of the object, where its trailer is found from. For a sized object that is
 // the mapping's backing pointer; for a HUGE object there is no mapping -- the value
-// halloc returned IS the raw backing pointer, so hand that over directly. Returns
-// null only for a freed/invalid sized handle. (Huge raw pointers are positive, so
-// from_handle_safe returns null for them -- that is exactly the huge case.)
+// halloc returned IS the raw backing pointer. Returns null only for a freed/invalid
+// sized handle. (Huge raw pointers are positive, so from_handle_safe returns null for
+// them -- that is exactly the huge case.)
 static inline void *alaska_liballocs_backing_base(void *result) {
   auto *m = alaska::Mapping::from_handle_safe(result);
   if (m == nullptr) return result;            // huge object: result is the backing base
   return m->is_free() ? nullptr : m->get_pointer();
 }
-
-// Base-level notifications: bind/drop liballocs metadata for an already-resolved
-// backing base (used by the realloc path, which must capture the OLD base before
-// the object moves).
-static inline void alaska_liballocs_notify_alloc_base(void *base, size_t requested_size) {
-  if (__liballocs_notify_alaska_alloc != nullptr && base != nullptr)
-    __liballocs_notify_alaska_alloc(base, requested_size);
-}
-
-static inline void alaska_liballocs_notify_free_base(void *base) {
-  if (__liballocs_notify_alaska_free != nullptr && base != nullptr)
-    __liballocs_notify_alaska_free(base);
-}
-
-// liballocs works through the base (writes the insert, looks up the handle) after taking its
-// own locks: hold the object there until it is done.
-static inline void alaska_liballocs_notify_alloc(void *handle, size_t requested_size) {
-  if (__liballocs_notify_alaska_alloc == nullptr) return;  // liballocs not loaded
-  alaska::Hold hold(handle);
-  alaska_liballocs_notify_alloc_base(alaska_liballocs_backing_base(handle), requested_size);
-}
-
-static inline void alaska_liballocs_notify_free(void *handle) {
-  if (__liballocs_notify_alaska_free == nullptr) return;  // liballocs not loaded
-  alaska::Hold hold(handle);
-  alaska_liballocs_notify_free_base(alaska_liballocs_backing_base(handle));
-}
-
+#endif
 
 
 // A thread's cache is retired when the thread ends, from this key's destructor,
@@ -122,7 +90,12 @@ static void *_halloc(size_t sz, int zero) {
   // This seems right...
   if (result == NULL) errno = ENOMEM;
   else {
-    alaska_liballocs_notify_alloc(result, sz);  // bind allocsite + size (halloc + hcalloc)
+#if ALASKA_ENABLE_LIBALLOCS
+    // The trailer is written through the base after a site cache miss has asked liballocs:
+    // hold the object there.
+    alaska::Hold hold(result);
+    alaska_liballocs_type_object(alaska_liballocs_backing_base(result), 0);
+#endif
 #if ALASKA_ENABLE_EVENT_COUNTERS
     alaska::events::halloc_event();
 #endif
@@ -177,88 +150,43 @@ void *hrealloc(void *handle, size_t new_size) {
   // If the size is equal to zero, and the handle is not null, realloc acts like free(handle)
   if (new_size == 0) {
     log_debug("realloc edge case: zero size %p!", handle);
-    // Unconditional backing free (bypass any liballocs hfree interposition).
-    alaska_hfree_now(handle);
+    hfree(handle);
     return NULL;
   }
 
-  // A size no object can have fails before liballocs is told anything; the old
-  // object stays as it was.
+  // A size no object can have fails; the old object stays as it was.
   if (unlikely(!alaska::HugeObjectAllocator::fits(new_size))) {
     errno = ENOMEM;
     return NULL;
   }
 
-  // Capture the old backing base BEFORE the realloc moves/frees the object, so we
-  // can drop its liballocs metadata afterward.
-  bool old_was_handle = alaska::Mapping::is_handle(handle);
-  void *old_base = alaska_liballocs_backing_base(handle);
-
-  // A handle grown into a huge object loses its handle: the realloc frees it and
-  // returns the huge object's own address. liballocs keys its record of an object
-  // by handle, and finds the handle through the backing base, which stops leading
-  // to it once the slot is free. So the record is dropped inside the realloc, once
-  // the huge object exists and before the handle is freed, and not after it with
-  // the other cases. A realloc that fails leaves the record with the old object.
-  bool leaves_handle = old_was_handle && alaska::should_be_huge_object(new_size);
-
-  handle = get_tc()->hrealloc(handle, new_size, alaska_liballocs_notify_free_base);
+#if ALASKA_ENABLE_LIBALLOCS
+  // hrealloc carries the trailer across, if there is one (a malloc-backed huge object has none).
+  bool has_trailer = m != NULL || alaska_object_size(handle) != 0;
+#endif
+  handle = get_tc()->hrealloc(handle, new_size);
   if (handle == NULL) {
     errno = ENOMEM;
     return NULL;
   }
-  // The new base goes to liballocs below (see alaska_liballocs_notify_alloc).
+#if ALASKA_ENABLE_LIBALLOCS
+  // The realloc site's type, if it has one; else the type the trailer carried across. Held as in
+  // _halloc.
   alaska::Hold hold(handle);
-
-  // Seed liballocs metadata for any realloc that touches a HUGE object on either
-  // side. ThreadCache::hrealloc only relocates/seeds the trailing insert for the
-  // handle->handle case (where it memcpy's the old insert to its new offset); the
-  // huge-producing and huge-consuming cases come back from huge_allocator.allocate
-  // / allocate_backing_data with the reserve in place but the insert uninitialised
-  // and no side-table record. Seed them exactly like _halloc would (GC bit + exact
-  // size + allocsite), and forget the old object's now-stale record. The pure
-  // handle->handle case is left untouched so its preserved lifetime-policy mask
-  // (e.g. a manual pin) survives the move.
-  bool new_is_handle = handle != NULL && alaska::Mapping::is_handle(handle);
-  if (handle != NULL && !(old_was_handle && new_is_handle)) {
-    void *new_base = alaska_liballocs_backing_base(handle);
-    if (!leaves_handle && old_base != nullptr && old_base != new_base)
-      alaska_liballocs_notify_free_base(old_base);
-    alaska_liballocs_notify_alloc_base(new_base, new_size);
-  } else if (handle != NULL && __liballocs_notify_alaska_realloc != nullptr) {
-    // The pure handle->handle case. The insert went across with the data, so
-    // there is nothing to seed, and liballocs' record is keyed by the handle, so
-    // it is still the object's; but the object now has another size, which
-    // liballocs reports as the array's extent.
-    __liballocs_notify_alaska_realloc(old_base, alaska_liballocs_backing_base(handle), new_size);
-  }
+  alaska_liballocs_type_object(alaska_liballocs_backing_base(handle), has_trailer);
+#endif
   return handle;
 }
 
 
 
-// Set by the in-barrier reclaim around its hfree calls (see alaska_hfree_now).
-thread_local bool alaska_hfree_in_barrier = false;
-
-// The genuine backing free. liballocs does NOT interpose this symbol, so the
-// lifetime-policy machinery (and internal runtime callers like hrealloc and the
-// in-barrier reclaim's passthrough) use it to actually reclaim a handle.
+// The genuine backing free, whoever holds the object (see hfree).
 void alaska_hfree_now(void *ptr) {
 #ifdef MALLOC_BYPASS
   return ::free(ptr);
 #endif
   // no-op if NULL is passed
   if (unlikely(ptr == NULL)) return;
-
-  // Called back by the in-barrier reclaim (rt/refcount.cpp), which has already told
-  // liballocs. This thread holds every tc lock, so free inline on the raw tc.
-  if (unlikely(alaska_hfree_in_barrier)) {
-#if ALASKA_ENABLE_REFCOUNT
-    alaska_hfree_dec_children(ptr);
-#endif
-    get_tc_r()->hfree(ptr);
-    return;
-  }
 
 #if ALASKA_ENABLE_EVENT_COUNTERS
   // Program-initiated free. The GC reclaim path frees via tc.hfree directly (not
@@ -272,9 +200,7 @@ void alaska_hfree_now(void *ptr) {
   // queue with the world stopped (see ThreadCache::defer_free / drain_deferred and
   // barrier_thread_func). Opt out with ALASKA_NO_FREE_DEC_DEFER=1 (run the scan inline
   // instead) or disable dec-on-free entirely with ALASKA_NO_FREE_DEC=1 (then the inline
-  // call below is itself a no-op). Still drop liballocs metadata NOW, while the mapping
-  // resolves; the deferred backing free does not re-notify (tc.hfree never calls
-  // liballocs). The enqueue runs under tc.lock (the get_tc() LockedThreadCache).
+  // call below is itself a no-op). The enqueue runs under tc.lock (the get_tc() LockedThreadCache).
   static int defer = -1;
   if (defer < 0) {
     bool free_dec_on = (getenv("ALASKA_NO_FREE_DEC") == nullptr);
@@ -282,7 +208,6 @@ void alaska_hfree_now(void *ptr) {
     defer = (free_dec_on && !defer_off) ? 1 : 0;
   }
   if (defer) {
-    alaska_liballocs_notify_free(ptr);
     get_tc()->defer_free(ptr);
     return;
   }
@@ -300,9 +225,6 @@ void alaska_hfree_now(void *ptr) {
   alaska_hfree_dec_children(ptr);
 #endif
 
-  // Drop any liballocs metadata binding before the backing memory is recycled.
-  alaska_liballocs_notify_free(ptr);
-
 #ifdef ALASKA_HTLB_SIM
   extern void alaska_htlb_sim_invalidate(uintptr_t handle);
   alaska_htlb_sim_invalidate((uintptr_t)ptr);
@@ -316,11 +238,40 @@ void alaska_hfree_now(void *ptr) {
 #endif
 }
 
-// Public manual-free entry point. When liballocs is loaded it interposes this
-// symbol and turns the call into "detach the liballocs manual lifetime policy"
-// (interop; see contrib/liballocs/src/allocators/alaska.c); the native GC then
-// finalizes the backing. Without an interposer this is just an unconditional free.
-void hfree(void *ptr) { alaska_hfree_now(ptr); }
+#if ALASKA_ENABLE_LIBALLOCS
+// Is the object still referenced by a count, and so for the collector to free? A count that
+// drops to 0 brings it there by itself; one that never does may be a cycle's.
+extern "C" int alaska_leave_to_collector(void *ptr) {
+#if ALASKA_ENABLE_CYCLE_COLLECTION
+#if ALASKA_ENABLE_DEFER_RC
+  get_tc()->drain_inc();  // the count lacks this thread's logged increments
+#endif
+  // As alaska_dec_refcount_slow: no barrier frees the handle in between.
+  alaska::NoStopRegion ns;
+  auto *m = alaska::Mapping::from_handle_safe(ptr);
+  if (m == nullptr || !alaska::Runtime::get().handle_table.is_live_handle(m)) return 0;
+  if (m->get_refcount() == 0) return 0;
+  alaska::Runtime::get().cycle_collector.register_candidate(m);
+  return 1;
+#else
+  (void)ptr;
+  return 0;
+#endif
+}
+#endif
+
+// The program's free. With liballocs loaded an object may have other holders, its lifetime
+// policies: then this only lets go of it, and whoever lets go last frees it.
+void hfree(void *ptr) {
+#if ALASKA_ENABLE_LIBALLOCS
+  if (ptr != NULL && alaska_liballocs_lifetimes()) {
+    alaska::Hold hold(ptr);
+    int referenced = alaska_leave_to_collector(ptr);
+    if (!alaska_liballocs_let_go(alaska_liballocs_backing_base(ptr), referenced)) return;
+  }
+#endif
+  alaska_hfree_now(ptr);
+}
 
 
 
@@ -329,7 +280,7 @@ size_t alaska_usable_size(void *ptr) {
 #ifdef MALLOC_BYPASS
   return ::malloc_usable_size(ptr);
 #endif
-  return get_tc()->get_size(ptr);
+  return get_tc()->usable_size(ptr);
 }
 
 int alaska_is_handle(void *ptr) { return alaska::Mapping::is_handle(ptr); }

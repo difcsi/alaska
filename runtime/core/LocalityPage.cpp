@@ -11,6 +11,11 @@
 
 #include <alaska/LocalityPage.hpp>
 
+// The liballocs trailer reserve, as in core/ThreadCache.cpp.
+#ifndef ALASKA_LIBALLOCS_INSERT_RESERVE
+#define ALASKA_LIBALLOCS_INSERT_RESERVE 0
+#endif
+
 
 
 namespace alaska {
@@ -18,7 +23,7 @@ namespace alaska {
 
   LocalityPage::~LocalityPage() {}
 
-  void *LocalityPage::alloc(const alaska::Mapping &m, alaska::AlignedSize size) {
+  void *LocalityPage::alloc(const alaska::Mapping &m, alaska::AlignedSize size, uint8_t pad) {
     log_debug("VariablePage: Alloc %zu into %p", size, &m);
     log_debug(" free space: %zu", get_free_space());
 
@@ -37,6 +42,7 @@ namespace alaska {
     log_trace("setting md to %p", &m);
     md->mapping = const_cast<alaska::Mapping *>(&m);
     md->size = size;
+    md->pad = pad;
     md->allocated = true;
     log_trace("set md!");
 
@@ -120,6 +126,8 @@ namespace alaska {
 
       size_t left_size = l->size;
       size_t right_size = r->size;
+      uint8_t left_pad = l->pad;
+      uint8_t right_pad = r->pad;
 
       void *dst = l->get_data();
       void *src = r->get_data();
@@ -138,12 +146,14 @@ namespace alaska {
 
 
       r->size = left_size;
+      r->pad = left_pad;
       r->data_raw = new_free_data;
       r->allocated = false;
 
 
       ALASKA_ASSERT(l->data_raw == dst, "ahh");
       l->size = right_size;
+      l->pad = right_pad;
       l->mapping = mapping;
       l->allocated = true;
 
@@ -175,6 +185,11 @@ namespace alaska {
   size_t LocalityPage::size_of(void *data) {
     auto md = find_md(data);
     return md->size;
+  }
+
+  size_t LocalityPage::requested_size_of(void *data) {
+    auto md = find_md(data);
+    return md->size - ALASKA_LIBALLOCS_INSERT_RESERVE - md->pad;
   }
 
 

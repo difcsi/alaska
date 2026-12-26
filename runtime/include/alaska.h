@@ -22,18 +22,14 @@ extern void *hrealloc(void *handle, size_t sz);
 
 // Free a given handle. Is a no-op if ptr=null.
 //
-// NOTE: when liballocs is loaded it INTERPOSES this symbol (Bertholon & Kell
-// lifetime policies): a call to hfree then merely *detaches the manual lifetime
-// policy* of the handle and lets the native GC finalize the backing once the
-// handle is also dead and unreachable. Internal runtime callers that need an
-// unconditional free of the backing must use alaska_hfree_now() instead, so they
-// are not caught by that interposition.
+// NOTE: with liballocs loaded, and ALASKA_ENABLE_LIBALLOCS, objects have lifetime
+// policies (Bertholon & Kell): this lets go of the object for the program (and detaches
+// liballocs' manual policy), and it is freed now only if no other policy holds it and no
+// count references it; else once the last policy is detached, or by the native GC.
 extern void hfree(void *ptr);
 
-// Unconditionally free a handle's backing now (notify liballocs + recycle the
-// slot). This is the genuine backing free; it is NOT interposed by liballocs, so
-// it is what the lifetime-policy machinery and internal callers use to actually
-// reclaim. hfree() above is a thin wrapper around it when no interposer is present.
+// Unconditionally free a handle's backing now, whoever holds it. This is the genuine
+// backing free, what hfree() above comes down to when nothing else holds the object.
 extern void alaska_hfree_now(void *ptr);
 
 extern size_t alaska_usable_size(void *ptr);
