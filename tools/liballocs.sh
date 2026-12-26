@@ -45,9 +45,17 @@ init() {
 # What the tree is built from: its commit, its submodules' and its own edits (not the submodules'),
 # less the tracked files its build rewrites.
 source_key() {
-  { git rev-parse HEAD; git submodule foreach -q --recursive 'echo "$displaypath $(git rev-parse HEAD)"'
+  local src
+  # Without all of it the key would miss edits: no key then. A prefix: the repository is not the tree's own.
+  src=$([ -z "$(git rev-parse --show-prefix)" ] && git rev-parse HEAD &&
+    git submodule foreach -q --recursive 'h=$(git rev-parse HEAD) && echo "$displaypath $h"' &&
     git diff --ignore-submodules=all HEAD -- . ':!allocsld/*.os' ':!allocsld/*.map' ':!include/uniqtype.h' ':!include/uniqtype-defs.h' \
-      ':!tools/dumpsyscalls' ':!tools/frametypes2' ':!tools/noopgen'; } | sha256sum | cut -d' ' -f1
+      ':!tools/dumpsyscalls' ':!tools/frametypes2' ':!tools/noopgen') || {
+    echo "liballocs: git cannot tell what $PWD is built from, so its edits would go unnoticed." \
+      "Fix: make it a git checkout of its own that git trusts (safe.directory), or set ALASKA_LIBALLOCS_PREFIX to a built tree" >&2
+    return 1
+  }
+  sha256sum <<<"$src" | cut -d' ' -f1
 }
 
 build() {
