@@ -16,11 +16,12 @@
 // is the cumulative count of handles the collector has proven garbage, so it is
 // our observable: it must rise by the size of the cycle we planted.
 //
-// As in refcount_collect.c we drive reference counts through the public refcount
-// API rather than relying on compiler-inserted store barriers, so the test
-// exercises the runtime's collector deterministically, independent of the refcount
-// compiler pass. We never call hfree and never force a barrier: the background
-// collector must notice the garbage cycle and reclaim it on its own.
+// The edges are integer stores, counted by the compiler's store barriers where the
+// store design counts them (an integer store increments what it stores) and by hand
+// where it does not (COUNT_INT_STORE); the candidate roots are buffered through the
+// public refcount API, as in refcount_collect.c. We never call hfree and never force
+// a barrier: the background collector must notice the garbage cycle and reclaim it
+// on its own.
 
 #include <alaska.h>
 #include <stdint.h>
@@ -50,6 +51,14 @@ int main(void) {
 #define DEADLINE_MS 10000
 #define POLL_MS 20
 
+// An integer store of a handle: ALASKA_REFCOUNT_STORE_DESIGN a counts it (an integer store
+// increments what it stores), the other designs do not, so there it is counted by hand.
+#if ALASKA_REFCOUNT_STORE_DESIGN_A
+#define COUNT_INT_STORE(h) ((void)(h))
+#else
+#define COUNT_INT_STORE(h) alaska_inc_refcount(h)
+#endif
+
 static unsigned long now_ms(void) { return alaska_timestamp() / 1000000UL; }
 
 // Build a two-node garbage cycle (a <-> b) entirely within its own (noinline)
@@ -57,10 +66,18 @@ static unsigned long now_ms(void) { return alaska_timestamp() / 1000000UL; }
 // returns they are on no live stack slot or callee-saved register and the
 // conservative present-scan cannot keep them alive.
 // A live object the garbage cycle also points at (b -> live), and a second cycle
-// that is still held from a global (held_a <-> held_b). Kept as integers so the
-// store barriers do not count these words: the counts below are all explicit.
+// that is still held from a global (held_a <-> held_b). The stores into them are
+// integer stores, counted like the edges, except held_a's.
 static volatile uintptr_t live_obj;
 static volatile uintptr_t held_a;
+
+// Store held_a as two 32-bit halves: no 64-bit store carries the handle, so no barrier
+// counts it and the cycle's only root is a global the collector must see.
+__attribute__((noinline)) static void set_held_a(uintptr_t v) {
+  volatile uint32_t *h = (volatile uint32_t *)&held_a;
+  h[0] = (uint32_t)v;
+  h[1] = (uint32_t)(v >> 32);
+}
 
 __attribute__((noinline)) static void build_held_cycle(void) {
   void *a = halloc(OBJ_SIZE);
@@ -69,11 +86,11 @@ __attribute__((noinline)) static void build_held_cycle(void) {
   volatile uintptr_t *bb = (volatile uintptr_t *)alaska_translate(b);
   ba[0] = (uintptr_t)b;
   bb[0] = (uintptr_t)a;
-  alaska_inc_refcount(b);
-  alaska_inc_refcount(a);
+  COUNT_INT_STORE(b);
+  COUNT_INT_STORE(a);
   alaska_inc_refcount(a); alaska_dec_refcount(a);
   alaska_inc_refcount(b); alaska_dec_refcount(b);
-  held_a = (uintptr_t)a;  // the only root: a global the collector must see
+  set_held_a((uintptr_t)a);  // the only root: a global the collector must see
 }
 
 __attribute__((noinline)) static void build_garbage_cycle(void) {
@@ -87,27 +104,23 @@ __attribute__((noinline)) static void build_garbage_cycle(void) {
 
   // Physically link the two objects in their backing memory: a's first word holds
   // handle b, and b's first word holds handle a. We write through the *translated*
-  // backing as plain integers so the compiler's store-barrier pass does not also
-  // adjust refcounts here -- we account for every edge explicitly below, exactly
-  // like the runtime's own HeapGarbageCycleIsCollected unit test, which keeps the
-  // test deterministic no matter what the refcount compiler pass does. The bit
-  // pattern is identical either way, so the collector's conservative object scan
-  // (visit_children) still decodes each word back into the handle it points at.
+  // backing as plain integers. The collector's conservative object scan
+  // (visit_children) decodes each word back into the handle it points at.
   volatile uintptr_t *ba = (volatile uintptr_t *)alaska_translate(a);
   volatile uintptr_t *bb = (volatile uintptr_t *)alaska_translate(b);
   ba[0] = (uintptr_t)b;  // a -> b
   bb[0] = (uintptr_t)a;  // b -> a
 
-  // Account for the two internal edges. Now a.rc == b.rc == 1, and each is kept
-  // alive solely by the other: a textbook garbage cycle.
-  alaska_inc_refcount(b);  // b is referenced by a
-  alaska_inc_refcount(a);  // a is referenced by b
+  // Count the two internal edges. Now a.rc == b.rc == 1, and each is kept alive
+  // solely by the other: a textbook garbage cycle.
+  COUNT_INT_STORE(b);  // b is referenced by a
+  COUNT_INT_STORE(a);  // a is referenced by b
 
   // b also references `live`, which an outside holder keeps alive: refcount 2.
   bb[1] = (uintptr_t)live;
-  alaska_inc_refcount(live);
-  alaska_inc_refcount(live);
+  COUNT_INT_STORE(live);
   live_obj = (uintptr_t)live;
+  COUNT_INT_STORE(live);
 
   // Model an external root that briefly pointed at each node and was then dropped.
   // A decrement to a *non-zero* count is the only event that buffers a handle as a
