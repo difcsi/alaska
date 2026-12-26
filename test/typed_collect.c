@@ -11,11 +11,14 @@
 //                      and their counts are unchanged;
 //   long_holds_handle: a typed cycle whose x holds the bits of a live handle outside it, held
 //                      once by `keep`: the cycle is freed, that handle is not and its count is
-//                      unchanged.
+//                      unchanged;
+//   past_type:         so too with that long past an object's type, offsetof (struct off, data) + 48
+//                      bytes, where a second struct off would have its p.
 // One PASS/FAIL line per check, naming it; exits non-zero on any FAIL.
 //
 // The same file builds the helper library (-DUNTYPED_LIB, the alaska driver alone).
 #include <alaska.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,6 +39,12 @@ int main(void) {
 struct s {
   long x;
   void *p;
+};
+
+struct off {
+  long x;
+  void *p;
+  char data[16];
 };
 
 extern void *tc_untyped_alloc(size_t n);
@@ -146,12 +155,32 @@ __attribute__((noinline)) static void long_holds_handle(void) {
   report("long_holds_handle", n == 2 && now == before && before != 0, why);
 }
 
+__attribute__((noinline)) static void set_long(volatile long *o, long x) { *o = x; }
+
+__attribute__((noinline)) static void past_type_build(void) {
+  struct off *a = halloc(offsetof(struct off, data) + 48);
+  a->data[0] = 0;
+  set_long((long *)(a + 1), 0);
+  set_long((long *)(a + 1) + 1, (long)keep[0]);
+  cycle((struct s *)a, hcalloc(1, sizeof(struct s)), 0);
+}
+
+__attribute__((noinline)) static void past_type(void) {
+  unsigned long before = alaska_get_refcount(keep[0]);
+  past_type_build();
+  unsigned long n = collect(2);
+  unsigned long now = alaska_get_refcount(keep[0]);
+  snprintf(why, sizeof why, "%lu members freed, want 2; held handle's count %lu -> %lu", n, before, now);
+  report("past_type", n == 2 && now == before && before != 0, why);
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   keep = hcalloc(1, sizeof(void *));
   typed_cycle();
   untyped_cycle();
   long_holds_handle();
+  past_type();
   return failed;
 }
 
