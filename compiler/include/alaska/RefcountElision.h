@@ -258,10 +258,10 @@ inline void handleWords(llvm::IRBuilder<> &b, llvm::Value *v,
   }
 }
 
-// A masked vector store: llvm.masked.store / scatter / compressstore, llvm.vp.store /
-// scatter. The vectorisers make them of conditional copies with AVX2 and later (and
-// alaska-config passes -march=native). `ptr` is the base, or the vector of pointers of
-// a scatter; `evl` is the vp explicit vector length; `kind` its storeBarrier.
+// A masked vector store: llvm.masked.store / compressstore, llvm.vp.store. The vectorisers
+// make them of conditional copies with AVX2 and later (and alaska-config passes
+// -march=native). `evl` is the vp explicit vector length; `kind` its storeBarrier. A
+// scatter is a store per lane by now (AlaskaExpandGathersPass).
 struct MaskedStore {
   llvm::Intrinsic::ID id;
   llvm::Value *val, *ptr, *mask, *evl;
@@ -278,7 +278,6 @@ inline std::optional<MaskedStore> maskedStore(llvm::Instruction *I) {
   MaskedStore m{id, nullptr, nullptr, nullptr, nullptr, Align(1), StoreBarrier::None};
   switch (id) {
     case Intrinsic::masked_store:
-    case Intrinsic::masked_scatter:
       m.align = cast<ConstantInt>(ii->getArgOperand(2))->getAlignValue();
       m.mask = ii->getArgOperand(3);
       break;
@@ -287,7 +286,6 @@ inline std::optional<MaskedStore> maskedStore(llvm::Instruction *I) {
       m.mask = ii->getArgOperand(2);
       break;
     case Intrinsic::vp_store:
-    case Intrinsic::vp_scatter:
       m.align = paramAlign(1);
       m.mask = ii->getArgOperand(2);
       m.evl = ii->getArgOperand(3);
@@ -295,7 +293,7 @@ inline std::optional<MaskedStore> maskedStore(llvm::Instruction *I) {
     default:
       return std::nullopt;
   }
-  // All of them take the value, then the pointer(s); other intrinsics may have no operands.
+  // All of them take the value, then the pointer; other intrinsics may have no operands.
   m.val = ii->getArgOperand(0);
   m.ptr = ii->getArgOperand(1);
   if (!isa<FixedVectorType>(m.val->getType())) return std::nullopt;
@@ -314,14 +312,6 @@ inline llvm::Value *maskedStoreLanes(llvm::IRBuilder<> &b, const MaskedStore &m)
   return b.CreateAnd(m.mask, below);
 }
 
-// The slot the barriers pass with `m`'s words, so the runtime skips one on the thread's
-// stack: the base; a scatter's lanes have no one slot (null, taken for a heap slot).
-inline llvm::Value *maskedStoreSlot(const MaskedStore &m) {
-  using namespace llvm;
-  if (m.ptr->getType()->isPointerTy()) return m.ptr;
-  return Constant::getNullValue(PointerType::getUnqual(m.ptr->getContext()));
-}
-
 // The values `m` overwrites, loaded under the same lanes with null elsewhere. A
 // compress-store writes its selected lanes to the first popcount(mask) elements.
 inline llvm::Value *maskedStoreOld(llvm::IRBuilder<> &b, const MaskedStore &m) {
@@ -330,9 +320,6 @@ inline llvm::Value *maskedStoreOld(llvm::IRBuilder<> &b, const MaskedStore &m) {
   Value *zero = Constant::getNullValue(t);
   Value *lanes = maskedStoreLanes(b, m);
   switch (m.id) {
-    case Intrinsic::masked_scatter:
-    case Intrinsic::vp_scatter:
-      return b.CreateMaskedGather(t, m.ptr, m.align, lanes, zero, "old_handle");
     case Intrinsic::masked_compressstore: {
       unsigned n = cast<FixedVectorType>(t)->getNumElements();
       Value *pop = b.CreateUnaryIntrinsic(Intrinsic::ctpop, b.CreateBitCast(lanes, b.getIntNTy(n)));

@@ -9,12 +9,6 @@ define void @masked_store(ptr %d, <4 x ptr> %v, <4 x i1> %m) {
   ret void
 }
 
-define void @masked_scatter(ptr %d, <4 x i64> %idx, <4 x ptr> %v, <4 x i1> %m) {
-  %p = getelementptr ptr, ptr %d, <4 x i64> %idx
-  call void @llvm.masked.scatter.v4p0.v4p0(<4 x ptr> %v, <4 x ptr> %p, i32 8, <4 x i1> %m)
-  ret void
-}
-
 define void @compress_store(ptr %d, <4 x ptr> %v, <4 x i1> %m) {
   call void @llvm.masked.compressstore.v4p0(<4 x ptr> %v, ptr align 8 %d, <4 x i1> %m)
   ret void
@@ -45,7 +39,6 @@ define void @elide_masked_long(ptr %d, <4 x i64> %x, <4 x i1> %m) {
 
 declare void @llvm.masked.store.v4i64.p0(<4 x i64>, ptr, i32, <4 x i1>)
 declare void @llvm.masked.store.v4p0.p0(<4 x ptr>, ptr, i32, <4 x i1>)
-declare void @llvm.masked.scatter.v4p0.v4p0(<4 x ptr>, <4 x ptr>, i32, <4 x i1>)
 declare void @llvm.masked.compressstore.v4p0(<4 x ptr>, ptr, <4 x i1>)
 declare void @llvm.vp.store.v4p0.p0(<4 x ptr>, ptr, <4 x i1>, i32)
 declare void @llvm.trap()
