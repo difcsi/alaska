@@ -102,7 +102,10 @@ namespace alaska {
     return this->object_size - h->size_slack;
   }
   inline void *SizedPage::object_base(void *ptr) {
+    // Before the slots are their headers, after them there may be a tail.
+    if (ptr < objects) return nullptr;
     long ind = object_to_ind(ptr);
+    if (ind >= capacity || ind_to_header(ind)->is_free()) return nullptr;
     return ind_to_object(ind);
   }
   inline alaska::Mapping *SizedPage::mapping_of(void *ptr) {

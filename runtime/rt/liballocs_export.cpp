@@ -43,31 +43,32 @@ extern "C" ALASKA_EXPORT unsigned long alaska_heap_size(void) {
 
 // Given a raw BACKING pointer (interior pointers allowed), return the start of
 // the object that contains it, or NULL if the pointer is in neither Alaska's
-// sized heap nor a huge object's mmap, or is in a free slot (whose trailer is
-// not an object's).
+// sized heap nor a huge object's mmap, or is where a page has no object: a free
+// slot (whose trailer is not an object's), its headers or its tail.
 extern "C" ALASKA_EXPORT void *alaska_object_base(void *backing) {
   if (!alaska::is_initialized()) return nullptr;
   auto *rt = alaska::Runtime::get_ptr();
   if (rt == nullptr) return nullptr;
   alaska::HeapPage *page = rt->heap.pt.get_unaligned(backing);
-  if (page != nullptr) return page->mapping_of(backing) ? page->object_base(backing) : nullptr;
+  if (page != nullptr) return page->object_base(backing);
   // Not in the sized heap: maybe a huge object (separate mmap, not in the page table).
   return rt->heap.huge_allocator.object_base(backing);
 }
 
 // Inverse of alaska_translate: the handle (with offset) by which the object
-// containing BACKING is reached, or NULL if it has none (a free slot, a huge
-// object, a locality page). For a sized object this is a page-table lookup and a
-// read of the slot's header.
+// containing BACKING is reached, or NULL if it has none (no object there, a huge
+// object). For a sized object this is a page-table lookup and a read of the slot's
+// header.
 extern "C" ALASKA_EXPORT void *alaska_handle_for(void *backing) {
   if (!alaska::is_initialized()) return nullptr;
   auto *rt = alaska::Runtime::get_ptr();
   if (rt == nullptr) return nullptr;
   alaska::HeapPage *page = rt->heap.pt.get_unaligned(backing);
   if (page == nullptr) return nullptr;  // not in the sized heap (maybe huge)
-  alaska::Mapping *m = page->mapping_of(backing);
-  if (m == nullptr) return nullptr;  // free slot
   void *base = page->object_base(backing);
+  if (base == nullptr) return nullptr;
+  alaska::Mapping *m = page->mapping_of(base);
+  if (m == nullptr) return nullptr;
   uint32_t offset = (uint32_t)((uintptr_t)backing - (uintptr_t)base);
   return m->to_handle(offset);
 }
@@ -83,7 +84,10 @@ extern "C" ALASKA_EXPORT unsigned long alaska_object_size(void *backing) {
   auto *rt = alaska::Runtime::get_ptr();
   if (rt == nullptr) return 0;
   alaska::HeapPage *page = rt->heap.pt.get_unaligned(backing);
-  if (page != nullptr) return (unsigned long)page->size_of(backing);
+  if (page != nullptr) {
+    void *base = page->object_base(backing);
+    return base ? (unsigned long)page->size_of(base) : 0;
+  }
   // Not in the sized heap: maybe a huge object. backing_size_of() already folds
   // in the insert reserve, mirroring the sized page's slot size.
   return (unsigned long)rt->heap.huge_allocator.backing_size_of(backing);
@@ -98,7 +102,10 @@ extern "C" ALASKA_EXPORT unsigned long alaska_object_requested_size(void *backin
   auto *rt = alaska::Runtime::get_ptr();
   if (rt == nullptr) return 0;
   alaska::HeapPage *page = rt->heap.pt.get_unaligned(backing);
-  if (page != nullptr) return (unsigned long)page->requested_size_of(backing);
+  if (page != nullptr) {
+    void *base = page->object_base(backing);
+    return base ? (unsigned long)page->requested_size_of(base) : 0;
+  }
   return (unsigned long)rt->heap.huge_allocator.requested_size_of(backing);
 }
 

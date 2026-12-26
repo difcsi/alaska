@@ -23,9 +23,9 @@ void alaska_liballocs_unregister_heap(void *start) __attribute__((weak));
 // unmapping it. Never with the world stopped, nor in a no-stop region.
 void alaska_liballocs_register_huge(void *base, unsigned long mapping_size) __attribute__((weak));
 void alaska_liballocs_unregister_huge(void *base) __attribute__((weak));
-// Write the new object's type in its trailer, from liballocs' pending allocation
-// site, and that alaska holds it. A realloc keeps who holds it and, from an unknown
-// site, the type it had.
+// Write liballocs' pending allocation site in the new object's trailer, for its type to
+// be looked up when asked for, and that alaska holds it. A realloc keeps who holds it; its
+// type is then the realloc's, as with liballocs' own malloc.
 void alaska_liballocs_type_object(void *backing_base, int is_realloc) __attribute__((weak));
 // Whether objects have lifetime policies: liballocs is loaded, and was built with them.
 int alaska_liballocs_lifetimes(void) __attribute__((weak));

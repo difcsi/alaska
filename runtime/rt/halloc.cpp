@@ -91,8 +91,7 @@ static void *_halloc(size_t sz, int zero) {
   if (result == NULL) errno = ENOMEM;
   else {
 #if ALASKA_ENABLE_LIBALLOCS
-    // The trailer is written through the base after a site cache miss has asked liballocs:
-    // hold the object there.
+    // The trailer is written through the base: hold the object there.
     alaska::Hold hold(result);
     alaska_liballocs_type_object(alaska_liballocs_backing_base(result), 0);
 #endif
@@ -170,8 +169,7 @@ void *hrealloc(void *handle, size_t new_size) {
     return NULL;
   }
 #if ALASKA_ENABLE_LIBALLOCS
-  // The realloc site's type, if it has one; else the type the trailer carried across. Held as in
-  // _halloc.
+  // Its site is the realloc's now; who holds it came across in the trailer. Held as in _halloc.
   alaska::Hold hold(handle);
   alaska_liballocs_type_object(alaska_liballocs_backing_base(handle), has_trailer);
 #endif
