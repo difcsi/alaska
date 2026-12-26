@@ -200,6 +200,11 @@ namespace alaska {
     return header->allocation_size + ALASKA_LIBALLOCS_INSERT_RESERVE;
   }
 
+  size_t HugeObjectAllocator::backing_size_of_base(void* base) {
+    if (strat != HugeAllocationStrategy::CUSTOM_MMAP_BACKED) return 0;
+    return HugeHeader::from_data(base)->allocation_size + ALASKA_LIBALLOCS_INSERT_RESERVE;
+  }
+
   size_t HugeObjectAllocator::requested_size_of(void* interior) {
     if (strat != HugeAllocationStrategy::CUSTOM_MMAP_BACKED) return 0;
     alaska::NoStopRegion ns;

@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # allocscc_test.sh <ALASKA_ENABLE_LIBALLOCS> <alaska-prefix> <liballocs-tree> <workdir> <source.c>
-#                  [--untyped-lib <lib.c>] [--no-preload]
+#                  [--untyped-lib <lib.c>] [--no-preload] [--stderr-once <ERE>]...
 #
 # Build <source.c> through liballocs' allocscc with the alaska driver as its compiler, as
 # test/liballocs_queries.sh does, so its allocation sites are typed, and run it under the
-# liballocs preload (not with --no-preload); it checks itself and its status is ours.
+# liballocs preload; it checks itself and its status is ours. --no-preload runs it without the
+# preload, with `no-preload` as its argument, so it knows. --stderr-once: exactly one line of
+# its stderr matches the extended regex, whole.
 # --untyped-lib builds <lib.c> with -DUNTYPED_LIB and the alaska driver alone, so liballocs
 # knows none of its sites, as libuntyped.so, which the program is linked against.
 # Messages are tagged with the source's name, typed_sites.c as [typed-sites].
@@ -18,10 +20,12 @@ SRC="$5"
 shift 5
 LIB=
 PRELOAD=1
+ONCE=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --untyped-lib) LIB="$2"; shift 2 ;;
     --no-preload) PRELOAD=; shift ;;
+    --stderr-once) ONCE+=("$2"); shift 2 ;;
     *) echo "allocscc_test.sh: unknown option $1"; exit 2 ;;
   esac
 done
@@ -61,9 +65,9 @@ if [ -n "$LIB" ]; then
 fi
 build allocscc -O2 "$SRC" -o "$WORK/$NAME" "${LINK[@]}"
 
-RUN=(env)
-[ -n "$PRELOAD" ] && RUN=(env LD_PRELOAD="$LA/lib/liballocs_preload.so")
-timeout 600 "${RUN[@]}" "$WORK/$NAME" 2>"$WORK/run.stderr"
+RUN=(env LD_PRELOAD="$LA/lib/liballocs_preload.so" "$WORK/$NAME")
+[ -z "$PRELOAD" ] && RUN=(env "$WORK/$NAME" no-preload)
+timeout 600 "${RUN[@]}" 2>"$WORK/run.stderr"
 rc=$?
 if [ $rc -eq 124 ]; then
   tail -n 40 "$WORK/run.stderr"
@@ -71,5 +75,13 @@ if [ $rc -eq 124 ]; then
 elif [ $rc -ne 0 ]; then
   tail -n 40 "$WORK/run.stderr"
   echo "[$NAME] FAIL: exit $rc"
+else
+  for re in "${ONCE[@]}"; do
+    n=$(grep -cEx -- "$re" "$WORK/run.stderr")
+    [ "$n" = 1 ] && continue
+    echo "[$NAME] FAIL: $n stderr lines match '$re', want 1"
+    rc=1
+  done
+  [ $rc -ne 0 ] && tail -n 40 "$WORK/run.stderr"
 fi
 exit $rc
