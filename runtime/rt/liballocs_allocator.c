@@ -36,6 +36,8 @@
 #pragma weak __liballocs_allocsite_id
 #pragma weak __liballocs_register_gc_policy
 #pragma weak __mmap_allocator
+#pragma weak __liballocs_notify_unknown_static_address
+#pragma weak __static_file_allocator
 #pragma weak __liballocs_err_unindexed_heap_object
 #pragma weak __liballocs_err_unrecognised_alloc_site
 
@@ -175,7 +177,8 @@ void alaska_liballocs_unregister_huge(void *base)
 /* Allocation site -> uniqtype, so only a site's first allocation asks liballocs (which
  * takes its lock). Open addressing; an entry is claimed by moving its site from NULL to
  * BUSY and published by a release store of the site after the rest. A site may be
- * entered twice by racing misses, which is harmless. */
+ * entered twice by racing misses, which is harmless. A file's unload empties the cache:
+ * a reader checks that the site is still there after it read the rest. */
 #define SITE_CACHE_SIZE 4096
 #define SITE_BUSY ((const void *) 1)
 struct site_entry
@@ -194,6 +197,57 @@ static unsigned site_hash(const void *site)
 	return (unsigned) (x >> 52) & (SITE_CACHE_SIZE - 1);
 }
 
+static void forget_sites(void)
+{
+	for (unsigned i = 0; i < SITE_CACHE_SIZE; ++i)
+	{
+		/* One being entered is of code still loaded: let it be. */
+		const void *s = __atomic_load_n(&site_cache[i].site, __ATOMIC_RELAXED);
+		if (s && s != SITE_BUSY) __atomic_compare_exchange_n(&site_cache[i].site, &s, NULL, 0,
+			__ATOMIC_RELAXED, __ATOMIC_RELAXED);
+	}
+}
+
+/* liballocs drops a file's bigalloc when it is unloaded, before its addresses can be another's,
+ * and its metadata with it, by the bigalloc's allocator_private_free. liballocs offers no hook
+ * for that, so in a file with cached sites ours goes in its place, and calls it. It may run
+ * under liballocs' lock: forget_sites takes none. */
+static void (*file_free)(void *);
+static void file_unloaded(void *file)
+{
+	forget_sites();
+	__atomic_load_n(&file_free, __ATOMIC_ACQUIRE)(file);
+}
+
+/* The file `site` is in, or NULL if liballocs has not been told of it: a dlopened library's
+ * constructors run before it is, unless we ask for theirs. */
+static struct big_allocation *file_of(const void *site)
+{
+	not_stopped();
+	struct big_allocation *b = __lookup_bigalloc_from_root(site, &__static_file_allocator, NULL);
+	if (!b && &__liballocs_notify_unknown_static_address && __liballocs_notify_unknown_static_address(site))
+		b = __lookup_bigalloc_from_root(site, &__static_file_allocator, NULL);
+	/* No race with its unload: the site's code is running. */
+	if (b && b->allocator_private_free && b->allocator_private_free != file_unloaded)
+	{
+		/* The same function for every file. */
+		__atomic_store_n(&file_free, b->allocator_private_free, __ATOMIC_RELEASE);
+		__atomic_store_n(&b->allocator_private_free, file_unloaded, __ATOMIC_RELEASE);
+	}
+	return b;
+}
+
+/* A constructor's few are normal; so many are not. */
+static void site_unknown(void)
+{
+	static unsigned n;
+	if (__atomic_add_fetch(&n, 1, __ATOMIC_RELAXED) != 100000) return;
+	static const char msg[] = "alaska: 100000 allocations from code in no file liballocs knows: "
+		"they get no type, and each asks liballocs, under its lock. "
+		"Fix: load the library with dlopen, not dlmopen\n";
+	(void)!write(STDERR_FILENO, msg, sizeof msg - 1);
+}
+
 static void site_resolve(const void *site, struct site_entry *out)
 {
 	unsigned h = site_hash(site);
@@ -201,10 +255,18 @@ static void site_resolve(const void *site, struct site_entry *out)
 	{
 		struct site_entry *e = &site_cache[(h + i) & (SITE_CACHE_SIZE - 1)];
 		const void *s = __atomic_load_n(&e->site, __ATOMIC_ACQUIRE);
-		if (s == site) { *out = *e; return; }
+		if (s == site)
+		{
+			out->t = __atomic_load_n(&e->t, __ATOMIC_RELAXED);
+			out->id = __atomic_load_n(&e->id, __ATOMIC_RELAXED);
+			__atomic_thread_fence(__ATOMIC_ACQUIRE);
+			if (__atomic_load_n(&e->site, __ATOMIC_RELAXED) == site) return;
+			break;
+		}
 		if (!s) break;
 	}
 
+	struct big_allocation *file = file_of(site);
 	not_stopped();
 	struct allocsite_entry *found = __liballocs_find_allocsite_entry_at(site);
 	*out = (struct site_entry) {
@@ -212,14 +274,17 @@ static void site_resolve(const void *site, struct site_entry *out)
 		.t = found ? found->uniqtype : NULL,
 		.id = found ? __liballocs_allocsite_id(site) : (allocsite_id_t) -1
 	};
+	/* Not for good, then: liballocs may be about to be told. */
+	if (!file) { site_unknown(); return; }
 	for (unsigned i = 0; i < SITE_CACHE_SIZE; ++i)
 	{
 		struct site_entry *e = &site_cache[(h + i) & (SITE_CACHE_SIZE - 1)];
 		const void *s = NULL;
 		if (__atomic_compare_exchange_n(&e->site, &s, SITE_BUSY, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
 		{
-			e->t = out->t;
-			e->id = out->id;
+			__atomic_thread_fence(__ATOMIC_RELEASE);
+			__atomic_store_n(&e->t, out->t, __ATOMIC_RELAXED);
+			__atomic_store_n(&e->id, out->id, __ATOMIC_RELAXED);
 			__atomic_store_n(&e->site, site, __ATOMIC_RELEASE);
 			return;
 		}
