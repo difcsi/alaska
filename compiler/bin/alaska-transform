@@ -151,6 +151,8 @@ if not args.baseline:
   # tracking, so PinTracking pins the hoisted translation across the back-edge
   # safepoint PlaceSafepoints later inserts.
   induction = ['alaska-hoist-induction'] if args.hoist_induction else []
+  # First: no later pass looks through a vector of pointers.
+  run_passes(['alaska-expand-gathers'])
   if not args.disable_hoisting:
     run_passes(['alaska-replace'] + promote + ['alaska-translate'] + induction)
   else:

@@ -188,6 +188,7 @@ extern "C" LLVM_ATTRIBUTE_WEAK ::llvm::PassPluginLibraryInfo llvmGetPassPluginIn
             return true;
           }
 
+          REGISTER("alaska-expand-gathers", AlaskaExpandGathersPass);
           REGISTER("alaska-replace", AlaskaReplacementPass);
           if (name == "alaska-translate") {
             MPM.addPass(AlaskaTranslatePass(true));
