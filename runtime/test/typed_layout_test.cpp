@@ -287,14 +287,15 @@ TEST(TypedLayout, WalkFlexible) {
 }
 
 TEST(TypedLayout, WalkRange) {
-  // Each [lo, hi) walks the whole walk's words in it: repeated, char tail, packed (an element
-  // off the word grid), flexible, over the inline map.
+  // Each [lo, hi) walks the whole walk's words in it: repeated, one alone, char tail, packed (an
+  // element off the word grid), flexible, over the inline map.
   std::vector<std::pair<struct uniqtype *, size_t>> cases = {
+      {many(pointer_and_long()), 48},
       {pointer_and_long(), 48},
-      {pointer_and_long(), 21},
-      {composite(12, {{ptr(), 0}, {base(4), 8}}), 12 * 9},
+      {many(pointer_and_long()), 21},
+      {many(composite(12, {{ptr(), 0}, {base(4), 8}})), 12 * 9},
       {flexible(), 16 + 40},
-      {composite(640, {{array(base(8), 70), 0}, {ptr(), 560}, {array(base(8), 9), 568}}), 640 * 3},
+      {many(composite(640, {{array(base(8), 70), 0}, {ptr(), 560}, {array(base(8), 9), 568}})), 640 * 3},
   };
   for (auto &[t, bytes] : cases) {
     // Built in place: a layout's map may be its own inline word.
