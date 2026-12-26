@@ -155,7 +155,11 @@ size_t alaska::gc_barrier(alaska::ThreadCache &tc, bool collect, bool compact, b
   alaska_gc_present_scan_set(1);
 #endif
 
-  rt.with_barrier([&]() {
+#if ALASKA_REFCOUNT_FREE_TYPED
+  // ALASKA_TYPED_FREE_STATS=1: the barrier's time, stopping the world included.
+  unsigned long long t0 = alaska_typed_timing() ? alaska_typed_now() : 0;
+#endif
+  [[maybe_unused]] bool ran = rt.with_barrier([&]() {
 #if ALASKA_ENABLE_REFCOUNT
     // Apply every thread's deferred reference-count increments FIRST -- before dec-on-free
     // and before any reclaim/cycle decision below. The Levanoni-Petrank INV-LIVE linchpin: a
@@ -241,6 +245,9 @@ size_t alaska::gc_barrier(alaska::ThreadCache &tc, bool collect, bool compact, b
     alaska::reclaim_dead_handles(tc, &cycle_freed);
 #endif
   }, force);
+#if ALASKA_REFCOUNT_FREE_TYPED
+  if (t0 && ran) alaska_typed_time(ALASKA_TYPED_TIME_BARRIER, alaska_typed_now() - t0);
+#endif
 
 #if ALASKA_ENABLE_CYCLE_COLLECTION
   // Disarm the present-scan (paired with the arm above); GC-gated for the same

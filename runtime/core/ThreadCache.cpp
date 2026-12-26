@@ -654,6 +654,7 @@ namespace alaska {
       // The typed free, as alaska_hfree_dec_children: only the words the object's type marks,
       // over the size asked for; an untyped object's none.
       if (words != nullptr) {
+        unsigned long long t0 = alaska_typed_timing() ? alaska_typed_now() : 0;
         const alaska_type_layout *l = &alaska_typed_layout_of ? alaska_typed_layout_of(words) : nullptr;
         if (l == nullptr) {
           if (&alaska_typed_free_untyped) alaska_typed_free_untyped();
@@ -672,6 +673,7 @@ namespace alaska {
           });
           alaska::warn_past_type(*l, bytes, 0, bytes / 8, held);
         }
+        if (t0) alaska_typed_time(ALASKA_TYPED_TIME_RECORD, alaska_typed_now() - t0);
       }
 #else
       if (words != nullptr) {

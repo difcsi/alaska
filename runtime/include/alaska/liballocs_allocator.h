@@ -9,6 +9,10 @@
 
 #pragma once
 
+#if !defined(__x86_64__)
+#include <time.h>
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -73,6 +77,31 @@ enum {
   ALASKA_TYPED_LEAKS
 };
 void alaska_typed_leak(int what) __attribute__((weak));
+// ALASKA_TYPED_FREE_STATS=1: nonzero (set once, before any thread), and the typed free's paths
+// add the time they take to their tally, printed at exit with the free counts. Free walks
+// (alaska_hfree_dec_children's), record scans (the deferred free's, at the enqueue) and copy
+// decrements are timed inside, gc barriers whole: a walk in a barrier counts in both.
+extern int alaska_typed_stats __attribute__((weak));
+enum {
+  ALASKA_TYPED_TIME_FREE,
+  ALASKA_TYPED_TIME_RECORD,
+  ALASKA_TYPED_TIME_COPY,
+  ALASKA_TYPED_TIME_BARRIER,
+  ALASKA_TYPED_TIMES
+};
+void alaska_typed_time(int what, unsigned long long ticks) __attribute__((weak));
+// alaska_typed_time's clock: the TSC on x86-64, else nanoseconds.
+static inline unsigned long long alaska_typed_now(void) {
+#if defined(__x86_64__)
+  return __builtin_ia32_rdtsc();
+#else
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec * 1000000000ull + t.tv_nsec;
+#endif
+}
+// Whether to time: stats asked for.
+static inline int alaska_typed_timing(void) { return &alaska_typed_stats && alaska_typed_stats; }
 
 #ifdef __cplusplus
 }
