@@ -316,8 +316,18 @@ namespace alaska {
       original_size = page->size_of(original_data);
     }
 
-    // We should copy the minimum of the two sizes between the allocations.
-    size_t copy_size = original_size > new_size ? new_size : original_size;
+    // We should copy the minimum of the two sizes between the allocations. A handle's
+    // size_of() ends with liballocs' insert, which must not land in the new object's data.
+    size_t copy_size = original_size - (old_was_handle ? ALASKA_LIBALLOCS_INSERT_RESERVE : 0);
+    if (copy_size > new_size) copy_size = new_size;
+
+    // A sized slot is recycled: zero what the copy leaves of it, as halloc does. On refcount
+    // builds a stale handle there is decremented by the first store over it, or by dec-on-free,
+    // which reads up to size_of(). A huge object is a fresh mapping, zero already.
+    auto zero_rest = [&](void *data) {
+      size_t slot = this->runtime.heap.pt.get_unaligned(data)->size_of(data);
+      memset((char *)data + copy_size, 0, slot - copy_size);
+    };
 
 
     // So now we have the original data and size, we need to make a new allocation and copy things
@@ -355,10 +365,11 @@ namespace alaska {
       new_data = this->allocate_backing_data(*m, new_size);  // Allocate
       if (new_data == nullptr) return nullptr;               // Old one untouched
       memcpy(new_data, original_data, copy_size);            // Copy
+      zero_rest(new_data);                                   // Zero the rest
       // Relocate liballocs' trailing insert (the per-object lifetime-policy mask)
       // to its NEW trailing position. The size changed, so the front copy above
-      // leaves the insert at the OLD offset and the new trailing slot
-      // uninitialized -- which loses the lifetime policy, so a still-referenced
+      // leaves the insert out and the end of the new slot
+      // zero -- which loses the lifetime policy, so a still-referenced
       // object (e.g. one a pycallocs proxy keeps alive) could be reclaimed by the
       // GC after the move. original_size == size_of() includes the reserve, so the
       // old insert is at [original_size - reserve, original_size), and the new one
@@ -388,6 +399,7 @@ namespace alaska {
         return nullptr;
       }
       memcpy(new_data, original_data, copy_size);             // Copy
+      zero_rest(new_data);                                    // Zero the rest
       // The insert too, if the huge object had one.
       if (ALASKA_LIBALLOCS_INSERT_RESERVE && this->runtime.heap.huge_allocator.has_reserve()) {
         auto *new_page = this->runtime.heap.pt.get_unaligned(new_data);
