@@ -6,7 +6,8 @@
 # one before its store (an atomic one, *_atomic*, must inc before and dec after the
 # exchange it becomes), each inc_* function must only inc, each elide_* function (a word
 # that fails the handle prefilter), each plain_* function (an integer store the store
-# design does not count) and each none_* function must have no barrier. Under
+# design does not count) and each none_* function must have no barrier, and each dec_*
+# function (a store of null) must only dec. Under
 # ALASKA_REFCOUNT_INT_STORES (--refcount-int-stores) inc_* and plain_* must do both, and
 # elide_* must still dec what it overwrites.
 set -uo pipefail
@@ -37,8 +38,8 @@ for F in $(grep -o '^define void @[a-z_0-9]*' "$SRC" | sed 's/.*@//'); do
   SEQ="$(awk -v f="$F" '$0 ~ "^define .*@" f "\\(" { on = 1 } on && /^}/ { exit }
     on && /@alaska_inc_refcount(_slot)?\(/ { printf "I" }
     on && /@alaska_dec_refcount(_slot)?\(/ { printf "D" }
-    on && /^ *store .* %v, ptr/ { printf "S" }
-    on && /= atomicrmw .*xchg ptr .*, .* %v / { printf "S" }' "${OUT%.bc}.ll")"
+    on && /^ *store .* (%v|0), ptr/ { printf "S" }
+    on && /= atomicrmw .*xchg ptr .*, .* (%v|0) / { printf "S" }' "${OUT%.bc}.ll")"
   case "$F" in
     full_*atomic*) WANT='^I+SD+$' ;;
     full_*) WANT='^I+D+S$' ;;
@@ -47,8 +48,10 @@ for F in $(grep -o '^define void @[a-z_0-9]*' "$SRC" | sed 's/.*@//'); do
     plain_*) WANT='^S$'; [ -n "$INT" ] && WANT='^I+D+S$' ;;
     elide_*) WANT='^S$'; [ -n "$INT" ] && WANT='^D+S$' ;;
     none_*) WANT='^S$' ;;
+    dec_*atomic*) WANT='^SD+$' ;;
+    dec_*) WANT='^D+S$' ;;
     *)
-      echo "[refcount-tbaa-ir] FAIL: $F is not named full_*, inc_*, plain_*, elide_* or none_*"
+      echo "[refcount-tbaa-ir] FAIL: $F is not named full_*, inc_*, plain_*, elide_*, dec_* or none_*"
       BAD=1
       continue
       ;;
