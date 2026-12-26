@@ -213,12 +213,11 @@ __attribute__((noinline)) static void huge(void) {
   struct node *h = halloc(HUGE_NODES * sizeof(struct node));
   report("huge", is(h, HUGE_NODES * sizeof(struct node), "node"), why);
   // Freed, its mapping is the kernel's to give again; something mapped there next is not
-  // alaska's. The address may be taken by the time we map it: try again with another. hfree
-  // under the preload is liballocs' lifetime-policy hfree, which leaves a huge object mapped.
+  // alaska's. The address may be taken by the time we map it: try again with another.
   for (int tries = 0; tries < 5; tries++) {
     if (tries) h = halloc(HUGE_NODES * sizeof(struct node));
     void *page = (void *)((uintptr_t)alaska_translate(h) & ~(uintptr_t)4095);
-    alaska_hfree_now(h);
+    hfree(h);
     void *m = mmap(page, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (m == MAP_FAILED || m != page) {
       if (m != MAP_FAILED) munmap(m, 4096);

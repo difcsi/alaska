@@ -208,14 +208,4 @@ namespace alaska {
     return header ? header->allocation_size : 0;
   }
 
-  bool HugeObjectAllocator::extent_of(void* interior, void** out_base, size_t* out_size) {
-    if (strat != HugeAllocationStrategy::CUSTOM_MMAP_BACKED) return false;
-    alaska::NoStopRegion ns;
-    ck::scoped_lock l(m_lock);
-    HugeHeader* header = find_header_containing(interior);
-    if (header == nullptr) return false;
-    if (out_base) *out_base = (void*)header;        // the mmap base
-    if (out_size) *out_size = header->mapping_size;  // whole page-rounded region
-    return true;
-  }
 }  // namespace alaska

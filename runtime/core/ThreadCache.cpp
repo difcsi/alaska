@@ -283,7 +283,7 @@ namespace alaska {
   }
 
 
-  void *ThreadCache::hrealloc(void *handle, size_t new_size, void (*leaving)(void *base)) {
+  void *ThreadCache::hrealloc(void *handle, size_t new_size) {
     // TODO: There is a race here... I think its okay, as a realloc really should
     // be treated like a UAF, and ideally another thread would not access the handle
     // while it is being reallocated.
@@ -334,7 +334,6 @@ namespace alaska {
         memcpy((char *)new_data + new_size,
                (char *)original_data + (original_size - ALASKA_LIBALLOCS_INSERT_RESERVE),
                ALASKA_LIBALLOCS_INSERT_RESERVE);
-      if (leaving != nullptr) leaving(original_data);
       // Free the handle, but hold its slot for a barrier epoch: a parent queued for
       // deferred dec-on-free may have recorded it, and its replayed dec must not land
       // on a reused slot (see hfree_impl / quarantine_rotate).

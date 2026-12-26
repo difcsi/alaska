@@ -5,6 +5,9 @@
 #include <alaska/gc_bitmaps.hpp>
 #include <alaska/EventCounters.hpp>
 #include <alaska/NoStop.h>
+#if ALASKA_ENABLE_LIBALLOCS
+#include <alaska/liballocs_allocator.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -369,17 +372,16 @@ unsigned long alaska_cycles_collected(void) {
 }  // extern "C"
 
 
-// liballocs lifetime-policy bridges (weak: Alaska runs standalone without them).
-// __liballocs_alaska_manual_pinned reports whether the manual lifetime policy is
-// attached to a backing object -- if so the GC must NOT reclaim it (the manual
-// pin overrides the GC). __liballocs_notify_alaska_free dropped liballocs' record of
-// an object in a liballocs that kept one; reclaim calls it because it frees via
-// tc.hfree, bypassing the public hfree that would otherwise notify. See liballocs'
-// src/allocators/alaska.c.
-extern "C" int  __liballocs_alaska_manual_pinned(void *base) __attribute__((weak));
-extern "C" void __liballocs_notify_alaska_free(void *base)   __attribute__((weak));
-// Set around the reclaim's hfree calls (rt/halloc.cpp, see alaska_hfree_now).
-extern thread_local bool alaska_hfree_in_barrier;
+// A lifetime policy of liballocs' other than alaska's holds the object: the GC must NOT
+// reclaim it (see alaska/liballocs_allocator.h).
+static inline bool held_by_policy(alaska::Mapping *m) {
+#if ALASKA_ENABLE_LIBALLOCS
+  return &alaska_liballocs_held && alaska_liballocs_held(m->get_pointer());
+#else
+  (void)m;
+  return false;
+#endif
+}
 
 namespace alaska {
 
@@ -424,8 +426,7 @@ namespace alaska {
     bool keep = false;
     for (auto *m : cc.proven) {
       if (!alaska::Runtime::get().handle_table.is_live_handle(m) || m->get_refcount() != 0 ||
-          alaska::gc::present_test(m) ||
-          (&__liballocs_alaska_manual_pinned && __liballocs_alaska_manual_pinned(m->get_pointer()))) {
+          alaska::gc::present_test(m) || held_by_policy(m)) {
         keep = true;
         break;
       }
@@ -438,7 +439,6 @@ namespace alaska {
         if (unlikely(trace))
           fprintf(stderr, "[reclaim] FREE cycle member handle=%p mapping=%p backing=%p\n",
               m->to_handle(), (void *)m, m->get_pointer());
-        if (&__liballocs_notify_alaska_free) __liballocs_notify_alaska_free(m->get_pointer());
         tc.hfree(m->to_handle());
         proven_freed++;
       }
@@ -460,11 +460,10 @@ namespace alaska {
       if (!alaska::Runtime::get().handle_table.is_live_handle(m)) continue;
       if (m->get_refcount() != 0) continue;       // re-published (defensive)
       if (alaska::gc::present_test(m)) continue;   // on some thread's stack
-      // Manual lifetime policy overrides the GC: a pinned handle is kept alive even
+      // Any other lifetime policy overrides the GC: a held handle is kept alive even
       // at refcount 0 and stack-unreachable. Its bit stays set and it is reconsidered
-      // on later barriers, becoming reclaimable once unpinned (hfree).
-      if (&__liballocs_alaska_manual_pinned &&
-          __liballocs_alaska_manual_pinned(m->get_pointer())) continue;
+      // on later barriers, becoming reclaimable once the policy is detached.
+      if (held_by_policy(m)) continue;
       if (unlikely(trace)) {
         fprintf(stderr,
             "[reclaim] FREE handle=%p mapping=%p backing=%p rc=%lu pinned=%d on_nullcount=%d\n",
@@ -485,23 +484,8 @@ namespace alaska {
     }
 
     for (auto *h : to_free) {
-      // Whether liballocs is loaded: __liballocs_notify_alaska_free may do nothing (a
-      // liballocs that keeps no record of its own), but it is still how we tell. Keep it.
-      if (&__liballocs_notify_alaska_free) {
-        auto *m = alaska::Mapping::from_handle_safe(h);
-        if (m) __liballocs_notify_alaska_free(m->get_pointer());
-        // liballocs with lifetime policies interposes hfree; ours (or a call liballocs
-        // makes back into alaska_hfree_now) frees on the raw tc, as the barrier holds its lock.
-        alaska_hfree_in_barrier = true;
-        hfree(h); // we might hijack this from liballocs
-        alaska_hfree_in_barrier = false;
-      } else {
-        // hfree(h);
-        ::alaska_hfree_dec_children(h);
-        tc.hfree(h); // optimisation in case liballocs is
-      }
-      
-      
+      ::alaska_hfree_dec_children(h);
+      tc.hfree(h);
     }
     if (getenv("RECLAIM_DEBUG")) {
       fprintf(stderr, "[reclaim] candidates=%zu present_marks=%lu freed=%zu\n",

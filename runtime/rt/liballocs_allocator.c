@@ -8,6 +8,13 @@
  * trailing `struct insert` (with_type). Queries read base and size from alaska's
  * page table and the type from the trailer: no side table, no lock.
  *
+ * The trailer also says who holds the object: a bit per lifetime policy. Ours, a GC
+ * policy of liballocs', is on every object from its allocation, and stands for the
+ * program and alaska's collector. Others (the manual one, a language runtime's) come
+ * and go through liballocs' API. An object is freed once nobody holds it: by us when
+ * we let go last (alaska_liballocs_let_go, and the collector after alaska_liballocs_held),
+ * by liballocs, through our `free`, when another does.
+ *
  * Built only with ALASKA_ENABLE_LIBALLOCS, against liballocs' headers. Every
  * liballocs symbol is referenced weakly, so with liballocs not loaded none of this
  * runs. Nothing here may call liballocs while the barrier has the world stopped.
@@ -27,7 +34,7 @@
 #pragma weak __lookup_bigalloc_from_root
 #pragma weak __liballocs_find_allocsite_entry_at
 #pragma weak __liballocs_allocsite_id
-#pragma weak __liballocs_alaska_lifetime_free
+#pragma weak __liballocs_register_gc_policy
 #pragma weak __mmap_allocator
 #pragma weak __liballocs_err_unindexed_heap_object
 #pragma weak __liballocs_err_unrecognised_alloc_site
@@ -37,6 +44,10 @@ extern void *alaska_object_base(void *backing);
 extern unsigned long alaska_object_size(void *backing);
 extern unsigned long alaska_object_requested_size(void *backing);
 extern int alaska_stopped_the_world(void);
+extern void *alaska_handle_for(void *backing);
+/* rt/halloc.cpp */
+extern void alaska_hfree_now(void *ptr);
+extern int alaska_leave_to_collector(void *ptr);
 
 /* As Heap.hpp. The heap is one bigalloc; liballocs' are at most BIGGEST_SANE_BIGALLOC
  * (the configure step checks this too). */
@@ -48,8 +59,15 @@ _Static_assert(HEAP_SIZE_SHIFT_FACTOR <= 39 && (1ull << HEAP_SIZE_SHIFT_FACTOR) 
 _Static_assert(ALASKA_LIBALLOCS_INSERT_RESERVE >= sizeof (struct insert),
 	"each object's trailer holds a struct insert");
 
+extern struct allocator __alaska_heap_allocator;
+
 /* liballocs is loaded and initialised: set once, by alaska_liballocs_init. */
 static _Bool live;
+
+/* This liballocs has lifetime policies. */
+static _Bool lifetimes;
+/* Our policy's bit in a trailer; 0 if liballocs had no policy left for us. */
+static unsigned char our_policy;
 
 /* Anything here that can call liballocs (registration, a site cache miss) must not
  * run in the barrier, which has the world stopped: a stopped thread may hold liballocs'
@@ -63,6 +81,11 @@ static void not_stopped(void)
 	abort();
 }
 
+#ifdef LIFETIME_POLICIES
+/* We count references ourselves. */
+static void no_ref(const void *target, const void **from) { (void) target; (void) from; }
+#endif
+
 void alaska_liballocs_init(void)
 {
 	if (live) return;
@@ -72,6 +95,21 @@ void alaska_liballocs_init(void)
 	if (!__liballocs_is_initialized) __liballocs_global_init();
 	/* Not with liballocs_dummyweaks.so alone, which never initialises. */
 	if (!&__liballocs_is_initialized || !__liballocs_is_initialized) return;
+#ifdef LIFETIME_POLICIES
+	if (&__liballocs_register_gc_policy)
+	{
+		int id = __liballocs_register_gc_policy(no_ref, no_ref);
+		if (id > 0) our_policy = LIFETIME_POLICY_FLAG(id);
+		else
+		{
+			static const char msg[] = "alaska: liballocs has no lifetime policy left for alaska's "
+				"objects: one the program frees while another policy holds it is never freed. "
+				"Fix: load libalaska before the libraries that register policies\n";
+			(void)!write(STDERR_FILENO, msg, sizeof msg - 1);
+		}
+		lifetimes = 1;
+	}
+#endif
 	live = 1;
 }
 
@@ -202,16 +240,20 @@ static struct insert *trailer(void *base)
 	return insert_for_chunk(base, alaska_object_size);
 }
 
+/* Not if it isn't ours, or is a malloc-backed huge object. */
+static _Bool has_trailer(void *base)
+{
+	return base && alaska_object_size(base) >= sizeof (struct insert);
+}
+
 void alaska_liballocs_type_object(void *backing_base, int is_realloc)
 {
-	/* Nowhere to put a trailer (not ours, or a malloc-backed huge object): skip it, as
-	 * liballocs' lifetime hooks do. */
-	if (!live || !backing_base || alaska_object_size(backing_base) < sizeof (struct insert)) return;
+	if (!live || !has_trailer(backing_base)) return;
 	not_stopped();
 	const void *site = __current_allocsite;
 	struct insert *ins = trailer(backing_base);
-	/* liballocs set the lifetime policies (__liballocs_notify_alaska_alloc); keep them. */
-	unsigned char policies = ins->common.lifetime_policies;
+	/* A new object's slot may be recycled: its former occupant's policies are gone. */
+	unsigned char policies = is_realloc ? ins->common.lifetime_policies : our_policy;
 	if (site)
 	{
 		struct site_entry e;
@@ -250,17 +292,55 @@ static liballocs_err_t get_info(void *obj, struct big_allocation *maybe_bigalloc
 }
 
 /* liballocs finds an object's trailer through this, alaska through alaska_object_size:
- * they must agree. NOTE: inside dlopen, before liballocs is told of the load, liballocs
- * does not yet know this allocator, so it treats our objects as having no lifetime
- * insert. */
+ * they must agree. */
 static unsigned long get_size(void *obj)
 {
 	return alaska_object_size(obj);
 }
 
-static void lifetime_free(struct allocated_chunk *start)
+int alaska_liballocs_lifetimes(void)
 {
-	if (&__liballocs_alaska_lifetime_free) __liballocs_alaska_lifetime_free(start);
+	return lifetimes;
+}
+
+/* These policies, as they are in a trailer's word. */
+static unsigned long in_trailer(unsigned char policies)
+{
+	struct insert ins = { .common = { .lifetime_policies = policies } };
+	unsigned long word;
+	__builtin_memcpy(&word, &ins, sizeof word);
+	return word;
+}
+
+int alaska_liballocs_let_go(void *backing_base, int referenced)
+{
+	if (!has_trailer(backing_base)) return 1;
+	unsigned long manual = in_trailer(MANUAL_DEALLOCATION_FLAG), ours = in_trailer(our_policy);
+	unsigned long old = __atomic_fetch_and((unsigned long *) trailer(backing_base),
+		~(referenced ? manual : manual | ours), __ATOMIC_ACQ_REL);
+	/* Without our bit it was let go of before, and its last holder frees it. */
+	return !referenced && (old & in_trailer(0xf) & ~manual) == ours;
+}
+
+int alaska_liballocs_held(void *backing_base)
+{
+	if (!lifetimes || !has_trailer(backing_base)) return 0;
+	return trailer(backing_base)->common.lifetime_policies != our_policy;
+}
+
+/* Called by liballocs when an object's last policy was detached: we let go of it before. */
+static void free_unheld(struct allocated_chunk *start)
+{
+	/* Then we never held it, and cannot tell whether the program is done with it. */
+	if (!our_policy) return;
+	void *handle = alaska_handle_for(start);
+	if (handle && alaska_leave_to_collector(handle))
+	{
+		/* Stored again since. */
+		__atomic_fetch_or((unsigned long *) trailer(start), in_trailer(our_policy), __ATOMIC_ACQ_REL);
+		return;
+	}
+	alaska_hfree_now(handle ? handle : start);
 }
 
 __attribute__((visibility("default"))) struct allocator __alaska_heap_allocator = {
@@ -268,7 +348,8 @@ __attribute__((visibility("default"))) struct allocator __alaska_heap_allocator 
 	.min_alignment = 16,
 	/* Compaction moves objects: nothing about one stays true to cache. */
 	.is_cacheable = 0,
+	.has_lifetime_insert = 1,
 	.get_info = get_info,
 	.get_size = get_size,
-	.free = lifetime_free
+	.free = free_unheld
 };

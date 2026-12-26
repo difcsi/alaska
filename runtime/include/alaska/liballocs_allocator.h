@@ -24,8 +24,18 @@ void alaska_liballocs_unregister_heap(void *start) __attribute__((weak));
 void alaska_liballocs_register_huge(void *base, unsigned long mapping_size) __attribute__((weak));
 void alaska_liballocs_unregister_huge(void *base) __attribute__((weak));
 // Write the new object's type in its trailer, from liballocs' pending allocation
-// site. A realloc from an unknown site keeps the type it had.
+// site, and that alaska holds it. A realloc keeps who holds it and, from an unknown
+// site, the type it had.
 void alaska_liballocs_type_object(void *backing_base, int is_realloc) __attribute__((weak));
+// Whether objects have lifetime policies: liballocs is loaded, and was built with them.
+int alaska_liballocs_lifetimes(void) __attribute__((weak));
+// The program frees the object: drops liballocs' manual lifetime policy and, unless a
+// count still references it (it is then the collector's), alaska's own. Whether nobody
+// holds it any more, and the caller must free it.
+int alaska_liballocs_let_go(void *backing_base, int referenced) __attribute__((weak));
+// Whether a lifetime policy other than alaska's holds the object, or alaska let go of it
+// already: the collector must leave it. Reads its trailer, so also with the world stopped.
+int alaska_liballocs_held(void *backing_base) __attribute__((weak));
 
 #ifdef __cplusplus
 }

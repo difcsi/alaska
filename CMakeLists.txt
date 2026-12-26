@@ -203,8 +203,8 @@ cmake_minimum_required(VERSION 3.13)
 project(Alaska C CXX ASM)
 
 # ALASKA_ENABLE_LIBALLOCS builds against liballocs with the changes it needs: libalaska defines
-# the alaska heap allocator, liballocs keeping only its lifetime hooks
-# (__liballocs_alaska_lifetime_free), and a bigalloc may be as big as BIGGEST_SANE_BIGALLOC
+# the alaska heap allocator, which tells liballocs its objects have lifetime inserts
+# (has_lifetime_insert), and a bigalloc may be as big as BIGGEST_SANE_BIGALLOC
 # (1 << 40), which the heap must fit. Checked after project(), where CMAKE_C_FLAGS /
 # CMAKE_CXX_FLAGS are the flags the build uses.
 if(ALASKA_ENABLE_LIBALLOCS)
@@ -222,13 +222,13 @@ if(ALASKA_ENABLE_LIBALLOCS)
     message(FATAL_ERROR "ALASKA_ENABLE_LIBALLOCS needs ALASKA_LIBALLOCS_PREFIX set to a liballocs tree "
       "with include/liballocs.h (now '${ALASKA_LIBALLOCS_PREFIX}')")
   endif()
-  file(STRINGS "${ALASKA_LIBALLOCS_PREFIX}/include/allocmeta.h" _alaska_la_hooks
-    REGEX "__liballocs_alaska_lifetime_free")
-  if(NOT _alaska_la_hooks)
+  file(STRINGS "${ALASKA_LIBALLOCS_PREFIX}/include/allocmeta.h" _alaska_la_insert
+    REGEX "has_lifetime_insert")
+  if(NOT _alaska_la_insert)
     message(FATAL_ERROR "${ALASKA_LIBALLOCS_PREFIX}/include/allocmeta.h does not declare "
-      "__liballocs_alaska_lifetime_free: ALASKA_ENABLE_LIBALLOCS needs a liballocs that leaves "
-      "the alaska heap allocator to libalaska and keeps only its lifetime hooks (and whose "
-      "bigallocs may be larger than the biggest sane user allocation)")
+      "has_lifetime_insert: ALASKA_ENABLE_LIBALLOCS needs a liballocs that leaves the alaska heap "
+      "allocator and its objects' lifetime policies to libalaska (and whose bigallocs may be larger "
+      "than the biggest sane user allocation)")
   endif()
   if(ALASKA_LIBALLOCS_INSERT_RESERVE LESS 8)
     message(FATAL_ERROR "ALASKA_ENABLE_LIBALLOCS needs ALASKA_LIBALLOCS_INSERT_RESERVE >= 8 "

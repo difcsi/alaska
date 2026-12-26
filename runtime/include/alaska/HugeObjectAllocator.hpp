@@ -64,10 +64,6 @@ namespace alaska {
     size_t backing_size_of(void* interior);
     // The size asked for, of `interior`'s object; 0 if not ours.
     size_t requested_size_of(void* interior);
-    // Extent [base, base+size) of the whole mmap region backing `interior`, for
-    // liballocs to claim as a bigalloc. Returns true and fills the outputs on hit.
-    bool extent_of(void* interior, void** out_base, size_t* out_size);
-
     // fork(): held across it, so the child finds the list whole.
     void fork_lock(void) { m_lock.lock(); }
     void fork_unlock(void) { m_lock.unlock(); }

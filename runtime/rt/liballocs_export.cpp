@@ -58,9 +58,7 @@ extern "C" ALASKA_EXPORT void *alaska_object_base(void *backing) {
 // Inverse of alaska_translate: the handle (with offset) by which the object
 // containing BACKING is reached, or NULL if it has none (a free slot, a huge
 // object, a locality page). For a sized object this is a page-table lookup and a
-// read of the slot's header. liballocs asks it for an object's base, and keys its
-// record of the object by the answer: unlike the base, the handle stays the same
-// when compaction or hrealloc moves the object.
+// read of the slot's header.
 extern "C" ALASKA_EXPORT void *alaska_handle_for(void *backing) {
   if (!alaska::is_initialized()) return nullptr;
   auto *rt = alaska::Runtime::get_ptr();
@@ -111,33 +109,4 @@ extern "C" int alaska_stopped_the_world(void) {
   auto *rt = alaska::Runtime::get_ptr();
   return rt != nullptr && __atomic_load_n(&rt->in_barrier, __ATOMIC_RELAXED) &&
          pthread_equal(rt->barrier_owner, pthread_self());
-}
-
-// For a raw BACKING pointer that lands in an *allocated* Alaska heap page,
-// report the extent [base, base+size) of the containing page and return 1;
-// return 0 otherwise. liballocs uses this to lazily claim that page as a
-// bigalloc the first time a query for it misses, so queries route to the
-// Alaska allocator. Page-granular (not whole-heap) so each bigalloc stays well
-// under liballocs' max-bigalloc size and nesting stays simple.
-extern "C" ALASKA_EXPORT int alaska_heap_page_extent(
-    void *backing, void **out_base, unsigned long *out_size) {
-  if (!alaska::is_initialized()) return 0;
-  auto *rt = alaska::Runtime::get_ptr();
-  if (rt == nullptr) return 0;
-  void *start = rt->heap.pm.get_start();
-  if (backing >= start) {
-    uintptr_t off = (uintptr_t)backing - (uintptr_t)start;
-    if (off < alaska::heap_size) {
-      // Only claim pages that actually back a live sized object.
-      if (rt->heap.pt.get_unaligned(backing) == nullptr) return 0;
-      uintptr_t page_ind = off / alaska::page_size;
-      if (out_base) *out_base = (void *)((uintptr_t)start + page_ind * alaska::page_size);
-      if (out_size) *out_size = (unsigned long)alaska::page_size;
-      return 1;
-    }
-  }
-  // Outside the sized heap: a huge object lives in its own mmap region. Report
-  // that whole region so liballocs claims it as one bigalloc; the per-object
-  // base/size then comes from alaska_object_base/size above.
-  return rt->heap.huge_allocator.extent_of(backing, out_base, out_size) ? 1 : 0;
 }
