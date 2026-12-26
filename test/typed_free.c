@@ -22,6 +22,13 @@
 //                      no known order: neither they nor the children drop;
 //   hack_added:        sizeof (struct hack) + 2 * sizeof (struct s *), which its trailing array
 //                      goes on into: every child drops;
+//   flexible_added:    so too a struct flex and 3 * sizeof (struct s *);
+//   sizeof_plus:       sizeof (struct hdr) + 16, twice struct hdr's size: the one struct hdr is
+//                      walked, a long past it holding a handle is not decremented;
+//   char_data:         so too with struct one, whose own char data goes on into the rest;
+//   either_size:       a struct s or a struct r, of a size variable that is either's: neither their
+//                      longs holding handles nor their children drop;
+//   size_reused:       a struct s, then a struct r, both of one size variable: each by its own type;
 //   no_sizeof:         a struct s of a size that names no type: its child does not drop;
 //   realloc_no_sizeof: 2 of struct s grown by such a realloc to 4, whose type it then has:
 //                      none drops;
@@ -67,6 +74,21 @@ struct flex {
   struct s *tail[];
 };
 
+struct hdr {
+  struct hdr *next;
+  long n;
+};
+
+struct one {
+  void *next;
+  char data[8];
+};
+
+struct r {
+  void *p;
+  long x;
+};
+
 struct hack {
   long x;
   struct s *tail[1];
@@ -76,7 +98,7 @@ extern void *tf_untyped_alloc(size_t n);
 
 #define HUGE 5000
 #define GROWN 6000
-#define KEEP (2 + 3 + 2 + HUGE + GROWN + 2 + 2 + 3 + 4 + 3 + 1 + 4 + 8)
+#define KEEP (2 + 3 + 2 + HUGE + GROWN + 2 + 2 + 3 + 4 + 3 + 1 + 4 + 8 + 3 + 2 + 2 + 4 + 4)
 #define FILLERS 256
 
 static int failed;
@@ -295,6 +317,79 @@ __attribute__((noinline)) static void hack_added(size_t n) {
   report("hack_added", dropped(k, n + 1, 1), why);
 }
 
+__attribute__((noinline)) static void flexible_added(size_t n) {
+  struct flex *f = halloc(sizeof(struct flex) + n * sizeof(struct s *));
+  int k = kids;
+  f->x = 0;
+  for (size_t i = 0; i < n; i++) set_ptr(&f->tail[i], keep[kid()]);
+  counts(k, n);
+  alaska_hfree_now(f);
+  report("flexible_added", dropped(k, n, 1), why);
+}
+
+// Child 0 in o's first word drops, child 1 in a long at o's word 2 does not.
+__attribute__((noinline)) static void one_and_rest(const char *form, void *o, struct s **next) {
+  int p = kid(), d = kid();
+  set_ptr(next, keep[p]);
+  set_long((long *)o + 2, (long)keep[d]);
+  counts(p, 2);
+  alaska_hfree_now(o);
+  int ok = dropped(p, 1, 1);
+  if (ok) ok = dropped(d, 1, 0);
+  report(form, ok, why);
+}
+
+__attribute__((noinline)) static void sizeof_plus(void) {
+  struct hdr *h = halloc(sizeof(struct hdr) + 16);
+  h->n = 0;
+  one_and_rest("sizeof_plus", h, (struct s **)&h->next);
+}
+
+__attribute__((noinline)) static void char_data(void) {
+  struct one *o = halloc(sizeof(struct one) + 16);
+  o->data[0] = 0;
+  one_and_rest("char_data", o, (struct s **)&o->next);
+}
+
+// Children k: s's long, k + 1: its pointer, k + 2: r's pointer, k + 3: its long.
+__attribute__((noinline)) static int s_and_r(struct s *s, struct r *r) {
+  int k = kids;
+  for (int i = 0; i < 4; i++) kid();
+  set_s(s, (long)keep[k], keep[k + 1]);
+  set_ptr((struct s **)&r->p, keep[k + 2]);
+  set_long(&r->x, (long)keep[k + 3]);
+  counts(k, 4);
+  alaska_hfree_now(s);
+  alaska_hfree_now(r);
+  return k;
+}
+
+__attribute__((noinline)) static void *s_or_r(int which) {
+  size_t size;
+  if (which)
+    size = sizeof(struct s);
+  else
+    size = sizeof(struct r);
+  return halloc(size);
+}
+
+__attribute__((noinline)) static void either_size(void) {
+  int k = s_and_r(s_or_r(1), s_or_r(0));
+  report("either_size", dropped(k, 4, 0), why);
+}
+
+__attribute__((noinline)) static void size_reused(size_t n) {
+  size_t size = n * sizeof(struct s);
+  struct s *s = halloc(size);
+  size = n * sizeof(struct r);
+  struct r *r = halloc(size);
+  int k = s_and_r(s, r);
+  int ok = dropped(k, 1, 0);
+  if (ok) ok = dropped(k + 1, 2, 1);
+  if (ok) ok = dropped(k + 3, 1, 0);
+  report("size_reused", ok, why);
+}
+
 __attribute__((noinline)) static void no_sizeof(size_t bytes) {
   struct s *o = halloc(bytes);
   int c = kid();
@@ -337,6 +432,11 @@ int main(void) {
   flexible();
   sizes_added(2);
   hack_added(2);
+  flexible_added(3);
+  sizeof_plus();
+  char_data();
+  either_size();
+  size_reused(1);
   no_sizeof(16);
   realloc_no_sizeof(64);
   untyped();
