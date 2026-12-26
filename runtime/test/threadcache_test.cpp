@@ -245,6 +245,45 @@ TEST_F(ThreadCacheTest, HreallocHugeToHandle) {
   ASSERT_NE(nullptr, alaska::Mapping::from_handle_safe(h2));
 }
 
+// What hrealloc doesn't copy reads as zero to the end of the object, as from halloc: the slot is
+// recycled, and on refcount builds a handle left in it would be decremented on the first store or
+// the free. Only liballocs' insert, at the very end, is not zero: it moves with a handle.
+TEST_F(ThreadCacheTest, HreallocZeroesWhatItDoesNotCopy) {
+  size_t reserve = ALASKA_LIBALLOCS_INSERT_RESERVE;
+  size_t huge = alaska::huge_object_thresh + 4096;
+  struct {
+    size_t from, to;
+  } cases[] = {{32, 128}, {32, 120}, {128, 40}, {huge, 120}, {32, huge}, {huge, 2 * huge}};
+  auto data = [](void *h) { return (unsigned char *)alaska::Mapping::translate(h); };
+
+  for (auto [from, to] : cases) {
+    // Leave free slots of the new size full of 0xAB
+    std::vector<void *> hs;
+    for (int i = 0; i < 64; i++) {
+      hs.push_back(t1->halloc(to));
+      memset(data(hs.back()), 0xAB, t1->get_size(hs.back()));
+    }
+    for (void *h : hs) t1->hfree(h);
+
+    void *h = t1->halloc(from);
+    bool was_handle = alaska::Mapping::is_handle(h);
+    size_t copied = t1->get_size(h) - (was_handle ? reserve : 0);
+    memset(data(h), 0x5a, copied);
+    if (was_handle) memset(data(h) + copied, 0xCD, reserve);
+
+    h = t1->hrealloc(h, to);
+    ASSERT_NE(h, nullptr);
+    bool is_handle = alaska::Mapping::is_handle(h);
+    if (copied > to) copied = to;
+    size_t end = t1->get_size(h) - (is_handle ? reserve : 0);
+    for (size_t i = 0; i < end; i++)
+      ASSERT_EQ(data(h)[i], i < copied ? 0x5a : 0) << from << " -> " << to << ", byte " << i;
+    for (size_t i = 0; was_handle && is_handle && i < reserve; i++)
+      ASSERT_EQ(data(h)[end + i], 0xCD) << from << " -> " << to << ", insert byte " << i;
+    t1->hfree(h);
+  }
+}
+
 
 // A huge object the kernel will not map fails as malloc's does, and a failed
 // hrealloc, from a handle or from a huge object, leaves the old object as it was.
