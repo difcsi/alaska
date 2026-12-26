@@ -64,6 +64,7 @@ extern "C" void alaska_dec_children_from(void *ptr, size_t from);
 #if ALASKA_REFCOUNT_FREE_TYPED
 // liballocs_export.cpp: the size the object's caller asked for, from its backing.
 extern "C" unsigned long alaska_object_requested_size(void *backing);
+extern "C" void *alaska_handle_for(void *backing);
 // core/translate.cpp: the store barrier's decrement, `ptr` the old value at `slot`.
 extern "C" void alaska_dec_refcount_slot(void *ptr, void *slot);
 #endif
@@ -338,10 +339,10 @@ static void copy_leaks(int what, void **from, void **to) {
 // the module's __alaska_dec_handles_in_range, after its inc of the source): the destination's
 // old words on the 8-byte grid of [dst, dst + bytes) that its object's type marks, over the
 // size asked for, each by the store barrier's decrement (live handles only). It costs the words
-// copied, not the object. An untyped object, a global, anything not in alaska's heap, an object
-// in a locality page: none, a leak warned of once; a destination on the thread's stack: none, as
-// the module's scan (its slots are not counted); nothing at all without liballocs (warned). The
-// mutator's, never liballocs; the caller keeps the destination's handle live past the copy, so
+// copied, not the object. An untyped object, a global, anything not in alaska's heap: none, a
+// leak warned of once; a destination on the thread's stack: none, as the module's scan (its
+// slots are not counted); nothing at all without liballocs (warned). The mutator's: the first
+// copy into an object may ask liballocs for its type. The caller keeps the destination's handle live past the copy, so
 // the object does not move under the walk. Only an address inside the span of the huge objects'
 // mappings takes the huge allocator's lock, to find its object. The module calls it only when a
 // destination word passes the handle prefilter.
@@ -358,15 +359,10 @@ void alaska_typed_dec_handles_in_range(void *dst, size_t bytes) {
   void **words;
   size_t size, backing;
   if (alaska::HeapPage *page = rt.heap.pt.get_unaligned(dst)) {
-    // Only a sized page finds the object an address is in; a locality page (the objects
-    // localize_structure and the hotness feed move) has no object_base.
     words = (void **)page->object_base(dst);
-    if (words == nullptr) return copy_leaks(ALASKA_TYPED_LEAK_COPY_LOCALITY, from, to);
-    // A sized page, then: its own calls, not virtual ones.
-    auto *sp = static_cast<alaska::SizedPage *>(page);
-    if (sp->SizedPage::mapping_of(words) == nullptr) return;  // a free slot
-    backing = sp->SizedPage::size_of(words);
-    size = sp->SizedPage::requested_size_of(words);
+    if (words == nullptr) return;  // a free slot
+    backing = page->size_of(words);
+    size = page->requested_size_of(words);
   } else {
     words = (void **)rt.heap.huge_allocator.object_base(dst);
     if (words == nullptr) return copy_leaks(ALASKA_TYPED_LEAK_COPY_UNOWNED, from, to);
@@ -374,7 +370,9 @@ void alaska_typed_dec_handles_in_range(void *dst, size_t bytes) {
     backing = rt.heap.huge_allocator.backing_size_of_base(words);
     size = backing - ALASKA_LIBALLOCS_INSERT_RESERVE;
   }
-  // Its trailer from the size in hand: no second lookup.
+  // Its trailer from the size in hand: no second lookup. The object is held while liballocs is
+  // asked for its type.
+  alaska::Hold hold(alaska_handle_for(words));
   const alaska_type_layout *l = alaska_typed_layout_of_sized(words, backing);
   if (l == nullptr) return copy_leaks(ALASKA_TYPED_LEAK_COPY_UNTYPED, from, to);
   size_t lo = (first - (uintptr_t)words) / 8, hi = (last - (uintptr_t)words) / 8;

@@ -653,10 +653,6 @@ void alaska_typed_leak(int what)
 			"alaska's heap (globals, other allocators' memory) leak the handles they overwrite: the "
 			"typed free has no type for that memory. Fix: keep the handles such copies overwrite in "
 			"heap objects built with allocscc\n",
-		[ALASKA_TYPED_LEAK_COPY_LOCALITY] = "alaska: typed free: copies into objects moved to a "
-			"locality page (localize_structure, the hotness feed) leak the handles they overwrite: "
-			"the typed free cannot find such an object from an address in it. Fix: do not localize "
-			"objects that hold handles under the typed free\n",
 		[ALASKA_TYPED_LEAK_COLLECT_UNTYPED] = "alaska: typed free: the cycle collector follows no "
 			"handle out of an object without a type, so cycles through such objects are never "
 			"collected (they leak). " UNTYPED_FIX "\n",

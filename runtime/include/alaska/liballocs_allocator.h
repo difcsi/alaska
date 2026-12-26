@@ -69,7 +69,6 @@ void alaska_typed_past_type(void) __attribute__((weak));
 enum {
   ALASKA_TYPED_LEAK_COPY_UNTYPED,   /* a copy over an object without a type */
   ALASKA_TYPED_LEAK_COPY_UNOWNED,   /* a copy over memory not in alaska's heap: a global, ... */
-  ALASKA_TYPED_LEAK_COPY_LOCALITY,  /* a copy into an object in a locality page */
   ALASKA_TYPED_LEAK_COLLECT_UNTYPED, /* the cycle collector at an object without a type */
   ALASKA_TYPED_LEAKS
 };
