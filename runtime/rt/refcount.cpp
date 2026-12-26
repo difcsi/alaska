@@ -377,8 +377,10 @@ void alaska_typed_dec_handles_in_range(void *dst, size_t bytes) {
   // Its trailer from the size in hand: no second lookup.
   const alaska_type_layout *l = alaska_typed_layout_of_sized(words, backing);
   if (l == nullptr) return copy_leaks(ALASKA_TYPED_LEAK_COPY_UNTYPED, from, to);
-  alaska::for_each_pointer_word(*l, size, (first - (uintptr_t)words) / 8, (last - (uintptr_t)words) / 8,
-                                [&](size_t i) { alaska_dec_refcount_slot(words[i], &words[i]); });
+  size_t lo = (first - (uintptr_t)words) / 8, hi = (last - (uintptr_t)words) / 8;
+  alaska::warn_past_type(*l, size, lo, hi,
+                         [&](size_t i) { return words[i] != nullptr && word_is_live_handle(words[i]); });
+  alaska::for_each_pointer_word(*l, size, lo, hi, [&](size_t i) { alaska_dec_refcount_slot(words[i], &words[i]); });
 }
 #endif
 

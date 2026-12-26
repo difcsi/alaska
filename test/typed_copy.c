@@ -14,18 +14,22 @@
 //                 handle's bits and p child c: c drops by 1, the handle and element K + 1's child
 //                 unchanged, the copied p rises by 1 (that the decrement costs the words copied,
 //                 not the 16 MB object, is TypedLayout.WalkRange's: no timing here);
+//   past_type:    over a struct s past the one an offsetof (struct off, data) + 48 bytes object
+//                 is typed as, a long there holding a live handle where a second struct off would
+//                 have its p: that handle unchanged, the copied p rises;
 //   global:       over a global struct s whose p held child c: c unchanged, the copied p rises;
 //   locality:     over a typed struct s localize_structure moved into a locality page, whose p
 //                 held child c: c unchanged (the typed free cannot find such an object from an
 //                 address in it), the copied p rises.
-// One PASS/FAIL line per check, naming it; exits non-zero on any FAIL. The untyped, global and
-// locality copies leak the handle they overwrite, each warned of once (typed-copy.cmake). If
+// One PASS/FAIL line per check, naming it; exits non-zero on any FAIL. The untyped, past_type,
+// global and locality copies leak the handle they overwrite, each warned of once (typed-copy.cmake). If
 // localize_structure does not move the object within 5 s, the locality check skips.
 // Without anchorage there are no locality pages: that check is left out.
 //
 // The same file builds the helper library (-DUNTYPED_LIB, the alaska driver alone).
 #include <alaska.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,6 +52,12 @@ int main(void) {
 struct s {
   long x;
   void *p;
+};
+
+struct off {
+  long x;
+  void *p;
+  char data[16];
 };
 
 extern void *tc_untyped_alloc(size_t n);
@@ -168,6 +178,23 @@ __attribute__((noinline)) static void huge_array(void) {
   report("huge_array", ok, why);
 }
 
+__attribute__((noinline)) static void set_long(volatile long *o, long x) { *o = x; }
+
+__attribute__((noinline)) static void past_type(void) {
+  struct off *d = halloc(offsetof(struct off, data) + 48);
+  struct s *src = hcalloc(1, sizeof(struct s));
+  int b = kid(), q = kid();
+  d->p = NULL;
+  set_long((long *)(d + 1), 0);
+  set_long((long *)(d + 1) + 1, (long)keep[b]);
+  set_s(src, 0, keep[q]);
+  counts();
+  copy((struct s *)(d + 1), src);
+  int ok = changed(b, 0);
+  if (ok) ok = changed(q, 1);
+  report("past_type", ok, why);
+}
+
 static struct s global_s;
 
 __attribute__((noinline)) static void global(void) {
@@ -248,6 +275,7 @@ int main(void) {
   untyped();
   array_elems();
   huge_array();
+  past_type();
   global();
 #if ALASKA_ENABLE_ANCHORAGE
   locality();
