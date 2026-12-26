@@ -17,6 +17,10 @@
 #include "alaska/Heap.hpp"
 #include "alaska/HeapPage.hpp"
 #include <alaska/utils.h>
+#if ALASKA_REFCOUNT_FREE_TYPED
+#include <alaska/liballocs_allocator.h>
+#include <alaska/typed_layout.h>
+#endif
 #include <stdlib.h>  // getenv/atoi/qsort for the deferred-RC knob and drain
 
 // Drop a freed handle from the GC's zero-refcount nullcount set (defined in
@@ -646,6 +650,30 @@ namespace alaska {
     // is needed. (drain_deferred replays alaska_dec_refcount over these.)
     if (defer_record_enabled()) {
       void **words = (void **)m->get_pointer();
+#if ALASKA_REFCOUNT_FREE_TYPED
+      // The typed free, as alaska_hfree_dec_children: only the words the object's type marks,
+      // over the size asked for; an untyped object's none.
+      if (words != nullptr) {
+        const alaska_type_layout *l = &alaska_typed_layout_of ? alaska_typed_layout_of(words) : nullptr;
+        if (l == nullptr) {
+          if (&alaska_typed_free_untyped) alaska_typed_free_untyped();
+        } else {
+          if (&alaska_typed_free_typed) alaska_typed_free_typed();
+          // A handle's object is in a page, never huge (those bypass the queue above).
+          auto *page = this->runtime.heap.pt.get_unaligned(words);
+          ALASKA_ASSERT(page != nullptr, "a queued handle's object is in a heap page");
+          size_t bytes = page->requested_size_of(words);
+          auto held = [&](size_t i) {
+            return words[i] != nullptr &&
+                   this->runtime.handle_table.is_live_handle(alaska::Mapping::from_handle_safe(words[i]));
+          };
+          alaska::for_each_pointer_word(*l, bytes, [&](size_t i) {
+            if (held(i)) deferred_child_decs.push(words[i]);
+          });
+          alaska::warn_past_type(*l, bytes, 0, bytes / 8, held);
+        }
+      }
+#else
       if (words != nullptr) {
         size_t n = size / sizeof(void *);
         for (size_t i = 0; i < n; i++) {
@@ -655,10 +683,19 @@ namespace alaska {
           if (this->runtime.handle_table.is_live_handle(cm)) deferred_child_decs.push(w);
         }
       }
+#endif
       // `words` is `handle`'s raw backing. This runs under this->lock (a barrier blocks acquiring
       // it), so it is barrier-safe today; keep `handle` pinned as defense-in-depth all the same.
       ALASKA_KEEP_HANDLE_ALIVE(handle);
     }
+
+#if ALASKA_REFCOUNT_FREE_TYPED
+    // Else the drain scans it, where a type not known yet cannot be asked for: now, then.
+    if (!defer_record_enabled() && &alaska_typed_layout_of) {
+      alaska_typed_layout_of(m->get_pointer());
+      ALASKA_KEEP_HANDLE_ALIVE(handle);
+    }
+#endif
 
     deferred_frees.push(handle);
     deferred_bytes += size;

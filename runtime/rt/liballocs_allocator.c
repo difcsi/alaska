@@ -581,6 +581,13 @@ void alaska_typed_free_untyped(void)
 	if (live) (void)!write(STDERR_FILENO, untyped, sizeof untyped - 1);
 	else (void)!write(STDERR_FILENO, not_live, sizeof not_live - 1);
 }
+
+void alaska_typed_past_type(void)
+{
+	WARN_ONCE("alaska: typed free: objects allocated with more bytes than their type (sizeof (T) + n, "
+		"offsetof (T, m) + n) leak the handles stored in the rest, whose type is unknown. Fix: "
+		"declare the rest as a flexible array at the end of the type\n");
+}
 #endif
 
 /* Called by liballocs, maybe with the world stopped (stackscan's queries): then it takes no

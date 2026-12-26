@@ -49,6 +49,8 @@ const struct alaska_type_layout *alaska_typed_layout_of(void *backing_base) __at
 // warns, once. No lock, no allocation.
 void alaska_typed_free_typed(void) __attribute__((weak));
 void alaska_typed_free_untyped(void) __attribute__((weak));
+// Warns, once, that an object holds handles past its type (typed_layout.h's warn_past_type).
+void alaska_typed_past_type(void) __attribute__((weak));
 
 #ifdef __cplusplus
 }
