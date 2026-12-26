@@ -89,6 +89,8 @@ inline TbaaKind tbaaKind(const llvm::Instruction *I) {
     return s ? s->getString() : "";
   };
   if (!t || !parent(t) || !parent(parent(t))) return TbaaKind::Unknown;  // the root, or char.
+  // The new format also tags a copy of a whole struct, by the struct: a node with fields.
+  if (!isa<MDString>(t->getOperand(0)) && t->getNumOperands() > 3) return TbaaKind::Unknown;
   for (const MDNode *n = t; n; n = parent(n))
     if (name(n) == "any pointer") return TbaaKind::Pointer;
   return TbaaKind::Scalar;
