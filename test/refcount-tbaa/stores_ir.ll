@@ -63,6 +63,18 @@ define void @plain_atomic_long(ptr %d, i64 %v) {
   ret void
 }
 
+; The new tag format (-new-struct-path-tbaa) names the struct a whole copy is of: its fields
+; may be pointers.
+define void @full_new_struct(ptr %d, i64 %v) {
+  store i64 %v, ptr %d, align 8, !tbaa !34
+  ret void
+}
+
+define void @plain_new_long(ptr %d, i64 %v) {
+  store i64 %v, ptr %d, align 8, !tbaa !36
+  ret void
+}
+
 !0 = !{!"Simple C/C++ TBAA"}
 !1 = !{!"omnipotent char", !0, i64 0}
 !2 = !{!"long", !1, i64 0}
@@ -76,3 +88,9 @@ define void @plain_atomic_long(ptr %d, i64 %v) {
 !15 = !{!14, !3, i64 0}
 !16 = !{!"pair", !2, i64 0, !2, i64 8}
 !17 = !{!16, !2, i64 8}
+!31 = !{!0, i64 1, !"omnipotent char"}
+!32 = !{!31, i64 8, !"any pointer"}
+!33 = !{!31, i64 8, !"box", !32, i64 0, i64 8}
+!34 = !{!33, !33, i64 0, i64 8}
+!35 = !{!31, i64 8, !"long"}
+!36 = !{!35, !35, i64 0, i64 8}
