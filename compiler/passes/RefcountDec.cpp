@@ -300,8 +300,7 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
       IRBuilder<> builder(inst);
       SmallVector<Value *, 8> words;
       alaska::handleWords(builder, alaska::maskedStoreOld(builder, m), words);
-      Value *slot = alaska::maskedStoreSlot(m);
-      for (auto *w : words) builder.CreateCall(decRefcountFunc, {w, slot});
+      for (auto *w : words) builder.CreateCall(decRefcountFunc, {w, m.ptr});
     }
 
     for (auto [storeInst, pointer] : toInstrument) {
