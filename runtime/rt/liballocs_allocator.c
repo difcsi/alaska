@@ -285,6 +285,14 @@ struct site_entry
 };
 static struct site_entry site_cache[SITE_CACHE_SIZE];
 
+/* What allocscc gives a site whose type it cannot tell, a malloc(len): __uninterpreted_byte[].
+ * Not a char's: those have an encoding. */
+static _Bool is_uninterpreted(const struct uniqtype *t)
+{
+	if (t && UNIQTYPE_IS_ARRAY_TYPE(t)) t = t->related[0].un.t.ptr;
+	return t && UNIQTYPE_KIND(t) == BASE && t->un.base.enc == 0;
+}
+
 #if ALASKA_REFCOUNT_FREE_TYPED
 /* The typed free's layout of each typed site, by liballocs' site id, which an object's trailer
  * holds (15 bits signed: 0 to 16383). An entry is claimed by moving its type from NULL to the
@@ -321,6 +329,8 @@ static _Bool is_sum(const struct uniqtype *t)
 /* From a site cache miss, outside the barrier: the build may allocate. */
 static void site_layout_build(const struct uniqtype *t, allocsite_id_t id)
 {
+	/* As no type, which the free warns of. */
+	if (is_uninterpreted(t)) return;
 	if (id >= SITE_TABLE_SIZE)
 	{
 		WARN_ONCE("alaska: typed free: allocation site without a usable id (liballocs numbered "
@@ -559,9 +569,10 @@ void alaska_typed_free_untyped(void)
 {
 	static int said;
 	static const char untyped[] = "alaska: typed free: objects freed without a type leak what they "
-		"point to. Fix: build them with allocscc; if they were, liballocs found no metadata for their "
-		"sites (check META_BASE), or an earlier 'alaska: typed free:' line names the cause, or a "
-		"thread freed one while its site's first allocation was still laying out the type\n";
+		"point to. Fix: build them with allocscc, their sizes written with a sizeof (it cannot tell the "
+		"type of a malloc(len)); if they were, liballocs found no metadata for their sites (check "
+		"META_BASE), or an earlier 'alaska: typed free:' line names the cause, or a thread "
+		"freed one while its site's first allocation was still laying out the type\n";
 	static const char not_live[] = "alaska: typed free: liballocs is not loaded, so no object has "
 		"a type and every free leaks what the object points to. Fix: run under the liballocs "
 		"preload, LD_PRELOAD=<liballocs>/lib/liballocs_preload.so\n";

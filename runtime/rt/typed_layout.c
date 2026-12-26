@@ -16,8 +16,8 @@
  * unknown kind or a SUBPROGRAM (code, not data), a cycle or nesting past MAX_DEPTH, a
  * work budget spent, an element over MAX_BYTES or of no bytes, an unbounded array
  * anywhere but as that tail, an unbounded composite without one, a member at an
- * absolute address (a frame's). Untyped leaks the object's children; a wrong map frees
- * a live one.
+ * absolute address (a frame's), __uninterpreted_byte (allocscc could not tell). Untyped
+ * leaks the object's children; a wrong map frees a live one.
  *
  * Nor is a guess of allocscc's taken for a type. T is an array only as T[]: it gives
  * offsetof (T, m) + n plain T. And a size that adds sizeofs is a struct of them as they
@@ -204,6 +204,7 @@ static int build_layout(const struct uniqtype *t, const struct uniqtype *more,
 		out->is_array = 1;
 	}
 	if (!t || unbounded_array(t)) return untyped(out);
+	if (UNIQTYPE_KIND(t) == BASE && t->un.base.enc == 0) return untyped(out);
 
 	/* A flexible trailing array: the member at the greatest offset, unbounded or of no
 	 * elements (GNU T tail[0]); a struct's, not a union's, whose arms all start at 0. */

@@ -6,12 +6,13 @@
 //
 // In a typed-free build (ALASKA_REFCOUNT_FREE_TYPED) libalaska also has each typed object's
 // layout, from its trailer: a node's and a huge array of nodes' (no handle) is the node's, a
-// byte buffer's marks nothing, the others have none (one whose type is too big to lay out is
+// char array's marks nothing, the others have none (one whose type is too big to lay out is
 // warned of). Each object is then counted as the free
 // will (alaska_typed_free_typed/_untyped), which warns once of the untyped. allocscc's guesses are
-// not taken for types: a size that adds the sizeofs of two types has none, unless the first ends in
-// an array of the second; and offsetof (T, m) + n is one T, not an array of them. A library's
-// unload takes nothing from the other sites. Run with
+// not taken for types: a size with no sizeof (__uninterpreted_byte) has none, nor one that adds the
+// sizeofs of two types, unless the first ends in an array of the second; and offsetof (T, m) + n is
+// one T, not an array of them. A realloc'd object has the realloc's type, or none. A
+// library's unload takes nothing from the other sites. Run with
 // `no-preload` (liballocs not loaded): no object has a type, nor a layout.
 //
 // The same file builds the helper library (-DUNTYPED_LIB, the alaska driver alone).
@@ -148,8 +149,8 @@ __attribute__((noinline)) static void sites(int argc) {
     failed = 1;
   }
   check_layout("typed site", obj, sizeof(struct node), 0x1);
-  check_layout("unrecorded site after a typed one", ind, 0, 0);
-  check_layout("byte buffer site", buf, 1, 0);
+  check_layout("site of a call through a pointer after a typed one", ind, 0, 0);
+  check_layout("byte buffer site", buf, 0, 0);
   check_layout("huge typed site", big, sizeof(struct node), 0x1);
   free(big);
   free(buf);
@@ -159,23 +160,40 @@ __attribute__((noinline)) static void sites(int argc) {
 
 __attribute__((noinline)) static void guesses(int argc) {
   size_t n = 2 + (size_t)argc;
+  void *chars = malloc(n * sizeof(char));
   struct off *off = malloc(offsetof(struct off, data) + 48);
   struct flex *flex = malloc(sizeof(struct flex) + n * 8);
   struct hack *hack = malloc(sizeof(struct hack) + n * sizeof(struct node *));
   off->n = flex->n = hack->n = 0;  // so the types are in the program's metadata
   void *longs_first = malloc(n * sizeof(long) + n * sizeof(struct node *));
   void *nodes_first = malloc(n * sizeof(struct node *) + n * sizeof(long));
+  void *grown = malloc(n * sizeof(struct node));
+  void *grown_huge = malloc(n * sizeof(struct node));
+  grown = realloc(grown, n * 32);
+  grown_huge = realloc(grown_huge, n << 20);
+  void *retyped = malloc(n * sizeof(struct node));
+  retyped = realloc(retyped, n * sizeof(long));
+  check_layout("char site", chars, 1, 0);
   check("offsetof site", off, "off");
   check_shape("offsetof site", off, sizeof(struct off), 0x1, 0, 0);
   check_shape("site of a flexible array", flex, sizeof(struct flex), 0x2, 0, 8);
   check_shape("site of a trailing array, sizes added", hack, offsetof(struct hack, tail), 0x2, 0, 8);
   check_layout("site of longs and pointers", longs_first, 0, 0);
   check_layout("site of pointers and longs", nodes_first, 0, 0);
+  check("realloc from a site of no type", grown, "__uninterpreted_byte");
+  check_layout("realloc from a site of no type", grown, 0, 0);
+  check("huge realloc from a site of no type", grown_huge, "__uninterpreted_byte");
+  check_layout("huge realloc from a site of no type", grown_huge, 0, 0);
+  check_layout("realloc from a site of another type", retyped, sizeof(long), 0);
+  free(retyped);
+  free(grown_huge);
+  free(grown);
   free(nodes_first);
   free(longs_first);
   free(hack);
   free(flex);
   free(off);
+  free(chars);
 }
 
 // A type the typed free cannot lay out, an element over 16 MiB: untyped, and warned of.
