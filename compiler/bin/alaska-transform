@@ -81,6 +81,8 @@ if args.heap_hints is not None:
   args.stack_promote = True
 if os.environ.get('ALASKA_HEAP_HINTS') or os.environ.get('ALASKA_STACK_PROMOTE'):
   args.stack_promote = True
+if args.stack_promote:
+  os.environ['ALASKA_STACK_PROMOTE'] = '1'  # keep-raw asks: a stack address may become a handle.
 if args.promote_free is not None:
   os.environ['ALASKA_STACK_PROMOTE_FREE'] = '1' if args.promote_free else '0'
 if args.no_keep_raw:

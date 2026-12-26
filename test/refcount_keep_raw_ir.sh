@@ -3,7 +3,7 @@
 #
 # Keep-raw on refcount builds: in <source.ll>, each keep_* function's malloc stays on
 # libc and its store takes no refcount barrier; each halloc_* function's becomes a
-# halloc.
+# halloc, and in each halloc2_* function a stack object does too.
 set -uo pipefail
 
 PFX="$1"
@@ -37,8 +37,9 @@ for F in $(grep -o '^define void @[a-z_0-9]*' "$SRC" | sed 's/.*@//'); do
   case "$F" in
     keep_*) WANT="1 0 0" ;;
     halloc_*) WANT="0 1 $R" ;;
+    halloc2_*) WANT="0 2 $R" ;;
     *)
-      echo "[refcount-keep-raw-ir] FAIL: $F is not named keep_* or halloc_*"
+      echo "[refcount-keep-raw-ir] FAIL: $F is not named keep_*, halloc_* or halloc2_*"
       BAD=1
       continue
       ;;

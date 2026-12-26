@@ -443,8 +443,13 @@ inline bool wordsFailHandlePrefilter(llvm::Value *v, const llvm::DataLayout &DL)
 
 // Can the store `st` put a live handle into memory? It takes a barrier (storeBarrier,
 // increment-only too) and not every word of its value provably fails the prefilter.
+// Keep-raw asks before stack promotion makes some stack addresses handles: under it, all
+// may be.
 inline bool storeMayPutHandle(llvm::StoreInst *st) {
   llvm::Value *v = st->getValueOperand();
+  if (v->getType()->isPointerTy() && getenv("ALASKA_STACK_PROMOTE") &&
+      llvm::isa<llvm::AllocaInst>(underlyingThroughTranslate(v)))
+    return true;
   return storeBarrier(st, v->getType()) != StoreBarrier::None &&
          !wordsFailHandlePrefilter(v, st->getModule()->getDataLayout());
 }
