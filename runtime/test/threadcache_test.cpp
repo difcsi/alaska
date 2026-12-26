@@ -62,6 +62,31 @@ TEST_F(ThreadCacheTest, HallocUnique) {
   ASSERT_NE(h1, h2);
 }
 
+// A zeroed object is zero to the end of its slot, not just of the request: dec-on-free and the
+// cycle collector read up to get_size(), and would take a stale handle there for a reference.
+// Of the two freed slots, refcount builds hand one back from the reuse cache; the other comes
+// from the page's free list.
+TEST_F(ThreadCacheTest, HallocZeroesTheWholeSlot) {
+  for (size_t size : {8, 24}) {
+    void *h[2], *p[2];
+    for (int i = 0; i < 2; i++) {
+      h[i] = t1->halloc(size);
+      p[i] = alaska::Mapping::translate(h[i]);
+      memset(p[i], 0xAB, t1->get_size(h[i]));
+    }
+    for (void *x : h) t1->hfree(x);
+
+    for (int i = 0; i < 2; i++) {
+      h[i] = t1->halloc(size, /*zero=*/true);
+      auto *q = (unsigned char *)alaska::Mapping::translate(h[i]);
+      ASSERT_TRUE(q == p[0] || q == p[1]);  // a dirty slot
+      for (size_t b = 0; b < t1->get_size(h[i]); b++)
+        EXPECT_EQ(q[b], 0) << "halloc(" << size << ") #" << i << ", byte " << b;
+    }
+    for (void *x : h) t1->hfree(x);
+  }
+}
+
 
 TEST_F(ThreadCacheTest, HallocFreeHallocLocal) {
   size_t size = 16;

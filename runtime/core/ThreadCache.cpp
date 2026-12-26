@@ -248,7 +248,8 @@ namespace alaska {
           m->set_pointer(ptr);
           // size_of() must reflect THIS request
           pg->update_size_slack(ptr, slot, alaska::AlignedSize(slot) - slot);
-          if (zero) memset(ptr, 0, size);    // MANDATORY: the cached backing is stale
+          // MANDATORY: the cached backing is stale (to the end of the slot, see below)
+          if (zero) memset(ptr, 0, AlignedSize(slot));
           return m->to_handle();
         }
         // Stale entry (page swapped out): free it normally, then fall through to a fresh alloc.
@@ -275,7 +276,9 @@ namespace alaska {
       return nullptr;
     }
     if (zero) {
-      memset(ptr, 0, size);
+      // Up to size_of(), not just the request: dec-on-free and the cycle collector read all of
+      // it, and the slot is recycled. liballocs writes its insert, at the end, after this.
+      memset(ptr, 0, AlignedSize(size + ALASKA_LIBALLOCS_INSERT_RESERVE));
     }
 
     m->set_pointer(ptr);
