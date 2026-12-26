@@ -175,10 +175,8 @@ static bool regionMayReceiveHandle(const SmallPtrSetImpl<Value *> &producers) {
           case Intrinsic::lifetime_start:
           case Intrinsic::lifetime_end:
           case Intrinsic::masked_store:  // of no handle
-          case Intrinsic::masked_scatter:
           case Intrinsic::masked_compressstore:
           case Intrinsic::vp_store:
-          case Intrinsic::vp_scatter:
             continue;
           default:
             return true;
