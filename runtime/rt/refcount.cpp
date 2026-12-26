@@ -290,14 +290,14 @@ void alaska_dec_children_from(void *ptr, size_t from) {
   if (l == nullptr) {
     if (&alaska_typed_free_untyped) alaska_typed_free_untyped();
   } else {
-    if (&alaska_typed_free_typed) alaska_typed_free_typed();
+    if (from == 0 && &alaska_typed_free_typed) alaska_typed_free_typed();
     // A huge object's size is the size asked for already.
     size_t bytes = (m != nullptr) ? alaska_object_requested_size(words) : size;
     auto held = [&](size_t i) { return words[i] != nullptr && word_is_live_handle(words[i]); };
     // Before the decrements, which could free one.
-    alaska::warn_past_type(*l, bytes, 0, bytes / 8, held);
+    alaska::warn_past_type(*l, bytes, from, bytes / 8, held);
     alaska::for_each_pointer_word(*l, bytes, [&](size_t i) {
-      if (held(i)) alaska_dec_refcount(words[i]);
+      if (i >= from && held(i)) alaska_dec_refcount(words[i]);
     });
   }
 #else

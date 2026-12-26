@@ -12,6 +12,8 @@
 //                      first element alone is walked, the tail's handle is not decremented;
 //   huge:              5000 of struct s, a huge object (no handle): every child drops;
 //   realloc_grow:      2 of struct s grown by hrealloc to 6000 (huge): every child drops;
+//   realloc_shrink:    4 of struct s, each x holding a handle, shrunk by hrealloc to 2: only the p
+//                      children of the 2 cut off drop;
 //   compacted:         a struct s compaction moved: its child drops;
 //   offsetof_once:     offsetof (struct off, data) + 48 bytes, twice struct off's size: the one
 //                      struct off is walked, a long past it holding a handle is not decremented;
@@ -73,7 +75,7 @@ extern void *tf_untyped_alloc(size_t n);
 
 #define HUGE 5000
 #define GROWN 6000
-#define KEEP (2 + 3 + 2 + HUGE + GROWN + 2 + 2 + 3 + 4 + 3 + 1 + 4)
+#define KEEP (2 + 3 + 2 + HUGE + GROWN + 2 + 2 + 3 + 4 + 3 + 1 + 4 + 8)
 #define FILLERS 256
 
 static int failed;
@@ -183,6 +185,20 @@ __attribute__((noinline)) static void realloc_grow(void) {
   counts(k, GROWN);
   alaska_hfree_now(r);
   report("realloc_grow", dropped(k, GROWN, 1), why);
+}
+
+__attribute__((noinline)) static void realloc_shrink(void) {
+  struct s *r = hcalloc(4, sizeof(struct s));
+  int k = kids;
+  for (int i = 0; i < 8; i++) kid();
+  for (int i = 0; i < 4; i++) set_s(&r[i], (long)keep[k + 4 + i], keep[k + i]);
+  counts(k, 8);
+  r = hrealloc(r, 2 * sizeof(struct s));
+  int ok = dropped(k, 2, 0);
+  if (ok) ok = dropped(k + 2, 2, 1);
+  if (ok) ok = dropped(k + 4, 4, 0);
+  report("realloc_shrink", ok, why);
+  alaska_hfree_now(r);
 }
 
 // As liballocs_queries.c: compaction moves an object down over freed slots below it. `moved`
@@ -314,6 +330,7 @@ int main(void) {
   char_tail();
   huge();
   realloc_grow();
+  realloc_shrink();
   compacted();
   offsetof_once();
   flexible();
