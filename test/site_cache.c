@@ -3,7 +3,8 @@
 // library's constructor allocates before the dlopen wrapper tells liballocs of the library: its
 // object must have its site's type all the same, and so must the site's later ones. A library
 // loaded where another was unloaded has its allocation site at the same address: its objects must
-// have its own type, not the other's. One PASS/FAIL line per form; exits non-zero on any FAIL.
+// have its own type, not the other's, and an object of the other's nobody asked about before must
+// have none, not the new one's. One PASS/FAIL line per form; exits non-zero on any FAIL.
 //
 // The same file builds the libraries (-DSC_NODE=<struct name>), alike but for the type's name.
 #include <alaska.h>
@@ -89,16 +90,18 @@ int main(int argc, char **argv) {
 
   // ld.so puts the second where the first was, unless something else took the place.
   for (int i = 0; i < TRIES; i++) {
+    void *late = make();  // not asked about while its library is loaded
     unload(lib, first);
     lib = load(second, &make2, &ctor_node);
     if (make2 == make) {
       check("a library loaded where another was: its constructor's object", ctor_node(), "sc_second");
       check("a library loaded where another was: its site after dlopen", make(), "sc_second");
+      check("the other's object, first asked about now", late, "(none)");
       return failed;
     }
     unload(lib, second);
     lib = load(first, &make, &ctor_node);
-    make();
+    check("the first library's site, loaded again", make(), "sc_first");
   }
   printf("[site-cache] FAIL: the second library never landed where the first was\n");
   return 1;
