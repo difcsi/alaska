@@ -623,7 +623,8 @@ void alaska_typed_leak(int what)
 void alaska_typed_past_type(void)
 {
 	WARN_ONCE("alaska: typed free: objects allocated with more bytes than their type (sizeof (T) + n, "
-		"offsetof (T, m) + n) leak the handles stored in the rest, whose type is unknown. Fix: "
+		"offsetof (T, m) + n) leak the handles stored in the rest, and cycles through them, as its "
+		"type is unknown. Fix: "
 		"declare the rest as a flexible array at the end of the type\n");
 }
 #endif

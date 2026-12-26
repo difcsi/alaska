@@ -178,6 +178,9 @@ namespace alaska {
       auto *child = alaska::Mapping::from_handle_safe(words[i]);
       if (is_collectable(child)) out.push(child);
     });
+    // A cycle through the words past its type leaks as well.
+    alaska::warn_past_type(*l, bytes, 0, bytes / 8,
+                           [&](size_t i) { return is_collectable(alaska::Mapping::from_handle_safe(words[i])); });
 #else
     size_t n = size / sizeof(void *);
     for (size_t i = 0; i < n; i++) {
