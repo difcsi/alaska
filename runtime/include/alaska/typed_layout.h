@@ -38,34 +38,49 @@ int alaska_type_layout_build(const struct uniqtype *t, int is_sum, struct alaska
 }
 
 namespace alaska {
-  // f(word index) for each marked word of an object of object_bytes, by its layout:
-  // an array's element repeated when object_bytes is a whole multiple of it, else the
-  // first element only; with a flexible tail, the fixed part, then the tail element
-  // repeated to the end. Never a word past object_bytes, nor one not 8-aligned. No
-  // allocation, no lock.
+  // f(word index) for each marked word in [lo, hi) of an object of object_bytes, by its
+  // layout: an array's element repeated when object_bytes is a whole multiple of it, else the
+  // first element only; with a flexible tail, the fixed part, then the tail element repeated to
+  // the end. Never a word past object_bytes, nor one not 8-aligned. Visits only the elements and
+  // map words the range covers, so it costs the range, not the object. No allocation, no lock.
   template <typename F>
-  void for_each_pointer_word(const alaska_type_layout &l, size_t object_bytes, F f) {
-    // The marked words of one element of `bytes` (map) at byte `at`.
+  void for_each_pointer_word(const alaska_type_layout &l, size_t object_bytes, size_t lo, size_t hi, F f) {
+    if (hi > object_bytes / 8) hi = object_bytes / 8;
+    if (lo >= hi) return;
+    size_t from = lo * 8, to = hi * 8;
+    // The marked words of one element of `bytes` (map) at byte `at`, in [from, to): map bits
+    // [b0, b1), those whose byte at + bit * 8 is in range.
     auto each = [&](const uint64_t *map, size_t bytes, size_t at) {
-      for (size_t i = 0; i * 64 * 8 < bytes; i++)
-        for (uint64_t m = map[i]; m; m &= m - 1) {
+      size_t b0 = from > at ? (from - at + 7) / 8 : 0, b1 = (to - at + 7) / 8;
+      if (b1 > (bytes + 7) / 8) b1 = (bytes + 7) / 8;
+      for (size_t i = b0 / 64; i * 64 < b1; i++) {
+        uint64_t m = map[i];
+        if (i * 64 < b0) m &= ~0ULL << (b0 - i * 64);
+        if (b1 - i * 64 < 64) m &= (1ULL << (b1 - i * 64)) - 1;
+        for (; m; m &= m - 1) {
           size_t off = at + (i * 64 + __builtin_ctzll(m)) * 8;
-          if (off + 8 > object_bytes) return;
           if (!(off & 7)) f(off / 8);
         }
+      }
     };
     size_t eb = l.elem_bytes;
     if (eb == 0) return;
     if (l.tail_elem_bytes == 0) {
       size_t n = l.is_array && object_bytes % eb == 0 ? object_bytes / eb : 1;
       if (!l.elem_has_pointers) return;
-      for (size_t r = 0; r < n; r++) each(l.elem_map, eb, r * eb);
+      for (size_t r = from / eb; r < n && r * eb < to; r++) each(l.elem_map, eb, r * eb);
       return;
     }
-    if (l.elem_has_pointers) each(l.elem_map, eb, 0);
+    if (from < eb && l.elem_has_pointers) each(l.elem_map, eb, 0);
     size_t tb = l.tail_elem_bytes;
     if (!l.tail_has_pointers) return;
-    for (size_t at = eb; at < object_bytes; at += tb) each(l.tail_map, tb, at);
+    for (size_t at = from > eb ? eb + (from - eb) / tb * tb : eb; at < to; at += tb) each(l.tail_map, tb, at);
+  }
+
+  // The same over the whole object.
+  template <typename F>
+  void for_each_pointer_word(const alaska_type_layout &l, size_t object_bytes, F f) {
+    for_each_pointer_word(l, object_bytes, 0, object_bytes / 8, f);
   }
 
   // The walk leaves the words after a T that is neither an array nor ends in a flexible one, those

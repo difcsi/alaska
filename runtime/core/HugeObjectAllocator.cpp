@@ -92,6 +92,9 @@ namespace alaska {
 
       // Add the allocated memory to the list
       list_add(&header->list, &this->allocations);
+      if ((uintptr_t)memory < m_lo) __atomic_store_n(&m_lo, (uintptr_t)memory, __ATOMIC_RELEASE);
+      if ((uintptr_t)memory + mapping_size > m_hi)
+        __atomic_store_n(&m_hi, (uintptr_t)memory + mapping_size, __ATOMIC_RELEASE);
     }
 #if ALASKA_ENABLE_LIBALLOCS
     // Outside the no-stop region: liballocs' lock may be held by a thread the
@@ -185,6 +188,9 @@ namespace alaska {
 
   void* HugeObjectAllocator::object_base(void* interior) {
     if (strat != HugeAllocationStrategy::CUSTOM_MMAP_BACKED) return nullptr;
+    if ((uintptr_t)interior < __atomic_load_n(&m_lo, __ATOMIC_ACQUIRE) ||
+        (uintptr_t)interior >= __atomic_load_n(&m_hi, __ATOMIC_ACQUIRE))
+      return nullptr;
     alaska::NoStopRegion ns;
     ck::scoped_lock l(m_lock);
     HugeHeader* header = find_header_containing(interior);

@@ -174,6 +174,11 @@ void alaska_liballocs_init(void)
 	live = 1;
 }
 
+int alaska_liballocs_live(void)
+{
+	return live;
+}
+
 /* A mapping of ours as a bigalloc of alaska's, which alaska's allocator also
  * suballocates, under the mmap allocator's bigalloc for it: liballocs indexes our
  * mappings like anyone's, and may have merged this one with its neighbours, so that
@@ -589,7 +594,12 @@ int alaska_typed_look_up_pending(void)
 const struct alaska_type_layout *alaska_typed_layout_of(void *backing_base)
 {
 	if (!live || !backing_base) return NULL;
-	struct insert *t = trailer_of_sized(backing_base, alaska_object_size_of_base(backing_base)), ins;
+	return alaska_typed_layout_of_sized(backing_base, alaska_object_size_of_base(backing_base));
+}
+
+const struct alaska_type_layout *alaska_typed_layout_of_sized(void *backing_base, unsigned long size)
+{
+	struct insert *t = trailer_of_sized(backing_base, size), ins;
 	if (!t || !look_up(t, &ins)) return NULL;
 	if (!ins.with_type.uniqtype_shifted) return NULL;
 	/* -1: unknown; the field holds no id past the table. */
@@ -643,10 +653,6 @@ void alaska_typed_leak(int what)
 			"alaska's heap (globals, other allocators' memory) leak the handles they overwrite: the "
 			"typed free has no type for that memory. Fix: keep the handles such copies overwrite in "
 			"heap objects built with allocscc\n",
-		[ALASKA_TYPED_LEAK_COPY_LOCALITY] = "alaska: typed free: copies into objects moved to a "
-			"locality page (localize_structure, the hotness feed) leak the handles they overwrite: "
-			"the typed free cannot find such an object from an address in it. Fix: do not localize "
-			"objects that hold handles under the typed free\n",
 		[ALASKA_TYPED_LEAK_COLLECT_UNTYPED] = "alaska: typed free: the cycle collector follows no "
 			"handle out of an object without a type, so cycles through such objects are never "
 			"collected (they leak). " UNTYPED_FIX "\n",
