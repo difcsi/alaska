@@ -1,5 +1,6 @@
 #include <alaska/Passes.h>
 #include <alaska/Utils.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Analysis/VectorUtils.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InstIterator.h>
@@ -20,6 +21,22 @@ static Value *laneOf(IRBuilder<> &b, Value *v, unsigned k) {
                        gep->isInBounds());
   }
   return b.CreateExtractElement(v, k);
+}
+
+// Can the access stay a gather or scatter? All its lanes are in one global or stack array, so
+// there is nothing to translate, and it stores nothing that can be a handle: the refcount
+// barriers look at each such store. Stack promotion may still make a stack array a handle.
+static bool staysWhole(Value *ptrs, Type *stored) {
+  if (stored && !stored->isFloatingPointTy() &&
+      !(stored->isIntegerTy() && stored->getIntegerBitWidth() < 64))
+    return false;
+  while (ptrs && ptrs->getType()->isVectorTy()) {
+    auto *gep = dyn_cast<GEPOperator>(ptrs);
+    ptrs = gep ? gep->getPointerOperand() : getSplatValue(ptrs);
+  }
+  if (!ptrs) return false;
+  auto *base = getUnderlyingObject(ptrs);
+  return isa<GlobalVariable>(base) || (isa<AllocaInst>(base) && !getenv("ALASKA_STACK_PROMOTE"));
 }
 
 // Expand a gather or scatter into a load or store per lane, in lane order.
@@ -83,11 +100,14 @@ PreservedAnalyses AlaskaExpandGathersPass::run(Module &M, ModuleAnalysisManager 
       if (auto *ii = dyn_cast<IntrinsicInst>(&I)) switch (ii->getIntrinsicID()) {
           case Intrinsic::masked_gather:
           case Intrinsic::vp_gather:
-            if (isa<FixedVectorType>(ii->getType())) work.push_back(ii);
+            if (isa<FixedVectorType>(ii->getType()) && !staysWhole(ii->getArgOperand(0), nullptr))
+              work.push_back(ii);
             break;
           case Intrinsic::masked_scatter:
           case Intrinsic::vp_scatter:
-            if (isa<FixedVectorType>(ii->getArgOperand(0)->getType())) work.push_back(ii);
+            if (auto *vt = dyn_cast<FixedVectorType>(ii->getArgOperand(0)->getType());
+                vt && !staysWhole(ii->getArgOperand(1), vt->getElementType()))
+              work.push_back(ii);
             break;
           default:
             break;

@@ -77,7 +77,8 @@ class AlaskaNormalizePass : public llvm::PassInfoMixin<AlaskaNormalizePass> {
 /**
  * AlaskaExpandGathersPass - Expand gathers and scatters (accesses through a vector of
  * pointers) into a load or store per lane. Translation only follows scalar pointers: it
- * would leave the raw handles in the vector, and the access would fault on them.
+ * would leave the raw handles in the vector, and the access would fault on them. Those on one
+ * global or stack array stay, but for stores of what may be a handle.
  */
 class AlaskaExpandGathersPass : public llvm::PassInfoMixin<AlaskaExpandGathersPass> {
  public:
