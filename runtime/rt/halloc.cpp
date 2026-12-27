@@ -140,6 +140,10 @@ void *hrealloc(void *handle, size_t new_size) {
     return NULL;
   }
 
+#if ALASKA_ENABLE_LIBALLOCS
+  if ((m == NULL || alaska::should_be_huge_object(new_size)) && alaska_liballocs_stays(handle))
+    return alaska_liballocs_copy(handle, new_size);
+#endif
   handle = get_tc()->hrealloc(handle, new_size);
   if (handle == NULL) {
     errno = ENOMEM;

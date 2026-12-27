@@ -378,6 +378,14 @@ int alaska_liballocs_held(void *backing_base)
 	return trailer(backing_base)->common.lifetime_policies != MANUAL_DEALLOCATION_FLAG;
 }
 
+void alaska_liballocs_copy_type(void *new_base, void *old_base)
+{
+	if (!has_trailer(new_base) || !has_trailer(old_base)) return;
+	struct insert ins = *trailer(old_base);
+	ins.common.lifetime_policies = MANUAL_DEALLOCATION_FLAG;
+	*trailer(new_base) = ins;
+}
+
 /* Called by liballocs when an object's last policy was detached: we let go of it before. */
 static void free_unheld(struct allocated_chunk *start)
 {
