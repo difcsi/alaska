@@ -380,11 +380,12 @@ static unsigned long in_trailer(unsigned char policies)
 int alaska_liballocs_let_go(void *backing_base, int referenced)
 {
 	if (!has_trailer(backing_base)) return 1;
-	unsigned long manual = in_trailer(MANUAL_DEALLOCATION_FLAG), ours = in_trailer(our_policy);
+	if (referenced) return 0;
+	unsigned long ours = in_trailer(our_policy);
 	unsigned long old = __atomic_fetch_and((unsigned long *) trailer(backing_base),
-		~(referenced ? manual : manual | ours), __ATOMIC_ACQ_REL);
+		~ours, __ATOMIC_ACQ_REL);
 	/* Without our bit it was let go of before, and its last holder frees it. */
-	return !referenced && (old & in_trailer(0xf) & ~manual) == ours;
+	return (old & in_trailer(0xf)) == ours;
 }
 
 int alaska_liballocs_held(void *backing_base)

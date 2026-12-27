@@ -29,9 +29,9 @@ void alaska_liballocs_unregister_huge(void *base) __attribute__((weak));
 void alaska_liballocs_type_object(void *backing_base, int is_realloc) __attribute__((weak));
 // Whether objects have lifetime policies: liballocs is loaded, and was built with them.
 int alaska_liballocs_lifetimes(void) __attribute__((weak));
-// The program frees the object: drops liballocs' manual lifetime policy and, unless a
-// count still references it (it is then the collector's), alaska's own. Whether nobody
-// holds it any more, and the caller must free it.
+// The program frees the object: drops alaska's own lifetime policy, unless a count still
+// references it (it is then the collector's). Whether nobody holds it any more, and the
+// caller must free it.
 int alaska_liballocs_let_go(void *backing_base, int referenced) __attribute__((weak));
 // Whether a lifetime policy other than alaska's holds the object, or alaska let go of it
 // already: the collector must leave it. Reads its trailer, so also with the world stopped.

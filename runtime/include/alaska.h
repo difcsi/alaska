@@ -23,9 +23,9 @@ extern void *hrealloc(void *handle, size_t sz);
 // Free a given handle. Is a no-op if ptr=null.
 //
 // NOTE: with liballocs loaded, and ALASKA_ENABLE_LIBALLOCS, objects have lifetime
-// policies (Bertholon & Kell): this lets go of the object for the program (and detaches
-// liballocs' manual policy), and it is freed now only if no other policy holds it and no
-// count references it; else once the last policy is detached, or by the native GC.
+// policies (Bertholon & Kell): this lets go of the object for the program, and it is
+// freed now only if no other policy holds it and no count references it; else once the
+// last policy is detached, or by the native GC.
 extern void hfree(void *ptr);
 
 // Unconditionally free a handle's backing now, whoever holds it. This is the genuine

@@ -121,12 +121,13 @@ static void client_first(const char *form, size_t size) {
   report(form, ok && freed());
 }
 
-// hfree is what detaches the manual policy.
+// The manual policy, attached by a client, is a hold like any other: hfree leaves it alone.
 static void manual(const char *form, size_t size) {
   make(size);
   attach(MANUAL);
-  int ok = kept();
   program_free();
+  int ok = kept();
+  detach(MANUAL);
   report(form, ok && freed());
 }
 
