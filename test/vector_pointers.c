@@ -1,7 +1,3 @@
-// Gathers and scatters on objects behind handles (vector_pointers.ll): each lane's address is
-// translated. They used to fault on the handles, which translation did not follow into a
-// vector of pointers.
-
 #include <alaska.h>
 #include <stdio.h>
 #include <stdlib.h>

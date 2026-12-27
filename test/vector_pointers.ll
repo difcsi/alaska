@@ -1,5 +1,3 @@
-; The accesses of vector_pointers.c: gathers and scatters, as the loop vectoriser makes them
-; of indexed loops on hosts with fast ones (AVX2 on Intel, AVX-512), on any host.
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
 
@@ -22,7 +20,7 @@ define void @gather_masked(ptr %out, ptr %a, ptr %idx) noinline {
   ret void
 }
 
-; out[k] = nodes[k]->second: the pointers are loaded.
+; out[k] = nodes[k]->second
 define void @gather_loaded(ptr %out, ptr %nodes) noinline {
   %n = load <4 x ptr>, ptr %nodes, align 8
   %p = getelementptr inbounds { i64, i64 }, <4 x ptr> %n, i64 0, i32 1
@@ -31,7 +29,7 @@ define void @gather_loaded(ptr %out, ptr %nodes) noinline {
   ret void
 }
 
-; for k < n: out[k] = a[idx[k]]; the others are poison, and read as 0.
+; for k < n: out[k] = a[idx[k]]
 define void @gather_vp(ptr %out, ptr %a, ptr %idx, i32 %n) noinline {
   %i = load <4 x i64>, ptr %idx, align 8
   %p = getelementptr inbounds i64, ptr %a, <4 x i64> %i
@@ -44,7 +42,7 @@ define void @gather_vp(ptr %out, ptr %a, ptr %idx, i32 %n) noinline {
   ret void
 }
 
-; a[idx[k]] = in[k] where in[k] != 0; of equal indices the last wins.
+; a[idx[k]] = in[k] where in[k] != 0
 define void @scatter(ptr %a, ptr %idx, ptr %in) noinline {
   %i = load <4 x i64>, ptr %idx, align 8
   %v = load <4 x i64>, ptr %in, align 8
@@ -68,8 +66,6 @@ define void @scatter_vp(ptr %a, ptr %idx, ptr %in, i32 %n) noinline {
 @ints = global [8 x i32] zeroinitializer, align 16
 @ptrs = global [4 x ptr] zeroinitializer, align 16
 
-; The accesses below are to global and stack arrays, which no handle names. Those that store no
-; handle stay whole (vector_pointers.sh).
 
 ; out[k] = longs[idx[k]]
 define void @gather_global(ptr %out, ptr %idx) noinline {
@@ -80,7 +76,7 @@ define void @gather_global(ptr %out, ptr %idx) noinline {
   ret void
 }
 
-; for k < n: out[k] = (longs + 2)[idx[k] - 2], through a constant expression; the others read as 0.
+; for k < n: out[k] = (longs + 2)[idx[k] - 2]
 define void @gather_global_expr(ptr %out, ptr %idx, i32 %n) noinline {
   %i = load <4 x i64>, ptr %idx, align 8
   %j = sub <4 x i64> %i, <i64 2, i64 2, i64 2, i64 2>
@@ -94,7 +90,7 @@ define void @gather_global_expr(ptr %out, ptr %idx, i32 %n) noinline {
   ret void
 }
 
-; long a[8]; fill(a); out[k] = a[idx[k]]. Under --stack-promote `a` is behind a handle.
+; long a[8]; fill(a); out[k] = a[idx[k]]
 define void @gather_stack(ptr %out, ptr %idx) noinline {
   %a = alloca [8 x i64], align 16
   call void @fill(ptr %a)
@@ -105,7 +101,7 @@ define void @gather_stack(ptr %out, ptr %idx) noinline {
   ret void
 }
 
-; void *a[4] = nodes; out[k] = a[k ^ 3]->second: the first gather stays whole, not the second.
+; void *a[4] = nodes; out[k] = a[k ^ 3]->second
 define void @gather_stack_handles(ptr %out, ptr %nodes) noinline {
   %a = alloca [4 x ptr], align 16
   %n = load <4 x ptr>, ptr %nodes, align 8
@@ -156,7 +152,7 @@ define void @scatter_global_int(ptr %idx, ptr %in, i32 %n) noinline {
   ret void
 }
 
-; longs[idx[k]] = in[k]: a long can hold a handle, the refcount barriers look at every store.
+; longs[idx[k]] = in[k]
 define void @scatter_global_long(ptr %idx, ptr %in) noinline {
   %i = load <4 x i64>, ptr %idx, align 8
   %v = load <4 x i64>, ptr %in, align 8

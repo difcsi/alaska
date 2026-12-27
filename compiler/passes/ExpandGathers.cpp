@@ -9,8 +9,6 @@
 
 using namespace llvm;
 
-// Lane `k` of the vector `v`. A lane of an address computed from one base (`gep p, <N x
-// i64>`) is computed again from that base, so the later passes see what it points into.
 static Value *laneOf(IRBuilder<> &b, Value *v, unsigned k) {
   if (auto *e = findScalarElement(v, k)) return e;
   if (auto *gep = dyn_cast<GEPOperator>(v)) {
@@ -23,9 +21,7 @@ static Value *laneOf(IRBuilder<> &b, Value *v, unsigned k) {
   return b.CreateExtractElement(v, k);
 }
 
-// Can the access stay a gather or scatter? All its lanes are in one global or stack array, so
-// there is nothing to translate, and it stores nothing that can be a handle: the refcount
-// barriers look at each such store. Stack promotion may still make a stack array a handle.
+// On one global or stack array, and storing nothing that can be a handle.
 static bool staysWhole(Value *ptrs, Type *stored) {
   if (stored && !stored->isFloatingPointTy() &&
       !(stored->isIntegerTy() && stored->getIntegerBitWidth() < 64))
@@ -39,7 +35,6 @@ static bool staysWhole(Value *ptrs, Type *stored) {
   return isa<GlobalVariable>(base) || (isa<AllocaInst>(base) && !getenv("ALASKA_STACK_PROMOTE"));
 }
 
-// Expand a gather or scatter into a load or store per lane, in lane order.
 static void expand(IntrinsicInst *I) {
   Intrinsic::ID id = I->getIntrinsicID();
   bool vp = id == Intrinsic::vp_gather || id == Intrinsic::vp_scatter;

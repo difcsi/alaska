@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 # vector_pointers.sh <alaska-prefix> <vector_pointers.bc> <workdir>
-#
-# Which gathers and scatters of vector_pointers.ll alaska-transform leaves whole: those on a
-# global or stack array that store no handle, but under --stack-promote none on a stack array.
+# Which gathers and scatters of vector_pointers.ll alaska-transform leaves whole.
 set -uo pipefail
 
 PFX="$1"
