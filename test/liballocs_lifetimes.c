@@ -165,6 +165,46 @@ static void counted(void) {
   unref();
   report("counted", ok && freed());
 }
+
+// Two cycles of two objects, each holding the other's handle.
+static uintptr_t cycles[4];  // raw ^ MASK
+
+__attribute__((noinline)) static void make_cycle(int i, int policy) {
+  void **a = hcalloc(1, SMALL), **b = hcalloc(1, SMALL);
+  a[0] = b;
+  b[0] = a;
+  if (policy) __liballocs_attach_lifetime_policy(policy, alaska_translate(a));
+  alaska_inc_refcount(a); alaska_dec_refcount(a);
+  alaska_inc_refcount(b); alaska_dec_refcount(b);
+  cycles[i] = (uintptr_t)alaska_translate(a) ^ MASK;
+  cycles[i + 1] = (uintptr_t)alaska_translate(b) ^ MASK;
+  handle = (uintptr_t)a ^ MASK;
+}
+static int cycle_gone(int i) {
+  return alaska_object_base((void *)(cycles[i] ^ MASK)) == NULL &&
+         alaska_object_base((void *)(cycles[i + 1] ^ MASK)) == NULL;
+}
+static int cycle_there(int i) {
+  return alaska_object_base((void *)(cycles[i] ^ MASK)) != NULL &&
+         alaska_object_base((void *)(cycles[i + 1] ^ MASK)) != NULL;
+}
+static int cycle_freed(int i) {
+  scrub();
+  for (unsigned long t0 = now_ms(); now_ms() - t0 < FREED_MS; usleep(20 * 1000))
+    if (alaska_collect_cycles(), cycle_gone(i)) return 1;
+  return 0;
+}
+
+// A client holds a member of one: the collector frees the other, and the held one once it lets go.
+static void cycle_held(void) {
+  make_cycle(2, 0);
+  make_cycle(0, client);
+  int ok = cycle_freed(2);
+  for (unsigned long t0 = now_ms(); now_ms() - t0 < KEPT_MS; usleep(20 * 1000))
+    if (alaska_collect_cycles(), !cycle_there(0)) ok = 0;
+  detach(client);
+  report("cycle, held", ok && cycle_freed(0));
+}
 #endif
 
 int main(void) {
@@ -192,6 +232,7 @@ int main(void) {
   collected();
   collected_held("collected, held", client);
   counted();
+  cycle_held();
 #endif
   return failed;
 }

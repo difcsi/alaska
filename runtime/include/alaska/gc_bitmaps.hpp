@@ -28,7 +28,7 @@ namespace alaska::gc {
   void present_clear(void);
   // Mark a handle present. Async-signal-safe (atomic OR, no allocation).
   void present_mark(alaska::Mapping *m);
-  // Test whether a handle was marked present this cycle. Barrier callback.
+  // Test whether a handle was marked present this cycle, or liballocs holds it. Barrier callback.
   bool present_test(alaska::Mapping *m);
 
   // --- Nullcount side bitmap ---------------------------------------------------
