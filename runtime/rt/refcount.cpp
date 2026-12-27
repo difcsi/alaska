@@ -377,7 +377,7 @@ unsigned long alaska_cycles_collected(void) {
 
 
 #if ALASKA_ENABLE_CYCLE_COLLECTION
-// A lifetime policy of liballocs' other than alaska's holds the object: the GC must NOT
+// A lifetime policy of liballocs' other than the owner's holds the object: the GC must NOT
 // reclaim it (see alaska/liballocs_allocator.h).
 static inline bool held_by_policy(alaska::Mapping *m) {
 #if ALASKA_ENABLE_LIBALLOCS
