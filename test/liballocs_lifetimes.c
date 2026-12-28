@@ -30,6 +30,7 @@ extern int __liballocs_register_gc_policy(gc_callback addref, gc_callback delref
 extern void __liballocs_attach_lifetime_policy(int policy, const void *obj) __attribute__((weak));
 extern void __liballocs_detach_lifetime_policy(int policy, const void *obj) __attribute__((weak));
 extern void *alaska_object_base(void *backing);
+extern unsigned long alaska_object_size(void *backing);
 
 static int failed, client, clients[3];
 static void no_ref(const void *target, const void **from) {}
@@ -137,6 +138,31 @@ static void held_moved(const char *form, size_t size, size_t resized) {
   ok = ok && kept() && filled();
   detach_raw(client);
   report(form, ok && freed());
+}
+
+// A huge object of a size not a multiple of 8, or resized to one: its trailer, the last 8 bytes
+// of what alaska tells liballocs it has, is 8-byte aligned, as the atomics on it need, and it
+// still has all it asked for.
+static void huge_odd(const char *form, size_t size, size_t resized) {
+  make(size);
+  if (resized) resize(resized);
+  void *b = (void *)(raw ^ MASK);
+  int ok = ((uintptr_t)b + alaska_object_size(b)) % 8 == 0 &&
+           alaska_usable_size((void *)(handle ^ MASK)) >= (resized ? resized : size);
+  attach(client);
+  program_free();
+  ok = ok && kept();
+  detach(client);
+  report(form, ok && freed());
+}
+
+// ... and hrealloc to, from or between odd sizes copies its trailer where the new object's is:
+// else the owner's hold is lost, and the program's free never frees it.
+static void unheld_resized(const char *form, size_t size, size_t resized) {
+  make(size);
+  resize(resized);
+  program_free();
+  report(form, freed());
 }
 
 // A client lets go first: the program still has it.
@@ -285,6 +311,12 @@ int main(void) {
   held("held, resized", SMALL, 4 * SMALL);
   held_moved("held, resized to huge", SMALL, HUGE);
   held_moved("held huge, resized to small", HUGE, SMALL);
+  huge_odd("held huge, odd size", HUGE + 1, 0);
+  huge_odd("held, resized to huge, odd size", SMALL, HUGE + 3);
+  huge_odd("held huge, resized to odd size", HUGE, HUGE + 5);
+  unheld_resized("unheld, resized to huge, odd size", SMALL, HUGE + 3);
+  unheld_resized("unheld huge, odd size, resized to odd size", HUGE + 1, HUGE + 5);
+  unheld_resized("unheld huge, odd size, resized to small", HUGE + 1, SMALL);
   client_first("client first", SMALL);
   client_first("client first, huge", HUGE);
   held_by_three("held by three", 0, 1, 2);

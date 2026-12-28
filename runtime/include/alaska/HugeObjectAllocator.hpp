@@ -42,6 +42,9 @@ namespace alaska {
 
     // Whether a huge object has the liballocs reserve past its bytes (not when malloc-backed).
     bool has_reserve(void) const { return strat == HugeAllocationStrategy::CUSTOM_MMAP_BACKED; }
+    // Where the reserve of a huge object of `size` bytes starts: 8-byte aligned, as the
+    // atomics on liballocs' insert need.
+    static size_t reserve_offset(size_t size) { return (size + 7) & ~(size_t)7; }
 
     // Check if the allocator owns a pointer
     // NOTE: this walk the `allocations` list!

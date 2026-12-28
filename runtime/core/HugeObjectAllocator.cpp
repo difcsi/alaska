@@ -56,7 +56,7 @@ namespace alaska {
 
 
   bool HugeObjectAllocator::fits(size_t size) {
-    return size <= SIZE_MAX - (ALASKA_LIBALLOCS_INSERT_RESERVE + sizeof(HugeHeader) + 4095);
+    return size <= SIZE_MAX - (ALASKA_LIBALLOCS_INSERT_RESERVE + sizeof(HugeHeader) + 4095 + 7);
   }
 
   void* HugeObjectAllocator::allocate(size_t size) {
@@ -69,9 +69,10 @@ namespace alaska {
     // Reserve room past the user's bytes for liballocs' trailing insert (0 unless
     // the build injected a reserve). allocation_size stays the caller's exact
     // request -- only the mapping grows -- so size_of()/realloc semantics are
-    // unchanged; backing_size_of() adds the reserve back for the insert math.
+    // unchanged; backing_size_of() adds the reserve back, at reserve_offset(), for the
+    // insert math.
     size_t mapping_size =
-        ((size + ALASKA_LIBALLOCS_INSERT_RESERVE + sizeof(HugeHeader)) + 4095) & ~4095;
+        ((reserve_offset(size) + ALASKA_LIBALLOCS_INSERT_RESERVE + sizeof(HugeHeader)) + 4095) & ~4095;
     if (mapping_size < 4096) {
       mapping_size = 4096;
     }
@@ -197,7 +198,7 @@ namespace alaska {
     ck::scoped_lock l(m_lock);
     HugeHeader* header = find_header_containing(interior);
     if (header == nullptr) return 0;
-    return header->allocation_size + ALASKA_LIBALLOCS_INSERT_RESERVE;
+    return reserve_offset(header->allocation_size) + ALASKA_LIBALLOCS_INSERT_RESERVE;
   }
 
   size_t HugeObjectAllocator::requested_size_of(void* interior) {
