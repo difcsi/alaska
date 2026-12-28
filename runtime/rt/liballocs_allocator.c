@@ -350,6 +350,19 @@ static _Bool has_trailer(void *base)
 	return base && alaska_object_size(base) >= sizeof (struct insert);
 }
 
+/* `now` but for its policies, which stay as they are: another thread may attach or detach one. */
+static void store_keeping_policies(struct insert *ins, struct insert now)
+{
+	unsigned long *word = (unsigned long *) ins, old = __atomic_load_n(word, __ATOMIC_RELAXED), new;
+	do
+	{
+		struct insert was;
+		__builtin_memcpy(&was, &old, sizeof was);
+		now.common.lifetime_policies = was.common.lifetime_policies;
+		__builtin_memcpy(&new, &now, sizeof new);
+	} while (!__atomic_compare_exchange_n(word, &old, new, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+}
+
 /* The type in a trailer, looked up now if it has not been. The object may move or be let go of
  * meanwhile: the exchange only ever replaces a site by what that site allocates. */
 static struct uniqtype *type_of(struct insert *ins)
@@ -380,12 +393,13 @@ void alaska_liballocs_type_object(void *backing_base, int is_realloc)
 	if (!live || !has_trailer(backing_base)) return;
 	struct insert *ins = trailer(backing_base);
 	/* A new object's slot may be recycled: its former occupant's policies are gone. */
-	*ins = (struct insert) { .initial = {
+	struct insert now = { .initial = {
 		.alloc_site = (uintptr_t) __current_allocsite,
 		.unused = __atomic_load_n(&unloads, __ATOMIC_RELAXED),
-		.lifetime_policies = is_realloc ? ins->common.lifetime_policies
-			: lifetimes ? MANUAL_DEALLOCATION_FLAG : 0
+		.lifetime_policies = lifetimes ? MANUAL_DEALLOCATION_FLAG : 0
 	} };
+	if (is_realloc) store_keeping_policies(ins, now);
+	else *ins = now;
 	if (__builtin_expect(eager(), 0)) (void) type_of(ins);
 }
 
