@@ -53,12 +53,15 @@ int main(void) {
 // blocked on the second barrier (a futex), i.e. alive but off-CPU, forcing the
 // collector to stop them via signal to complete its world-stop.
 static pthread_barrier_t produced;
+// Until main has counted the garbage, the workers' stacks keep all of it from the collector.
+static pthread_barrier_t counted;
 static pthread_barrier_t verified;
 
 // Allocate HANDLES_PER_THREAD handles and drop each one's single reference, in a
 // noinline frame that returns nothing: the handle values live only here, so after
 // it returns they are on no live stack slot or callee-saved register.
 __attribute__((noinline)) static void produce_garbage(void) {
+  void *volatile held[HANDLES_PER_THREAD];
   for (int i = 0; i < HANDLES_PER_THREAD; i++) {
     void *obj = halloc(OBJ_SIZE);
     if (obj == NULL) {
@@ -69,7 +72,10 @@ __attribute__((noinline)) static void produce_garbage(void) {
     // (refcount 0, re-enters it as collectable garbage).
     alaska_inc_refcount(obj);
     alaska_dec_refcount(obj);
+    held[i] = obj;
   }
+  pthread_barrier_wait(&produced);
+  pthread_barrier_wait(&counted);
 }
 
 // Overwrite this thread's stack region used by produce_garbage with non-handle
@@ -84,9 +90,8 @@ static void *worker(void *arg) {
   (void)arg;
   produce_garbage();
   scrub_stack();
-  // Announce "my garbage is published" and then park, staying alive (and thus a
-  // mandatory participant in every collection barrier) until main has verified.
-  pthread_barrier_wait(&produced);
+  // Park, staying alive (and thus a mandatory participant in every collection
+  // barrier) until main has verified.
   pthread_barrier_wait(&verified);
   return NULL;
 }
@@ -99,6 +104,7 @@ int main(void) {
       NUM_THREADS, HANDLES_PER_THREAD, baseline);
 
   pthread_barrier_init(&produced, NULL, NUM_THREADS + 1);
+  pthread_barrier_init(&counted, NULL, NUM_THREADS + 1);
   pthread_barrier_init(&verified, NULL, NUM_THREADS + 1);
 
   pthread_t threads[NUM_THREADS];
@@ -110,22 +116,23 @@ int main(void) {
   }
 
   // Wait until all workers have produced and dropped their references. They are
-  // now blocked on `verified`, alive, holding no live reference to their garbage.
+  // now blocked on `counted`, alive, holding no live reference to their garbage.
   pthread_barrier_wait(&produced);
 
   int after = alaska_nullcount_map_size();
   printf("[refcount_collect_mt] all threads produced; nullcount = %d\n", after);
 
   // Sanity: the garbage must actually have entered the collectable set, or the
-  // drain below would pass vacuously. The collector may already have reclaimed
-  // some across threads, so require only a clear majority.
-  if (after < baseline + TOTAL_HANDLES / 2) {
+  // drain below would pass vacuously. The workers' stacks still hold all of it.
+  if (after < TOTAL_HANDLES) {
     fprintf(stderr,
-        "[refcount_collect_mt] FAIL: expected ~%d dead handles across threads, "
-        "only saw %d.\n",
-        TOTAL_HANDLES, after - baseline);
+        "[refcount_collect_mt] FAIL: expected at least %d dead handles across threads "
+        "(baseline %d), only saw %d.\n",
+        TOTAL_HANDLES, baseline, after);
     return 1;
   }
+
+  pthread_barrier_wait(&counted);
 
   // Wait for the background collector to drain the map back to baseline. Every
   // collection here must stop main + all %d parked workers. We never force a
@@ -156,6 +163,7 @@ int main(void) {
   for (int i = 0; i < NUM_THREADS; i++) pthread_join(threads[i], NULL);
 
   pthread_barrier_destroy(&produced);
+  pthread_barrier_destroy(&counted);
   pthread_barrier_destroy(&verified);
   return rc;
 }
