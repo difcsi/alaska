@@ -339,6 +339,31 @@ static liballocs_err_t get_info(void *obj, struct big_allocation *maybe_bigalloc
 	return NULL;
 }
 
+/* Called by liballocs, maybe with the world stopped: calls nothing of liballocs', and takes only
+ * the huge allocator's lock, which no stopped thread holds, as get_info does. The object keeps its
+ * site; who holds it may change meanwhile, and keeps that. */
+static liballocs_err_t set_type(struct big_allocation *maybe_the_allocation, void *obj,
+	struct uniqtype *new_t)
+{
+	void *base = alaska_object_base(obj);
+	if (!has_trailer(base)) return &__liballocs_err_unindexed_heap_object;
+	unsigned long *word = (unsigned long *) trailer(base), old = __atomic_load_n(word, __ATOMIC_RELAXED);
+	while (1)
+	{
+		struct insert was;
+		__builtin_memcpy(&was, &old, sizeof was);
+		struct insert now = { .with_type = {
+			.always_1 = 1,
+			.alloc_site_id = was.with_type.always_1 ? was.with_type.alloc_site_id : (allocsite_id_t) -1,
+			.uniqtype_shifted = UNIQTYPE_SHIFT_FOR_INSERT(new_t),
+			.lifetime_policies = was.common.lifetime_policies
+		} };
+		unsigned long new;
+		__builtin_memcpy(&new, &now, sizeof new);
+		if (__atomic_compare_exchange_n(word, &old, new, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return NULL;
+	}
+}
+
 /* liballocs finds an object's trailer through this, alaska through alaska_object_size:
  * they must agree. */
 static unsigned long get_size(void *obj)
@@ -407,6 +432,7 @@ __attribute__((visibility("default"))) struct allocator __alaska_heap_allocator 
 	.is_cacheable = 0,
 	.has_lifetime_insert = 1,
 	.get_info = get_info,
+	.set_type = set_type,
 	.get_size = get_size,
 	.free = free_unheld
 };

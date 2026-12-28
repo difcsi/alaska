@@ -3,10 +3,12 @@
 // (test/liballocs_queries.sh). liballocs is asked about alaska objects: each must be alaska's,
 // with its base, the exact size asked for and the type of its allocation site, also once
 // compaction moved it and after hrealloc, for 70000 live objects, for a huge object and for one
-// allocated in a constructor of a DT_NEEDED library. A freed huge object's mapping must be gone
-// from liballocs, an object from a site allocscc never saw has no type, and allocations racing
-// forced collections must never make the barrier call liballocs (libalaska aborts if it would).
-// One PASS/FAIL line per form; exits non-zero on any FAIL.
+// allocated in a constructor of a DT_NEEDED library. A type set through liballocs must be the
+// object's from then on, with its lifetime policies as they were, for an untyped, a typed and a
+// huge object, also while another thread attaches and detaches a policy. A freed huge object's
+// mapping must be gone from liballocs, an object from a site allocscc never saw has no type, and
+// allocations racing forced collections must never make the barrier call liballocs (libalaska
+// aborts if it would). One PASS/FAIL line per form; exits non-zero on any FAIL.
 //
 // The same file builds the two helper libraries: -DLQ_UNTYPED one compiled without allocscc,
 // whose sites liballocs does not know, and -DLQ_CTOR one compiled with it that allocates from a
@@ -56,6 +58,12 @@ extern struct liballocs_err *__liballocs_get_alloc_info(const void *obj, struct 
     const void **out_alloc_start, unsigned long *out_alloc_size_bytes, struct uniqtype **out_alloc_uniqtype,
     const void **out_alloc_site);
 extern const char *__liballocs_uniqtype_name(const struct uniqtype *u);
+extern void __liballocs_set_alloc_type(void *obj, const struct uniqtype *type) __attribute__((weak));
+typedef void (*gc_callback)(const void *target, const void **from);
+extern int __liballocs_register_gc_policy(gc_callback addref, gc_callback delref) __attribute__((weak));
+extern void __liballocs_attach_lifetime_policy(int policy, const void *obj) __attribute__((weak));
+extern void __liballocs_detach_lifetime_policy(int policy, const void *obj) __attribute__((weak));
+extern unsigned long alaska_object_size(void *backing);
 
 extern void *lq_untyped_alloc(size_t n);
 extern void lq_untyped_realloc(void **slot, size_t n);
@@ -233,6 +241,90 @@ __attribute__((noinline)) static void huge(void) {
   report("huge_reuse", 0, "could not map over a freed huge object's address in 5 tries");
 }
 
+// The lifetime-policy bits of the trailer of `h`'s object.
+static unsigned policies(void *h) {
+  unsigned long w;
+  memcpy(&w, (char *)h + alaska_object_size(alaska_translate(h)) - sizeof w, sizeof w);
+  return w >> 60;
+}
+
+static void no_ref(const void *target, const void **from) {}
+
+// One thread attaches and detaches a policy, and checks the bits after each, while another
+// retypes the object until it is done.
+#define RACE_ROUNDS 100000
+static void *race_h;
+static int race_policy;
+static volatile int race_done;
+static char race_why[256];
+static void *toggle_policy(void *arg) {
+  unsigned base = policies(race_h), bit = 1u << race_policy;
+  for (int i = 0; i < RACE_ROUNDS && !race_why[0]; i++) {
+    __liballocs_attach_lifetime_policy(race_policy, race_h);
+    unsigned p = policies(race_h);
+    if (p != (base | bit))
+      snprintf(race_why, sizeof race_why, "round %d: attached, policies %#x, want %#x", i, p, base | bit);
+    __liballocs_detach_lifetime_policy(race_policy, race_h);
+    p = policies(race_h);
+    if (!race_why[0] && p != base)
+      snprintf(race_why, sizeof race_why, "round %d: detached, policies %#x, want %#x", i, p, base);
+  }
+  race_done = 1;
+  return NULL;
+}
+
+// A client sets an object's type, as a language runtime does for each object it constructs, with
+// a policy of its own attached.
+__attribute__((noinline)) static void set_type(void) {
+  if (!&__liballocs_set_alloc_type) {
+    report("set_type", 0, "no __liballocs_set_alloc_type: not under the liballocs preload?");
+    return;
+  }
+  struct other *proto = halloc(sizeof *proto);
+  struct uniqtype *t = NULL;
+  __liballocs_get_alloc_info(alaska_translate(proto), NULL, NULL, NULL, &t, NULL);
+  int policy = &__liballocs_register_gc_policy ? __liballocs_register_gc_policy(no_ref, no_ref) : -1;
+  struct {
+    const char *form;
+    void *h;
+    unsigned long size;
+  } cases[] = {
+      {"set_type_untyped", lq_untyped_alloc(48), 48},
+      {"set_type_typed", halloc(sizeof(struct node)), sizeof(struct node)},
+      {"set_type_huge", halloc(HUGE_NODES * sizeof(struct node)), HUGE_NODES * sizeof(struct node)},
+  };
+  for (int i = 0; i < 3; i++) {
+    void *h = cases[i].h;
+    if (policy > 0) __liballocs_attach_lifetime_policy(policy, h);
+    unsigned before = policies(h);
+    __liballocs_set_alloc_type(h, t);
+    int ok = t && is(h, cases[i].size, "other");
+    unsigned after = policies(h);
+    if (ok && after != before) {
+      ok = 0;
+      snprintf(why, sizeof why, "lifetime policies %#x, were %#x", after, before);
+    }
+    report(cases[i].form, ok, t ? why : "no type for a struct other");
+    if (policy > 0) __liballocs_detach_lifetime_policy(policy, h);
+  }
+  if (policy <= 0 || !t) {
+    report("set_type_racing", 0, t ? "no lifetime policy could be registered" : "no type for a struct other");
+    return;
+  }
+  struct node *n = halloc(sizeof *n);
+  race_h = n;
+  race_policy = policy;
+  struct uniqtype *node_t = NULL;
+  __liballocs_get_alloc_info(n, NULL, NULL, NULL, &node_t, NULL);
+  pthread_t th;
+  pthread_create(&th, NULL, toggle_policy, NULL);
+  for (int i = 0; !race_done; i++) __liballocs_set_alloc_type(n, (i & 1) ? t : node_t);
+  pthread_join(th, NULL);
+  __liballocs_set_alloc_type(n, t);
+  int ok = !race_why[0] && is(n, sizeof *n, "other");
+  report("set_type_racing", ok, race_why[0] ? race_why : why);
+}
+
 __attribute__((noinline)) static void untyped(void) {
   void *u = lq_untyped_alloc(24);
   report("untyped", is(u, 24, NULL), why);
@@ -290,6 +382,7 @@ int main(void) {
   exact_size();
   huge();
   untyped();
+  set_type();
   barrier_no_liballocs();
   ctor_alloc();
   return failed;
