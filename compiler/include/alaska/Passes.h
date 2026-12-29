@@ -74,6 +74,14 @@ class AlaskaNormalizePass : public llvm::PassInfoMixin<AlaskaNormalizePass> {
   llvm::PreservedAnalyses run(llvm::Module &M, llvm::ModuleAnalysisManager &AM);
 };
 
+// Expands gathers and scatters into a load or store per lane, which translation can follow.
+class AlaskaExpandGathersPass : public llvm::PassInfoMixin<AlaskaExpandGathersPass> {
+ public:
+  llvm::PreservedAnalyses run(llvm::Module &M, llvm::ModuleAnalysisManager &AM);
+  static bool isRequired() { return true; }
+};
+
+
 class AlaskaEscapePass : public llvm::PassInfoMixin<AlaskaEscapePass> {
  public:
   llvm::PreservedAnalyses run(llvm::Module &M, llvm::ModuleAnalysisManager &AM);
