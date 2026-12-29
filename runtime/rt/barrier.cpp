@@ -1037,6 +1037,13 @@ static void clear_pending_signals(void) {
 // Idempotent: ThreadRegistry::join keys by pthread_self() and record_stack_top guards on a set top.
 extern "C" void alaska_barrier_register_self(void) { alaska::thread_tracking::join(); }
 
+// alaska.h. It leaves as a thread our pthread_create made does.
+extern "C" void alaska_join_thread(void) {
+  pthread_once(&alaska_leave_once, alaska_leave_key_init);
+  alaska::thread_tracking::join();
+  pthread_setspecific(alaska_leave_key, (void*)1);
+}
+
 /**
  * This function parses a stackmap emitted from LLVM and pushes all
  * the patch points to
