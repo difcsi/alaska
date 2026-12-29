@@ -151,6 +151,14 @@ void alaska_release(void *ptr) {
 extern "C" uint64_t alaska_barrier_poll();
 extern "C" void alaska_safepoint(void) { alaska_barrier_poll(); }
 
+// Does fn, code outside the calling module, take handles (HandleCallees.cpp)? The escape pass asks
+// before a call through a pointer.
+extern "C" int alaska_is_handle_callee(void *fn);
+extern "C" int alaska_takes_handles(void *fn) {
+  if (likely(__atomic_load_n(&alaska_handle_callees, __ATOMIC_RELAXED) == 0)) return 0;
+  return alaska_is_handle_callee(fn);
+}
+
 // TODO:
 extern "C" void *__alaska_leak(void *ptr) { return alaska_translate(ptr); }
 

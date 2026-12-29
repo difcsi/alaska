@@ -51,6 +51,7 @@ set(CORE_SOURCES
   core/ThreadCache.cpp
 	core/SizeClass.cpp
   core/HugeObjectAllocator.cpp
+  core/HandleCallees.cpp
 
   core/HeapPage.cpp
   core/SizedPage.cpp

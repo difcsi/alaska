@@ -467,6 +467,13 @@ llvm::PreservedAnalyses AlaskaEscapePass::run(llvm::Module &M, llvm::ModuleAnaly
       if (toLock.empty()) continue;
 
       auto releases = releasePoints(call);
+      // An unmanaged callee may be registered to take handles (alaska_add_handle_callee).
+      llvm::Value *registered = nullptr;
+      if (unmanagedCalls.find(call) != unmanagedCalls.end()) {
+        IRBuilder<> b(call);
+        auto takes = M.getOrInsertFunction("alaska.takes_handles", b.getInt32Ty(), b.getPtrTy());
+        registered = b.CreateIsNotNull(b.CreateCall(takes, {call->getCalledOperand()}));
+      }
       for (auto i : toLock) {
         auto arg = call->getArgOperand(i);
 
@@ -487,8 +494,12 @@ llvm::PreservedAnalyses AlaskaEscapePass::run(llvm::Module &M, llvm::ModuleAnaly
         }
         // The translation holds the object during the call even if the callee gets the handle.
         auto *callee = dyn_cast<llvm::Function>(call->getCalledOperand());
-        bool asHandle = callee && takesHandles(*callee) && !call->isByValArgument(i);
-        call->setArgOperand(i, asHandle ? val : translated);
+        llvm::Value *passed = translated;
+        if (!call->isByValArgument(i) && i < call->getFunctionType()->getNumParams()) {
+          if (callee && takesHandles(*callee)) passed = val;
+          if (registered) passed = IRBuilder<>(call).CreateSelect(registered, val, translated);
+        }
+        call->setArgOperand(i, passed);
       }
     }
   }
