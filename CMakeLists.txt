@@ -96,6 +96,28 @@ if(ALASKA_ENABLE_DEFER_RC AND NOT ALASKA_ENABLE_REFCOUNT)
   message(FATAL_ERROR "ALASKA_ENABLE_DEFER_RC requires ALASKA_ENABLE_REFCOUNT")
 endif()
 
+# The rule the refcount store barriers give a store of an integer or integer vector,
+# which can copy a handle too (InstCombine's i64 struct copy); stores of pointers are
+# always counted. pointer: none, only pointers are counted. tbaa, a: the designs in
+# compiler/include/alaska/RefcountStoresTbaa.h, RefcountStoresA.h. Defines
+# ALASKA_REFCOUNT_STORE_DESIGN_<NAME>=1, which alaska-config passes on to programs (tests).
+alaska_option_nodef(ALASKA_REFCOUNT_STORE_DESIGN pointer)
+set_property(CACHE ALASKA_REFCOUNT_STORE_DESIGN PROPERTY STRINGS pointer tbaa a)
+set(_store_header "")
+if(ALASKA_REFCOUNT_STORE_DESIGN STREQUAL "tbaa")
+  set(_store_header RefcountStoresTbaa.h)
+elseif(ALASKA_REFCOUNT_STORE_DESIGN STREQUAL "a")
+  set(_store_header RefcountStoresA.h)
+elseif(NOT ALASKA_REFCOUNT_STORE_DESIGN STREQUAL "pointer")
+  message(FATAL_ERROR "ALASKA_REFCOUNT_STORE_DESIGN must be pointer, tbaa or a")
+endif()
+if(_store_header AND NOT EXISTS "${CMAKE_SOURCE_DIR}/compiler/include/alaska/${_store_header}")
+  message(FATAL_ERROR "ALASKA_REFCOUNT_STORE_DESIGN=${ALASKA_REFCOUNT_STORE_DESIGN}: that design "
+    "is not merged here (no compiler/include/alaska/${_store_header})")
+endif()
+string(TOUPPER "${ALASKA_REFCOUNT_STORE_DESIGN}" _store_design)
+add_compile_definitions(ALASKA_REFCOUNT_STORE_DESIGN_${_store_design}=1)
+
 # ALASKA_SIZE_BITS is the width of the in-handle offset field, which also dictates
 # the handle-table base address (see runtime/include/alaska/Configuration.hpp).
 # A service config (included below) may override it, so establish the default
