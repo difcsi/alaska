@@ -8,7 +8,9 @@
 // huge object, also while another thread attaches and detaches a policy. A freed huge object's
 // mapping must be gone from liballocs, an object from a site allocscc never saw has no type, and
 // allocations racing forced collections must never make the barrier call liballocs (libalaska
-// aborts if it would). One PASS/FAIL line per form; exits non-zero on any FAIL.
+// aborts if it would), and a policy a keeper attaches or detaches while the program hreallocs the
+// object, once hrealloc has pointed the handle at the new data, must stay as the keeper left it.
+// One PASS/FAIL line per form; exits non-zero on any FAIL.
 //
 // The same file builds the two helper libraries: -DLQ_UNTYPED one compiled without allocscc,
 // whose sites liballocs does not know, and -DLQ_CTOR one compiled with it that allocates from a
@@ -373,6 +375,65 @@ __attribute__((noinline)) static void barrier_no_liballocs(void) {
   report("barrier_no_liballocs", site_ok[0] && site_ok[1], site_ok[0] ? site_why[1] : site_why[0]);
 }
 
+// A keeper attaches or detaches a policy as soon as hrealloc has pointed the object's handle at
+// its new data, while hrealloc still runs; hrealloc's write of the trailer must not undo it. The
+// keeper takes no address but the one the handle names, and none of an object hrealloc frees:
+// the program waits for it before each hrealloc.
+#define KEEPER_MS 2000
+static void keeper_ref(const void *target, const void **from) {}
+static struct node *keeper_obj;
+static unsigned long keeper_ready, keeper_returned;  // rounds the keeper is ready for, hreallocs returned
+static int keeper_done, keeper_policy;
+static unsigned long keeper_checked, keeper_lost;
+static int has_policy(void *raw) {
+  unsigned long *w = (unsigned long *)((char *)raw + alaska_object_size(raw) - 8);
+  return (__atomic_load_n(w, __ATOMIC_ACQUIRE) >> (60 + keeper_policy)) & 1;
+}
+static void *keeper(void *arg) {
+  for (unsigned long i = 0, t0 = now_ms(); now_ms() - t0 < KEEPER_MS; i++) {
+    // Every other round the policy is on before, and the keeper detaches it.
+    int detach = i & 1;
+    void *old = alaska_translate(keeper_obj), *raw;
+    if (detach) __liballocs_attach_lifetime_policy(keeper_policy, old);
+    __atomic_store_n(&keeper_ready, i + 1, __ATOMIC_RELEASE);
+    while ((raw = alaska_translate(keeper_obj)) == old && __atomic_load_n(&keeper_returned, __ATOMIC_ACQUIRE) <= i)
+      continue;
+    raw = alaska_translate(keeper_obj);
+    if (detach) __liballocs_detach_lifetime_policy(keeper_policy, raw);
+    else __liballocs_attach_lifetime_policy(keeper_policy, raw);
+    while (__atomic_load_n(&keeper_returned, __ATOMIC_ACQUIRE) <= i) continue;
+    keeper_checked++;
+    if (has_policy(raw) == detach) keeper_lost++;
+    if (!detach) __liballocs_detach_lifetime_policy(keeper_policy, raw);
+  }
+  __atomic_store_n(&keeper_done, 1, __ATOMIC_RELEASE);
+  return NULL;
+}
+__attribute__((noinline)) static void realloc_racing(void) {
+  keeper_policy = &__liballocs_register_gc_policy ? __liballocs_register_gc_policy(keeper_ref, keeper_ref) : -1;
+  if (keeper_policy <= 0) {
+    report("realloc_racing", 0, "no gc policy: not under the liballocs preload?");
+    return;
+  }
+  keeper_obj = halloc(sizeof(struct node));
+  pthread_t t;
+  pthread_create(&t, NULL, keeper, NULL);
+  int same = 1;
+  for (unsigned long i = 0;; i++) {
+    while (__atomic_load_n(&keeper_ready, __ATOMIC_ACQUIRE) <= i && !__atomic_load_n(&keeper_done, __ATOMIC_ACQUIRE))
+      continue;
+    if (__atomic_load_n(&keeper_done, __ATOMIC_ACQUIRE)) break;
+    struct node *n = hrealloc(keeper_obj, (i & 1 ? 1 : 4) * sizeof(struct node));
+    same = same && n == keeper_obj;
+    __atomic_store_n(&keeper_returned, i + 1, __ATOMIC_RELEASE);
+  }
+  pthread_join(t, NULL);
+  char w[128];
+  snprintf(w, sizeof w, "the keeper's policy lost or kept against it %lu times in %lu%s", keeper_lost, keeper_checked,
+      same ? "" : ", and hrealloc changed the handle");
+  report("realloc_racing", same && keeper_checked && !keeper_lost, w);
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   typed();
@@ -385,6 +446,7 @@ int main(void) {
   set_type();
   barrier_no_liballocs();
   ctor_alloc();
+  realloc_racing();
   return failed;
 }
 
