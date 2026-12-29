@@ -9,6 +9,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <alaska/liballocs_allocator.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -65,6 +66,22 @@ namespace alaska {
     size_t tb = l.tail_elem_bytes;
     if (!l.tail_has_pointers) return;
     for (size_t at = eb; at < object_bytes; at += tb) each(l.tail_map, tb, at);
+  }
+
+  // The walk leaves the words after a T that is neither an array nor ends in a flexible one, those
+  // of an offsetof (T, m) + n: nothing says what they are. Warns, once, if held(word index) of one
+  // of them in [lo, hi): a live handle, which leaks if a store counted it.
+  template <typename F>
+  void warn_past_type(const alaska_type_layout &l, size_t object_bytes, size_t lo, size_t hi, F held) {
+    static int said;
+    if (l.elem_bytes == 0 || l.tail_elem_bytes != 0 || __atomic_load_n(&said, __ATOMIC_RELAXED)) return;
+    if (l.is_array && object_bytes % l.elem_bytes == 0) return;
+    if (lo < (l.elem_bytes + 7) / 8) lo = (l.elem_bytes + 7) / 8;
+    if (hi > object_bytes / 8) hi = object_bytes / 8;
+    while (lo < hi && !held(lo)) lo++;
+    if (lo >= hi) return;
+    __atomic_store_n(&said, 1, __ATOMIC_RELAXED);
+    if (&alaska_typed_past_type) alaska_typed_past_type();
   }
 }  // namespace alaska
 #endif
