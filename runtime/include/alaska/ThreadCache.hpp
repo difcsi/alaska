@@ -37,7 +37,8 @@ namespace alaska {
     void *halloc(size_t size, bool zero = false);
     // Null if the new object cannot be had; the old one is then as it was.
     void *hrealloc(void *handle, size_t new_size);
-    void hfree(void *handle);
+    // False, with nothing done, if alaska does not own it: libc's to free, without this->lock.
+    bool hfree(void *handle);
 
 #if ALASKA_ENABLE_REFCOUNT
     // Deferred dec-on-free (the default; opt out with ALASKA_NO_FREE_DEC_DEFER): instead of
@@ -46,7 +47,7 @@ namespace alaska {
     // drains the queue via drain_deferred (world stopped). BOTH methods assume the caller
     // already holds this->lock -- the get_tc() LockedThreadCache on the mutator enqueue path,
     // and lock_all_thread_caches() on the barrier drain path.
-    void defer_free(void *handle);
+    bool defer_free(void *handle);  // false as hfree's
     // `outside_barrier`: the backpressure drain on the freeing thread. Its slots go to the
     // quarantine, not back to the pool: another thread's queue may hold a decrement recorded
     // for one of them, replayed only at the next barrier.
@@ -123,8 +124,8 @@ namespace alaska {
     // applied only at the next barrier: its slot is held back as the backpressure drain's are
     // (quarantine_rotate), and not stashed for reuse, so that decrement cannot land on a new
     // occupant. Caller holds this->lock.
-    void hfree_quarantined(void *handle) {
-      hfree_impl(handle, /*quarantine_slot=*/true, /*allow_reuse=*/false);
+    bool hfree_quarantined(void *handle) {
+      return hfree_impl(handle, /*quarantine_slot=*/true, /*allow_reuse=*/false);
     }
 #endif
     // Work still owed by this cache: deferred frees, recorded decrements, logged
@@ -172,7 +173,7 @@ namespace alaska {
     // deferred-drain path (a stashed entry sits in limbo -- backing off the freelist, mapping
     // not reset -- which the in-barrier compaction that runs right after the drain then
     // mishandles into a double free). The synchronous hfree() leaves it true.
-    void hfree_impl(void *handle, bool quarantine_slot, bool allow_reuse = true);
+    bool hfree_impl(void *handle, bool quarantine_slot, bool allow_reuse = true);
 
     // Allocate a new handle table mapping
     alaska::Mapping *new_mapping(void);
