@@ -52,6 +52,18 @@ define void @plain_pointer_vector(ptr %d, <2 x i64> %v) {
   ret void
 }
 
+; clang stores a pointer atomically as an i64 (__atomic_store_n, std::atomic<T*>).
+define void @plain_atomic_long(ptr %d, i64 %v) {
+  store atomic i64 %v, ptr %d seq_cst, align 8, !tbaa !10
+  ret void
+}
+
+define void @plain_atomic_self_copy(ptr %d) {
+  %v = load atomic i64, ptr %d seq_cst, align 8
+  store atomic i64 %v, ptr %d seq_cst, align 8
+  ret void
+}
+
 ; A word whose known bits fail the handle prefilter takes no increment: bit 63 clear,
 ; or one of bits 29-31 set.
 define void @elide_zext_i32(ptr %d, i32 %x) {
