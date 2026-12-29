@@ -103,6 +103,42 @@ std::vector<llvm::Value *> getAllValues(llvm::Module &M) {
 
 
 
+class SharedLibraryPass : public llvm::PassInfoMixin<SharedLibraryPass> {
+ public:
+  llvm::PreservedAnalyses run(llvm::Module &M, llvm::ModuleAnalysisManager &AM) {
+    auto *zero = llvm::ConstantInt::get(llvm::Type::getInt32Ty(M.getContext()), 0);
+    M.setModuleFlag(llvm::Module::Max, "PIE Level", llvm::ConstantAsMetadata::get(zero));
+
+    // The address is now a call to __tls_get_addr, in which a barrier can stop the
+    // thread: make it before any pointer is translated.
+    for (auto &F : M) {
+      if (F.empty()) continue;
+      std::vector<llvm::IntrinsicInst *> addresses;
+      for (auto &I : llvm::instructions(F)) {
+        auto *call = dyn_cast<llvm::IntrinsicInst>(&I);
+        if (!call || call->getIntrinsicID() != llvm::Intrinsic::threadlocal_address) continue;
+        auto *var = cast<llvm::GlobalValue>(call->getArgOperand(0));
+        if (var->getThreadLocalMode() <= llvm::GlobalValue::LocalDynamicTLSModel) addresses.push_back(call);
+      }
+
+      auto *start = &*F.getEntryBlock().getFirstInsertionPt();
+      std::map<llvm::Value *, llvm::Instruction *> first;
+      for (auto *call : addresses) {
+        auto [it, isFirst] = first.insert({call->getArgOperand(0), call});
+        if (isFirst) {
+          if (call != start) call->moveBefore(start);
+          call->dropLocation();
+        } else {
+          call->replaceAllUsesWith(it->second);
+          call->eraseFromParent();
+        }
+      }
+    }
+    return PreservedAnalyses::none();
+  }
+};
+
+
 class SimpleFunctionPass : public llvm::PassInfoMixin<SimpleFunctionPass> {
  public:
   llvm::PreservedAnalyses run(llvm::Module &M, llvm::ModuleAnalysisManager &AM) {
@@ -208,6 +244,7 @@ extern "C" LLVM_ATTRIBUTE_WEAK ::llvm::PassPluginLibraryInfo llvmGetPassPluginIn
             return true;
           }
           REGISTER("alaska-inline", TranslationInlinePass);
+          REGISTER("alaska-shared", SharedLibraryPass);
 #if ALASKA_ENABLE_REFCOUNT
           REGISTER("alaska-refcount-inc", RefcountIncPass);
           REGISTER("alaska-refcount-dec", RefcountDecPass);
