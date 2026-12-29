@@ -447,6 +447,15 @@ void alaska::insertConservativeTranslations(llvm::Function &F) {
         insertReleaseBefore(I.getNextNode(), ptr);
         continue;
       }
+
+      if (isa<AtomicRMWInst>(&I) || isa<AtomicCmpXchgInst>(&I)) {
+        auto ptr = I.getOperand(0);
+        if (!shouldTranslate(ptr)) continue;
+        auto t = insertTranslationBefore(&I, ptr);
+        I.setOperand(0, t);
+        insertReleaseBefore(I.getNextNode(), ptr);
+        continue;
+      }
     }
   }
 
