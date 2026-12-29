@@ -32,9 +32,10 @@ INT="${ALASKA_REFCOUNT_INT_STORES:-}"
 [ "$INT" = 0 ] && INT=
 BAD=0
 for F in $(grep -o '^define void @[a-z_0-9]*' "$SRC" | sed 's/.*@//'); do
-  # The events in F, in order: I(nc), D(ec), S(tore of %v, or the exchange of %v an
-  # atomic store becomes).
+  # The events in F, in order: I(nc), D(ec), S(tore of %v, the exchange of %v an atomic
+  # store becomes, or another atomic operation with %v).
   SEQ="$(awk -v f="$F" '$0 ~ "^define .*@" f "\\(" { on = 1 } on && /^}/ { exit }
+    on && /= (cmpxchg|atomicrmw add) .* %v / { printf "S" }
     on && /@alaska_inc_refcount(_slot)?\(/ { printf "I" }
     on && /@alaska_dec_refcount(_slot)?\(/ { printf "D" }
     on && /^ *store .* %v, ptr/ { printf "S" }

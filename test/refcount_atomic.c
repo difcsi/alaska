@@ -1,10 +1,8 @@
 // An atomic store of a handle must be counted, and its decrement must be of the
 // value it actually replaced: two threads storing into one slot each read the old
 // value before they store, and both decrement the same one, unless the store and
-// the read are one exchange. (clang stores a pointer atomically as an i64, which the
-// pointer store design counts only under --refcount-int-stores.) See refcount_copy.h
-// for the checks. (Exchanges, compare-exchanges and atomic
-// read-modify-writes on a heap slot are not counted yet.)
+// the read are one exchange. (clang stores a pointer atomically as an i64.) See
+// refcount_copy.h for the checks, and refcount_exchange.c for the program's own exchanges.
 
 #define TEST "refcount_atomic"
 #include "refcount_copy.h"

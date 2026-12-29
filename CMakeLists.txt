@@ -98,7 +98,8 @@ endif()
 
 # The rule the refcount store barriers give a store of an integer or integer vector,
 # which can copy a handle too (InstCombine's i64 struct copy); stores of pointers are
-# always counted. pointer: none, only pointers are counted. tbaa, a: the designs in
+# always counted, and so are atomic ones that may be of a pointer (clang writes those as
+# integers). pointer: none, no other integer is counted. tbaa, a: the designs in
 # compiler/include/alaska/RefcountStoresTbaa.h, RefcountStoresA.h. Defines
 # ALASKA_REFCOUNT_STORE_DESIGN_<NAME>=1, which alaska-config passes on to programs (tests).
 alaska_option_nodef(ALASKA_REFCOUNT_STORE_DESIGN pointer)
