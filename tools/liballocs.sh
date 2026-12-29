@@ -21,6 +21,9 @@ fork_urls() {
   echo "${a[@]}"
 }
 
+# The tracked files that liballocs' build rewrites, on the lines that have them.
+built=('allocsld/*.os' 'allocsld/*.map' include/uniqtype.h include/uniqtype-defs.h tools/dumpsyscalls tools/frametypes2 tools/noopgen)
+
 init() {
   local dir=${1:-$top/contrib/liballocs} pin
   pin=$(git -C "$top" rev-parse :contrib/liballocs)
@@ -33,6 +36,8 @@ init() {
     [ -d "$dir/.git" ] || { git clone -q --no-checkout https://github.com/difcsi/liballocs.git "$dir"; f=-f; }
     git -C "$dir" cat-file -e "$pin^{commit}" 2>/dev/null || git -C "$dir" fetch -q origin "$pin"
     if [ -n "$f" ] || [ "$(git -C "$dir" rev-parse HEAD)" != "$pin" ]; then
+      # Rewritten, they would keep git from checking out another commit.
+      [ -n "$f" ] || git -C "$dir" ls-files -z -m -- "${built[@]}" | xargs -0r git -C "$dir" checkout -q --
       git -C "$dir" -c submodule.recurse=false checkout -q $f --detach "$pin"
     fi
   fi
@@ -49,8 +54,7 @@ source_key() {
   # Without all of it the key would miss edits: no key then. A prefix: the repository is not the tree's own.
   src=$([ -z "$(git rev-parse --show-prefix)" ] && git rev-parse HEAD &&
     git submodule foreach -q --recursive 'h=$(git rev-parse HEAD) && echo "$displaypath $h"' &&
-    git diff --ignore-submodules=all HEAD -- . ':!allocsld/*.os' ':!allocsld/*.map' ':!include/uniqtype.h' ':!include/uniqtype-defs.h' \
-      ':!tools/dumpsyscalls' ':!tools/frametypes2' ':!tools/noopgen') || {
+    git diff --ignore-submodules=all HEAD -- . "${built[@]/#/:!}") || {
     echo "liballocs: git cannot tell what $PWD is built from, so its edits would go unnoticed." \
       "Fix: make it a git checkout of its own that git trusts (safe.directory), or set ALASKA_LIBALLOCS_PREFIX to a built tree" >&2
     return 1
