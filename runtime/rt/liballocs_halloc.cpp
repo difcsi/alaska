@@ -10,6 +10,8 @@
 #include <alaska.h>
 #include <alaska/NoStop.h>
 #include <alaska/liballocs_allocator.h>
+#include <errno.h>
+#include <string.h>
 
 // rt/halloc.cpp
 extern alaska::LockedThreadCache get_tc(void);
@@ -38,6 +40,40 @@ void alaska_liballocs_reallocated(void *handle, int was_handle) {
   // The realloc site's type, if it has one; else the type the trailer carried across.
   alaska::Hold hold(handle);
   alaska_liballocs_type_object(backing_base(handle), had_trailer);
+}
+
+int alaska_liballocs_stays(void *handle) {
+  if (!alaska_liballocs_lifetimes()) return 0;
+  alaska::Hold hold(handle);
+  return alaska_liballocs_held(backing_base(handle));
+}
+
+void *alaska_liballocs_copy(void *handle, unsigned long new_size) {
+  void *copy = get_tc()->halloc(new_size, true);
+  if (copy == NULL) {
+    errno = ENOMEM;
+    return NULL;
+  }
+  {
+    alaska::Hold hold_old(handle), hold_new(copy);
+    void *from = backing_base(handle);
+    void **to = (void **)backing_base(copy);
+    size_t size = get_tc()->usable_size(handle);
+    if (size > new_size) size = new_size;
+    memcpy(to, from, size);
+#if ALASKA_ENABLE_REFCOUNT
+    // Both hold the handles in it now, and each drops them when it is freed.
+    auto &table = alaska::Runtime::get().handle_table;
+    for (size_t i = 0; i < size / sizeof(void *); i++)
+      if (alaska::Mapping::could_be_aligned_handle(to[i]) &&
+          table.is_live_handle(alaska::Mapping::from_handle(to[i])))
+        alaska_inc_refcount(to[i]);
+#endif
+    alaska_liballocs_copy_type(to, from);
+    alaska_liballocs_type_object(to, 1);
+  }
+  hfree(handle);
+  return copy;
 }
 
 // Is the object still referenced by a count, and so for the collector to free? A count that

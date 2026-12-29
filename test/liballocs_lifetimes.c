@@ -68,6 +68,20 @@ __attribute__((noinline)) static void attach(int policy) {
 __attribute__((noinline)) static void detach(int policy) {
   __liballocs_detach_lifetime_policy(policy, alaska_translate((void *)(handle ^ MASK)));
 }
+__attribute__((noinline)) static void detach_raw(int policy) {
+  __liballocs_detach_lifetime_policy(policy, (void *)(raw ^ MASK));
+}
+// A pattern in its first SMALL bytes, with no byte that could make a word a handle.
+__attribute__((noinline)) static void fill(void) {
+  unsigned char *p = (unsigned char *)(handle ^ MASK);
+  for (int i = 0; i < SMALL; i++) p[i] = (i * 7) & 0x7f;
+}
+__attribute__((noinline)) static int filled(void) {
+  unsigned char *p = (unsigned char *)(raw ^ MASK);
+  for (int i = 0; i < SMALL; i++)
+    if (p[i] != ((i * 7) & 0x7f)) return 0;
+  return 1;
+}
 __attribute__((noinline)) static void program_free(void) { hfree((void *)(handle ^ MASK)); }
 __attribute__((noinline)) static void resize(size_t size) {
   void *h = hrealloc((void *)(handle ^ MASK), size);
@@ -107,6 +121,21 @@ static void held(const char *form, size_t size, size_t resized) {
   program_free();
   int ok = kept();
   detach(client);
+  report(form, ok && freed());
+}
+
+// ... and hrealloc moves it: the program has the new one, the client the old one, as it was.
+static void held_moved(const char *form, size_t size, size_t resized) {
+  make(size);
+  fill();
+  attach(client);
+  uintptr_t old = raw;
+  resize(resized);
+  program_free();
+  int ok = freed();
+  raw = old;
+  ok = ok && kept() && filled();
+  detach_raw(client);
   report(form, ok && freed());
 }
 
@@ -166,6 +195,38 @@ static void counted(void) {
   report("counted", ok && freed());
 }
 
+// A counted heap slot holding the object's handle, as p in p = realloc(p, n).
+static uintptr_t slot;  // ^ MASK
+
+__attribute__((noinline)) static void store(void) {
+  void **s = hcalloc(1, SMALL);
+  s[0] = (void *)(handle ^ MASK);
+  slot = (uintptr_t)s ^ MASK;
+}
+__attribute__((noinline)) static void resize_stored(size_t size) {
+  void **s = (void **)(slot ^ MASK);
+  s[0] = hrealloc(s[0], size);
+}
+__attribute__((noinline)) static void free_stored(void) {
+  void **s = (void **)(slot ^ MASK);
+  hfree(s[0]);
+  hfree(s);
+}
+
+// Held, moved, and the slot the program had it in still counts it: the collector's, once the
+// client lets go.
+static void held_moved_stored(void) {
+  make(SMALL);
+  attach(client);
+  store();
+  resize_stored(HUGE);
+  int ok = kept();
+  detach_raw(client);
+  ok = ok && freed();
+  free_stored();
+  report("held, resized to huge, stored", ok);
+}
+
 // Two cycles of two objects, each holding the other's handle.
 static uintptr_t cycles[4];  // raw ^ MASK
 
@@ -222,8 +283,8 @@ int main(void) {
   held("held", SMALL, 0);
   held("held huge", HUGE, 0);
   held("held, resized", SMALL, 4 * SMALL);
-  held("held, resized to huge", SMALL, HUGE);
-  held("held huge, resized to small", HUGE, SMALL);
+  held_moved("held, resized to huge", SMALL, HUGE);
+  held_moved("held huge, resized to small", HUGE, SMALL);
   client_first("client first", SMALL);
   client_first("client first, huge", HUGE);
   held_by_three("held by three", 0, 1, 2);
@@ -232,6 +293,7 @@ int main(void) {
   collected();
   collected_held("collected, held", client);
   counted();
+  held_moved_stored();
   cycle_held();
 #endif
   return failed;
