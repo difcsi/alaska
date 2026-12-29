@@ -52,6 +52,14 @@ struct TranslationVisitor : public llvm::InstVisitor<TranslationVisitor> {
     auto t = get_incoming_translated_value(node);
     I.setOperand(1, t);
   }
+  void visitAtomicRMWInst(llvm::AtomicRMWInst &I) {
+    auto t = get_incoming_translated_value(node);
+    I.setOperand(0, t);
+  }
+  void visitAtomicCmpXchgInst(llvm::AtomicCmpXchgInst &I) {
+    auto t = get_incoming_translated_value(node);
+    I.setOperand(0, t);
+  }
 
   void visitInstruction(llvm::Instruction &I) {
     alaska::println("dunno how to handle this: ", I);

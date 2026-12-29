@@ -4,7 +4,7 @@
 // the read are one exchange. (clang stores a pointer atomically as an i64, which the
 // pointer store design counts only under --refcount-int-stores.) See refcount_copy.h
 // for the checks. (Exchanges, compare-exchanges and atomic
-// read-modify-writes on a heap slot are not translated yet: they fault.)
+// read-modify-writes on a heap slot are not counted yet.)
 
 #define TEST "refcount_atomic"
 #include "refcount_copy.h"

@@ -52,6 +52,26 @@ class NormalizeVisitor : public llvm::InstVisitor<NormalizeVisitor> {
       if (n) I.setOperand(0, n);
     }
   }
+
+  void visitAtomicRMWInst(llvm::AtomicRMWInst &I) {
+    if (auto opInst = dyn_cast<llvm::Instruction>(I.getPointerOperand())) {
+      return;
+    }
+    if (auto op = dyn_cast<llvm::Operator>(I.getPointerOperand())) {
+      auto n = handleOperator(op, &I);
+      if (n) I.setOperand(0, n);
+    }
+  }
+
+  void visitAtomicCmpXchgInst(llvm::AtomicCmpXchgInst &I) {
+    if (auto opInst = dyn_cast<llvm::Instruction>(I.getPointerOperand())) {
+      return;
+    }
+    if (auto op = dyn_cast<llvm::Operator>(I.getPointerOperand())) {
+      auto n = handleOperator(op, &I);
+      if (n) I.setOperand(0, n);
+    }
+  }
 };
 
 // Normalize select statements that have a pointer type

@@ -110,10 +110,10 @@ EscapeInfo analyzeEscape(Value *root, const std::set<std::string> *hints,
         }
       }
 
-      // Atomic accesses are not handled by the translate pass (only plain
-      // load/store are sinks), so an object accessed atomically must not be
-      // promoted (StackPromote) nor kept-raw-with-translation-suppressed
-      // (Replacement). Mark it unsafe either way.
+      // Conservatively, an object accessed by an atomic read-modify-write is neither
+      // promoted (StackPromote) nor kept raw (Replacement): the refcount barriers do
+      // not count a handle it stores, and the collector scans the stack for handles but
+      // not a promoted object.
       if (auto *rmw = dyn_cast<AtomicRMWInst>(I)) {
         if (rmw->getPointerOperand() == V) info.unsafe = true;
         else info.taken = true;
