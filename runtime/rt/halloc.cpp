@@ -74,7 +74,7 @@ static void *_halloc(size_t sz, int zero) {
   if (result == NULL) errno = ENOMEM;
   else {
 #if ALASKA_ENABLE_LIBALLOCS
-    alaska_liballocs_allocated(result);
+    alaska_liballocs_allocated(result, sz);
 #endif
 #if ALASKA_ENABLE_EVENT_COUNTERS
     alaska::events::halloc_event();
