@@ -17,6 +17,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <ck/template_lib.h>
+#include <alaska/CountedWords.hpp>
 
 // The liballocs trailer reserve, as in core/ThreadCache.cpp.
 #ifndef ALASKA_LIBALLOCS_INSERT_RESERVE
@@ -200,6 +201,7 @@ namespace alaska {
 
       // Move the memory of the object to the free slot
       memmove(free_slot, object_to_move, object_size);
+      counted::copy(free_slot, object_to_move, object_size);
       // And poison the old location.
       memset(object_to_move, 0xF0, object_size);
 
@@ -294,6 +296,7 @@ namespace alaska {
       memcpy(buf, left_ptr, object_size);
       memcpy(left_ptr, right_ptr, object_size);
       memcpy(right_ptr, buf, object_size);
+      counted::swap(left_ptr, right_ptr, object_size);
 
       // Tick the fingers
       left++;

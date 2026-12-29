@@ -26,6 +26,11 @@ clang -O1 -Xclang -disable-llvm-passes -c -emit-llvm "$SRC" -o "$BC" || exit 1
   exit 1
 }
 
+# ALASKA_REFCOUNT_FREE=counted: one call does both.
+if "$PFX/bin/alaska-config" --cflags | grep -q ALASKA_REFCOUNT_COUNTED=1; then
+  sed -i -E 's/call void @alaska_count_copy(\(ptr [^,]*), (ptr [^,]*), (.*)/call void @__alaska_inc_copied_handles\1, \2, \3\n  call void @__alaska_dec_handles_in_range\1, \3/' "${OUT%.bc}.ll"
+fi
+
 # The events in copy(), in order: I(nc source), D(ec destination), M(emcpy), K(eep).
 SEQ="$(awk '/^define .*@copy\(/ { f = 1 } f && /^}/ { exit }
   f && /@__alaska_inc_copied_handles\(/ { printf "I" }

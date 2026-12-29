@@ -92,6 +92,9 @@ extern void *__alaska_leak(void *);
 // These are called automatically by the compiler's refcount passes
 void alaska_inc_refcount(void *ptr);
 void alaska_dec_refcount(void *ptr);
+// The same for `ptr` stored to, and overwritten at, `slot` (translated).
+void alaska_inc_refcount_slot(void *ptr, void *slot);
+void alaska_dec_refcount_slot(void *ptr, void *slot);
 int alaska_nullcount_map_size();
 void alaska_nullcount_map_foreach(void (*fn)(void* ptr));
 

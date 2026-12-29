@@ -29,13 +29,16 @@ llvm-as "$SRC" -o "$BC" || exit 1
 
 INT="${ALASKA_REFCOUNT_INT_STORES:-}"
 [ "$INT" = 0 ] && INT=
+COUNTED="$("$PFX/bin/alaska-config" --cflags | grep -o ALASKA_REFCOUNT_COUNTED=1)"
 BAD=0
 for F in $(grep -o '^define void @[a-z_0-9]*' "$SRC" | sed 's/.*@//'); do
   # The events in F, in order: I(nc), D(ec), S(tore).
   SEQ="$(awk -v f="$F" '$0 ~ "^define .*@" f "\\(" { on = 1 } on && /^}/ { exit }
     on && /@alaska_inc_refcount(_slot)?\(/ { printf "I" }
-    on && /@alaska_dec_refcount(_slot)?\(/ { printf "D" }
+    on && /@alaska_dec_refcount(_slot|_swapped)?\(/ { printf "D" }
     on && /@llvm\.(masked\.(store|compressstore)|vp\.store)\./ && !/declare/ { printf "S" }' "${OUT%.bc}.ll")"
+  # ALASKA_REFCOUNT_FREE=counted: the decrement first.
+  [ -n "$COUNTED" ] && SEQ="$(sed -E 's/^(D+)(I+)S/\2\1S/' <<<"$SEQ")"
   case "$F" in
     inc_*) WANT='^I+S$'; [ -n "$INT" ] && WANT='^I+D+S$' ;;
     plain_*) WANT='^S$'; [ -n "$INT" ] && WANT='^I+D+S$' ;;

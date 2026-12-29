@@ -18,6 +18,7 @@
 #include "alaska/HeapPage.hpp"
 #include <alaska/utils.h>
 #include <stdlib.h>  // getenv/atoi/qsort for the deferred-RC knob and drain
+#include <alaska/CountedWords.hpp>
 
 // Drop a freed handle from the GC's zero-refcount nullcount set (defined in
 // rt/refcount.cpp, which is only linked into libalaska -- the reverse of the
@@ -131,6 +132,7 @@ namespace alaska {
       ptr = page->alloc(m, slot, pad);
       ALASKA_ASSERT(ptr != nullptr, "a new page must have room");
     }
+    counted::clear(ptr, AlignedSize(slot));
     return ptr;
   }
 
@@ -252,6 +254,7 @@ namespace alaska {
           pg->update_size_slack(ptr, slot, alaska::AlignedSize(slot) - slot);
           // MANDATORY: the cached backing is stale (to the end of the slot, see below)
           if (zero) memset(ptr, 0, AlignedSize(slot));
+          counted::clear(ptr, AlignedSize(slot));
           return m->to_handle();
         }
         // Stale entry (page swapped out): free it normally, then fall through to a fresh alloc.
@@ -384,6 +387,7 @@ namespace alaska {
       new_data = this->allocate_backing_data(*m, new_size);  // Allocate
       if (new_data == nullptr) return nullptr;               // Old one untouched
       memcpy(new_data, original_data, copy_size);            // Copy
+      counted::copy(new_data, original_data, copy_size);
       zero_rest(new_data);                                   // Zero the rest
       copy_insert();
       drop_cut();                                            // Drop what was cut off
@@ -402,6 +406,13 @@ namespace alaska {
       }
       memcpy(new_data, original_data, copy_size);             // Copy
       zero_rest(new_data);                                    // Zero the rest
+#if ALASKA_REFCOUNT_COUNTED
+      // A huge object's words are not marked.
+      for (size_t i = 0; i < copy_size / sizeof(void *); i++) {
+        auto *child = alaska::Mapping::from_handle_safe(((void **)new_data)[i]);
+        if (this->runtime.handle_table.is_live_handle(child)) counted::mark((void **)new_data + i);
+      }
+#endif
       copy_insert();
       m->set_pointer(new_data);                               // Update the handle
       drop_cut();                                             // Drop what was cut off
@@ -628,13 +639,11 @@ namespace alaska {
     if (defer_record_enabled()) {
       void **words = (void **)m->get_pointer();
       if (words != nullptr) {
-        size_t n = size / sizeof(void *);
-        for (size_t i = 0; i < n; i++) {
-          void *w = words[i];
-          if (w == nullptr) continue;
+        counted::each(words, 0, size / sizeof(void *), [&](void *w) {
+          if (w == nullptr) return;
           alaska::Mapping *cm = alaska::Mapping::from_handle_safe(w);
           if (this->runtime.handle_table.is_live_handle(cm)) deferred_child_decs.push(w);
-        }
+        });
       }
       // `words` is `handle`'s raw backing. This runs under this->lock (a barrier blocks acquiring
       // it), so it is barrier-safe today; keep `handle` pinned as defense-in-depth all the same.
@@ -903,6 +912,7 @@ namespace alaska {
     void *d = locality_page->alloc(m, size, pad);
     locality_page->last_localization_epoch = epoch;
     memcpy(d, ptr, size);
+    counted::copy(d, ptr, size);
     memset(ptr, 0xFA, size);
 
     // TODO: invalidate!

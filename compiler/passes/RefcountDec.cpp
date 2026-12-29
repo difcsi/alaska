@@ -210,6 +210,8 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
   std::vector<std::pair<Instruction *, alaska::MaskedStore>> maskedToInstrument;
 
   void visitCallInst(llvm::CallInst &I) {
+    if (I.getIntrinsicID() == Intrinsic::donothing)
+      if (auto *node = I.getMetadata(alaska::kRefcountDecPointMD)) decPoints[node] = &I;
     auto m = alaska::maskedStore(&I);
     if (!m || m->kind != alaska::StoreBarrier::Full) return;
     auto *underlying = underlyingThroughTranslate(m->ptr);
@@ -291,7 +293,7 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
   }
 
   void instrument() {
-    if (toInstrument.empty() && maskedToInstrument.empty()) return;
+    if (toInstrument.empty() && maskedToInstrument.empty() && decPoints.empty()) return;
 
     // Get or insert the runtime function: void alaska_dec_refcount_slot(void *handle, void *slot).
     // It skips a slot on the thread's stack (an out-parameter's), which the checks above can't see.
@@ -302,14 +304,12 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
     auto decRefcountFunc = M->getOrInsertFunction("alaska_dec_refcount_slot", decRefcountType);
 
     for (auto &[inst, m] : maskedToInstrument) {
-      IRBuilder<> builder(inst);
-      SmallVector<Value *, 8> words;
-      alaska::handleWords(builder, alaska::maskedStoreOld(builder, m), words);
-      for (auto *w : words) builder.CreateCall(decRefcountFunc, {w, m.ptr});
+      IRBuilder<> builder(decPoint(inst));
+      decWords(builder, alaska::maskedStoreOld(builder, m), decRefcountFunc, m.ptr);
     }
 
     for (auto [storeInst, pointer] : toInstrument) {
-      IRBuilder<> builder(storeInst);
+      IRBuilder<> builder(decPoint(storeInst));
 
       // An atomic store becomes an exchange, and the value it returns is the one
       // decremented: a separate load could read a value another thread's store
@@ -322,9 +322,9 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
             storeInst->getSyncScopeID());
         xchg->setVolatile(storeInst->isVolatile());
         builder.SetInsertPoint(xchg->getNextNode());
-        SmallVector<Value *, 4> words;
-        alaska::handleWords(builder, xchg, words);
-        for (auto *w : words) builder.CreateCall(decRefcountFunc, {w, pointer});
+        auto swapped = ALASKA_REFCOUNT_COUNTED
+            ? M->getOrInsertFunction("alaska_dec_refcount_swapped", decRefcountType) : decRefcountFunc;
+        decWords(builder, xchg, swapped, pointer);
         storeInst->eraseFromParent();
         continue;
       }
@@ -335,10 +335,26 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
                                                 storeInst->getAlign(), "old_handle");
 
       // Insert a call to alaska_dec_refcount_slot before the store, one per word
-      SmallVector<Value *, 4> words;
-      alaska::handleWords(builder, oldValue, words);
-      for (auto *w : words) builder.CreateCall(decRefcountFunc, {w, pointer});
+      decWords(builder, oldValue, decRefcountFunc, pointer);
     }
+    for (auto &[node, point] : decPoints) point->eraseFromParent();
+    decPoints.clear();
+  }
+
+  // The instruction to put `store`'s decrement before (see kRefcountDecPointMD).
+  DenseMap<MDNode *, Instruction *> decPoints;
+  Instruction *decPoint(Instruction *store) {
+    auto *node = store->getMetadata(alaska::kRefcountDecPointMD);
+    auto it = node ? decPoints.find(node) : decPoints.end();
+    return it == decPoints.end() ? store : it->second;
+  }
+
+  void decWords(IRBuilder<> &b, Value *old, FunctionCallee dec, Value *slot) {
+    SmallVector<Value *, 8> words;
+    SmallVector<uint64_t, 8> offsets;
+    alaska::handleWords(b, old, words, &offsets);
+    for (unsigned k = 0; k < words.size(); k++)
+      b.CreateCall(dec, {words[k], offsets[k] ? b.CreateConstInBoundsGEP1_64(b.getInt8Ty(), slot, offsets[k]) : slot});
   }
 };
 

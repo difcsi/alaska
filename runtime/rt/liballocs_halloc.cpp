@@ -5,6 +5,7 @@
  * liballocs allocator (rt/liballocs_allocator.c). Built only with ALASKA_ENABLE_LIBALLOCS.
  */
 
+#include <alaska/CountedWords.hpp>
 #include <alaska/Runtime.hpp>
 #include <alaska/ThreadCache.hpp>
 #include <alaska.h>
@@ -65,8 +66,10 @@ void *alaska_liballocs_copy(void *handle, unsigned long new_size) {
     auto &table = alaska::Runtime::get().handle_table;
     for (size_t i = 0; i < size / sizeof(void *); i++)
       if (alaska::Mapping::could_be_aligned_handle(to[i]) &&
-          table.is_live_handle(alaska::Mapping::from_handle(to[i])))
+          table.is_live_handle(alaska::Mapping::from_handle(to[i]))) {
         alaska_inc_refcount(to[i]);
+        alaska::counted::mark(&to[i]);
+      }
 #endif
     alaska_liballocs_copy_type(to, from);
     alaska_liballocs_type_object(to, 1);

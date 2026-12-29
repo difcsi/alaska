@@ -1,4 +1,6 @@
 #include <ck/vec.h>
+#include <alaska/CountedWords.hpp>
+#include <alaska/CountBarriers.hpp>
 #include <alaska/alaska.hpp>
 #include <alaska/Runtime.hpp>
 #include <alaska/ThreadCache.hpp>
@@ -237,6 +239,49 @@ static inline bool word_is_live_handle(void *p) {
 
 void alaska_hfree_dec_children(void *ptr) { alaska_dec_children_from(ptr, 0); }
 
+#if ALASKA_REFCOUNT_COUNTED
+/**
+ * alaska_count_copy - The barrier of a copy (memcpy, memmove), before it is made.
+ *
+ * Over the 8-byte words of the destination, those a free sees. Every handle it brings is counted
+ * before any it overwrites is dropped, so one in both ranges stays above zero; the overwritten
+ * are found by the marks, which are set for the new ones last.
+ */
+__attribute__((section("$__ALASKA__refcount")))
+extern "C" void alaska_count_copy(void *dst, void *src, size_t bytes) {
+  uintptr_t first = ((uintptr_t)dst + 7) & ~7UL, last = ((uintptr_t)dst + bytes) & ~7UL;
+  if (first >= last || first - alaska_stack_bottom < alaska_stack_top - alaska_stack_bottom) return;
+  auto **to = (void **)first;
+  auto *from = (char *)src + (first - (uintptr_t)dst);
+  size_t n = (last - first) / 8;
+  auto word = [&](size_t i) {
+    void *w;
+    memcpy(&w, from + i * 8, 8);
+    return w;
+  };
+
+  size_t handles = 0;
+  for (size_t i = 0; i < n; i++) {
+    void *w = word(i);
+    if (auto *m = barrier_live_mapping(w)) {
+      barrier_inc(m, w);
+      handles++;
+    }
+  }
+  alaska::counted::each(to, 0, n, [](void *w) {
+    if (auto *m = barrier_live_mapping(w)) barrier_dec(m, w);
+  });
+  if (handles == 0 || not alaska::counted::in_heap(to)) return;
+  uint64_t at = alaska::counted::word_of(to);
+  for (size_t i = 0; i < n; i += 64) {
+    uint64_t bits = 0;
+    for (size_t k = 0; k < 64 && i + k < n; k++)
+      bits |= (uint64_t)alaska::Mapping::could_be_aligned_handle(word(i + k)) << k;
+    if (bits) alaska::counted::mark_words(at + i, bits);
+  }
+}
+#endif
+
 // The same for the object's words from `from` on (a shrinking hrealloc: ThreadCache::hrealloc).
 void alaska_dec_children_from(void *ptr, size_t from) {
   // DEFAULT ON (opt out with ALASKA_NO_FREE_DEC=1): dropping an aggregate's outgoing
@@ -271,10 +316,9 @@ void alaska_dec_children_from(void *ptr, size_t from) {
 
   // Only decrement words that are validated live handles -- a raw word that merely
   // has the handle bit set is NOT safe to hand to dec_refcount (see above).
-  size_t n = size / sizeof(void *);
-  for (size_t i = from; i < n; i++) {
-    if (words[i] != nullptr && word_is_live_handle(words[i])) alaska_dec_refcount(words[i]);
-  }
+  alaska::counted::each(words, from, size / sizeof(void *), [](void *w) {
+    if (w != nullptr && word_is_live_handle(w)) alaska_dec_refcount(w);
+  });
   // `words` is ptr's raw backing, held live across this whole scan. The deferred drain and the
   // in-barrier reclaim run world-stopped and defer_free's bypasses hold the tc lock, so no barrier
   // lands; the inline free (ALASKA_NO_FREE_DEC_DEFER=1) holds no lock, and there keeping ptr's

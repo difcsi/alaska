@@ -23,6 +23,10 @@
 #include <alaska/utils.h>
 #include <alaska/Logger.hpp>
 #include "alaska/Runtime.hpp"
+#include <alaska/CountedWords.hpp>
+#if ALASKA_ENABLE_REFCOUNT
+#include <alaska/CountBarriers.hpp>
+#endif
 #include <dlfcn.h>
 
 /**
@@ -174,7 +178,6 @@ extern "C" void *__alaska_leak(void *ptr) { return alaska_translate(ptr); }
 // handle reaching refcount 1 while it is still on the zero-refcount nullcount list
 // -- is handed to an out-of-line slow path (it needs the lock-protected map, so it
 // is not worth inlining and only fires after a prior dec-to-zero).
-extern "C" void alaska_inc_refcount_nullcount(void *ptr);
 
 // Deferred reference counting (Levanoni-Petrank). DEFERRAL IS A COMPILE-TIME CHOICE
 // (ALASKA_ENABLE_DEFER_RC, set by the *-defer build preset): when on, the increment and the
@@ -183,27 +186,7 @@ extern "C" void alaska_inc_refcount_nullcount(void *ptr);
 // doing the scattered handle-table CAS here. Both live in libalaska -- this file is internalized
 // into every module, so it must only REFERENCE them. When off, the barriers are byte-identical
 // to the original eager path: no buffer, no branch.
-#if ALASKA_ENABLE_DEFER_RC
-extern "C" void alaska_defer_inc(alaska::Mapping *m);
-extern "C" void alaska_defer_dec(alaska::Mapping *m);
-#endif
 
-// Validate-and-decode a word the compiler-inserted barriers hand us. The DEC
-// barrier's operand is the *loaded old value* of the store target -- for a
-// first store to an uninitialized slot (e.g. a caller-stack out-parameter,
-// which the passes cannot prove is stack) that is arbitrary garbage, and with
-// bit 63 set from_handle_safe would decode it to an out-of-table Mapping*
-// whose CAS faults (observed: xmlConvertUriToPath's first `*out` store under
-// the instrumented libxml2). Same filter as rt/refcount.cpp's
-// word_is_live_handle: the alignment invariant, then the handle table's
-// no-deref bounds/liveness check -- which also stops an in-range-garbage inc
-// from CAS-corrupting a free-list link.
-static ALASKA_INLINE alaska::Mapping *barrier_live_mapping(void *ptr) {
-  if (!alaska::Mapping::could_be_aligned_handle(ptr)) return nullptr;
-  auto *m = alaska::Mapping::from_handle(ptr);
-  if (!alaska::Runtime::get().handle_table.is_live_handle(m)) return nullptr;
-  return m;
-}
 
 // Is the slot a store barrier writes on this thread's stack? The passes skip the slots they
 // can prove are stack, but not a caller's local reached through an out-parameter. A stack slot
@@ -213,18 +196,6 @@ static ALASKA_INLINE bool barrier_slot_on_stack(void *slot) {
   return (uintptr_t)slot - alaska_stack_bottom < alaska_stack_top - alaska_stack_bottom;
 }
 
-static ALASKA_INLINE void barrier_inc(alaska::Mapping *m, void *ptr) {
-#if ALASKA_ENABLE_DEFER_RC
-  alaska_defer_inc(m);
-  return;
-#elif ALASKA_ENABLE_CYCLE_COLLECTION
-  bool resurrected;
-  m->inc_refcount_gc(&resurrected);
-  if (unlikely(resurrected)) alaska_inc_refcount_nullcount(ptr);
-#else
-  m->inc_refcount();
-#endif
-}
 
 extern "C" void alaska_inc_refcount(void *ptr) {
   auto *m = barrier_live_mapping(ptr);  // null / non-handle / garbage -> nullptr
@@ -235,7 +206,15 @@ extern "C" void alaska_inc_refcount(void *ptr) {
 // The store barrier: `ptr` is being stored to `slot`.
 extern "C" void alaska_inc_refcount_slot(void *ptr, void *slot) {
   auto *m = barrier_live_mapping(ptr);
-  if (m == nullptr || barrier_slot_on_stack(slot)) return;
+  if (m == nullptr) return;
+#if ALASKA_REFCOUNT_COUNTED
+  uint64_t at = alaska::counted::word_of(slot);
+  if (likely(at < alaska::counted::no_word)) {
+    alaska::counted::mark_word(at);
+    return barrier_inc(m, ptr);
+  }
+#endif
+  if (barrier_slot_on_stack(slot)) return;
   barrier_inc(m, ptr);
 }
 
@@ -247,20 +226,7 @@ extern "C" void alaska_inc_refcount_slot(void *ptr, void *slot) {
 // before a first store, which returns inline here without touching the library.
 // Routing a real decrement to the GC (nullcount list / cycle-candidate set) only
 // happens in GC builds and is handed to an out-of-line slow path.
-#if ALASKA_ENABLE_CYCLE_COLLECTION
-extern "C" void alaska_dec_refcount_slow(void *ptr, int new_count);
-#endif
 
-static ALASKA_INLINE void barrier_dec(alaska::Mapping *m, void *ptr) {
-#if ALASKA_ENABLE_DEFER_RC
-  alaska_defer_dec(m);
-#else
-  auto new_count = m->dec_refcount();
-#if ALASKA_ENABLE_CYCLE_COLLECTION
-  alaska_dec_refcount_slow(ptr, (int)new_count);
-#endif
-#endif
-}
 
 extern "C" void alaska_dec_refcount(void *ptr) {
   auto *m = barrier_live_mapping(ptr);  // null / non-handle / garbage -> nullptr
@@ -270,8 +236,28 @@ extern "C" void alaska_dec_refcount(void *ptr) {
 
 // The store barrier: `ptr`, the old value at `slot`, is being overwritten.
 extern "C" void alaska_dec_refcount_slot(void *ptr, void *slot) {
+#if ALASKA_REFCOUNT_COUNTED
+  // Before the new value's increment, which marks the slot.
+  if (!alaska::Mapping::could_be_aligned_handle(ptr)) return;
+  uint64_t at = alaska::counted::word_of(slot);
+  if (likely(at < alaska::counted::no_word)) {
+    if (unlikely(!alaska::counted::marked(at))) return;
+    if (auto *m = barrier_live_mapping(ptr)) barrier_dec(m, ptr);
+    return;
+  }
+#endif
   auto *m = barrier_live_mapping(ptr);
   if (m == nullptr || barrier_slot_on_stack(slot)) return;
   barrier_dec(m, ptr);
 }
+
+#if ALASKA_REFCOUNT_COUNTED
+// `ptr` is what an exchange with `slot` returned. Another thread's store may have marked the slot
+// or not by now: any handle there is taken for counted.
+extern "C" void alaska_dec_refcount_swapped(void *ptr, void *slot) {
+  auto *m = barrier_live_mapping(ptr);
+  if (m == nullptr || (!alaska::counted::in_heap(slot) && barrier_slot_on_stack(slot))) return;
+  barrier_dec(m, ptr);
+}
+#endif
 #endif

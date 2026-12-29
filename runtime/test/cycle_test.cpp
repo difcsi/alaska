@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <alaska/CountedWords.hpp>
 #include <alaska.h>
 #include "alaska/Logger.hpp"
 #include "gtest/gtest.h"
@@ -339,8 +340,10 @@ TEST_F(CycleTest, HeapGarbageCycleIsCollected) {
   memset(b->get_pointer(), 0, tc->get_size(hb));
   ((void **)a->get_pointer())[0] = hb;
   b->inc_refcount();
+  alaska::counted::mark(a->get_pointer());
   ((void **)b->get_pointer())[0] = ha;
   a->inc_refcount();
+  alaska::counted::mark(b->get_pointer());
   ASSERT_EQ(a->get_refcount(), 1u);
   ASSERT_EQ(b->get_refcount(), 1u);
 

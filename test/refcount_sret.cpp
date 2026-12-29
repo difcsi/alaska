@@ -121,6 +121,11 @@ __attribute__((noinline)) static void on_stack() {
   }
 }
 
+// Apart, so that run_form's registers hold none of them.
+__attribute__((noinline)) static void drop() {
+  for (int i = 0; i < N; i++) *(void *volatile *)&vs[i]->a = NULL;
+}
+
 __attribute__((noinline)) static void run_form(const char *what, int form) {
   new_children();
   check_counts(what, 1);
@@ -137,7 +142,7 @@ __attribute__((noinline)) static void run_form(const char *what, int form) {
     failures++;
     return;
   }
-  for (int i = 0; i < N; i++) *(void *volatile *)&vs[i]->a = NULL;
+  drop();
   int live = N;
   for (int k = 0; k < 10 && live > 0; k++) {
     wait_reclaim();

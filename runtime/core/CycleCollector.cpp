@@ -32,6 +32,7 @@
 #include <alaska/NoStop.h>
 #include <alaska/Runtime.hpp>
 #include <alaska/ThreadCache.hpp>
+#include <alaska/CountedWords.hpp>
 
 // The stackscan's present bitmap (rt/gc_bitmaps.cpp). Weak because this
 // translation unit links into alaska_core_static, which the unit tests build
@@ -148,12 +149,10 @@ namespace alaska {
 
     void **words = (void **)m->get_pointer();
     if (words == nullptr) return;
-    size_t n = size / sizeof(void *);
-    for (size_t i = 0; i < n; i++) {
-      auto *child = alaska::Mapping::from_handle_safe(words[i]);
-      if (not is_collectable(child)) continue;
-      out.push(child);
-    }
+    counted::each(words, 0, size / sizeof(void *), [&](void *w) {
+      auto *child = alaska::Mapping::from_handle_safe(w);
+      if (is_collectable(child)) out.push(child);
+    });
   }
 
   // A handle proven to be part of a garbage cycle. We deliberately do NOT free it
