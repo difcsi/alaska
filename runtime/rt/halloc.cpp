@@ -23,7 +23,6 @@
 #include <alaska/ThreadCache.hpp>
 #include <alaska/EventCounters.hpp>
 #include <alaska.h>
-#include <alaska/NoStop.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -40,22 +39,6 @@ static __thread alaska::ThreadCache *g_tc = nullptr;
 // Defined in refcount.cpp: on free, decrement the reference counts of the handles
 // the object held (see alaska_hfree_now).
 extern "C" void alaska_hfree_dec_children(void *ptr);
-#endif
-
-#if ALASKA_ENABLE_LIBALLOCS
-// rt/liballocs_export.cpp
-extern "C" unsigned long alaska_object_size(void *backing);
-
-// The base of the object, where its trailer is found from. For a sized object that is
-// the mapping's backing pointer; for a HUGE object there is no mapping -- the value
-// halloc returned IS the raw backing pointer. Returns null only for a freed/invalid
-// sized handle. (Huge raw pointers are positive, so from_handle_safe returns null for
-// them -- that is exactly the huge case.)
-static inline void *alaska_liballocs_backing_base(void *result) {
-  auto *m = alaska::Mapping::from_handle_safe(result);
-  if (m == nullptr) return result;            // huge object: result is the backing base
-  return m->is_free() ? nullptr : m->get_pointer();
-}
 #endif
 
 
@@ -91,10 +74,7 @@ static void *_halloc(size_t sz, int zero) {
   if (result == NULL) errno = ENOMEM;
   else {
 #if ALASKA_ENABLE_LIBALLOCS
-    // The trailer is written through the base after a site cache miss has asked liballocs:
-    // hold the object there.
-    alaska::Hold hold(result);
-    alaska_liballocs_type_object(alaska_liballocs_backing_base(result), 0);
+    alaska_liballocs_allocated(result);
 #endif
 #if ALASKA_ENABLE_EVENT_COUNTERS
     alaska::events::halloc_event();
@@ -160,20 +140,13 @@ void *hrealloc(void *handle, size_t new_size) {
     return NULL;
   }
 
-#if ALASKA_ENABLE_LIBALLOCS
-  // hrealloc carries the trailer across, if there is one (a malloc-backed huge object has none).
-  bool has_trailer = m != NULL || alaska_object_size(handle) != 0;
-#endif
   handle = get_tc()->hrealloc(handle, new_size);
   if (handle == NULL) {
     errno = ENOMEM;
     return NULL;
   }
 #if ALASKA_ENABLE_LIBALLOCS
-  // The realloc site's type, if it has one; else the type the trailer carried across. Held as in
-  // _halloc.
-  alaska::Hold hold(handle);
-  alaska_liballocs_type_object(alaska_liballocs_backing_base(handle), has_trailer);
+  alaska_liballocs_reallocated(handle, m != NULL);
 #endif
   return handle;
 }
@@ -238,41 +211,9 @@ void alaska_hfree_now(void *ptr) {
 #endif
 }
 
-#if ALASKA_ENABLE_LIBALLOCS
-// Is the object still referenced by a count, and so for the collector to free? A count that
-// drops to 0 brings it there by itself; one that never does may be a cycle's.
-extern "C" int alaska_leave_to_collector(void *ptr) {
-#if ALASKA_ENABLE_CYCLE_COLLECTION
-#if ALASKA_ENABLE_DEFER_RC
-  get_tc()->drain_inc();  // the count lacks this thread's logged increments
+#if !ALASKA_ENABLE_LIBALLOCS  // else rt/liballocs_halloc.cpp's
+void hfree(void *ptr) { alaska_hfree_now(ptr); }
 #endif
-  // As alaska_dec_refcount_slow: no barrier frees the handle in between.
-  alaska::NoStopRegion ns;
-  auto *m = alaska::Mapping::from_handle_safe(ptr);
-  if (m == nullptr || !alaska::Runtime::get().handle_table.is_live_handle(m)) return 0;
-  if (m->get_refcount() == 0) return 0;
-  alaska::Runtime::get().cycle_collector.register_candidate(m);
-  return 1;
-#else
-  (void)ptr;
-  return 0;
-#endif
-}
-#endif
-
-// The program's free. With liballocs loaded an object may have other holders, its lifetime
-// policies: then this only lets go of it, and whoever lets go last frees it.
-void hfree(void *ptr) {
-#if ALASKA_ENABLE_LIBALLOCS
-  if (ptr != NULL && alaska_liballocs_lifetimes()) {
-    alaska::Hold hold(ptr);
-    int referenced = alaska_leave_to_collector(ptr);
-    if (!alaska_liballocs_let_go(alaska_liballocs_backing_base(ptr), referenced)) return;
-  }
-#endif
-  alaska_hfree_now(ptr);
-}
-
 
 
 

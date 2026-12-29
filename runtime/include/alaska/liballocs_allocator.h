@@ -4,7 +4,7 @@
  * liballocs integration: the runtime's calls into libalaska's liballocs allocator
  * (rt/liballocs_allocator.c, built with ALASKA_ENABLE_LIBALLOCS). Each is a no-op
  * when liballocs is not loaded. Weak, so libalaska_core links without it (the
- * gtests); call through a null check.
+ * gtests); call through a null check. The last two are rt/liballocs_halloc.cpp's.
  */
 
 #pragma once
@@ -36,6 +36,11 @@ int alaska_liballocs_let_go(void *backing_base, int referenced) __attribute__((w
 // Whether a lifetime policy other than the owner's holds the object, or the owner let go
 // of it already: the collector must leave it. Reads its trailer, so also with the world stopped.
 int alaska_liballocs_held(void *backing_base) __attribute__((weak));
+
+// halloc or hcalloc is about to return this new object.
+void alaska_liballocs_allocated(void *handle);
+// hrealloc is about to return this object; whether the one it was given had a handle.
+void alaska_liballocs_reallocated(void *handle, int was_handle);
 
 #ifdef __cplusplus
 }
