@@ -11,9 +11,7 @@
 
 // #define MALLOC_BYPASS
 
-#ifdef MALLOC_BYPASS
 #include <malloc.h>
-#endif
 
 #include <ck/stack.h>
 #include <ck/queue.h>
@@ -185,7 +183,7 @@ void alaska_hfree_now(void *ptr) {
     defer = (free_dec_on && !defer_off) ? 1 : 0;
   }
   if (defer) {
-    get_tc()->defer_free(ptr);
+    if (!get_tc()->defer_free(ptr)) ::free(ptr);
     return;
   }
 
@@ -209,9 +207,9 @@ void alaska_hfree_now(void *ptr) {
 
   // Simply ask the thread cache to free it!
 #if ALASKA_ENABLE_DEFER_RC
-  get_tc()->hfree_quarantined(ptr);  // a log may still hold a decrement for it
+  if (!get_tc()->hfree_quarantined(ptr)) ::free(ptr);  // a log may still hold a decrement for it
 #else
-  get_tc()->hfree(ptr);
+  if (!get_tc()->hfree(ptr)) ::free(ptr);
 #endif
 }
 
@@ -225,7 +223,11 @@ size_t alaska_usable_size(void *ptr) {
 #ifdef MALLOC_BYPASS
   return ::malloc_usable_size(ptr);
 #endif
-  return get_tc()->usable_size(ptr);
+  size_t size = get_tc()->usable_size(ptr);
+  if (size == 0 && !alaska::Mapping::is_handle(ptr) &&
+      alaska::Runtime::get().heap.pt.get_unaligned(ptr) == nullptr)
+    return ::malloc_usable_size(ptr);
+  return size;
 }
 
 int alaska_is_handle(void *ptr) { return alaska::Mapping::is_handle(ptr); }
