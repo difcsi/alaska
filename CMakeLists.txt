@@ -118,6 +118,23 @@ endif()
 string(TOUPPER "${ALASKA_REFCOUNT_STORE_DESIGN}" _store_design)
 add_compile_definitions(ALASKA_REFCOUNT_STORE_DESIGN_${_store_design}=1)
 
+# What hfree does to the handles inside a dying object. conservative: scan its words for
+# handle-shaped values. typed: walk its liballocs type, which needs liballocs and the tbaa
+# store design. Defines ALASKA_REFCOUNT_FREE_TYPED=1, which alaska-config passes on to programs.
+alaska_option_nodef(ALASKA_REFCOUNT_FREE conservative)
+set_property(CACHE ALASKA_REFCOUNT_FREE PROPERTY STRINGS conservative typed)
+if(ALASKA_REFCOUNT_FREE STREQUAL "typed")
+  if(NOT ALASKA_ENABLE_LIBALLOCS)
+    message(FATAL_ERROR "ALASKA_REFCOUNT_FREE=typed needs ALASKA_ENABLE_LIBALLOCS=ON (the types come from liballocs)")
+  endif()
+  if(NOT ALASKA_REFCOUNT_STORE_DESIGN STREQUAL "tbaa")
+    message(FATAL_ERROR "ALASKA_REFCOUNT_FREE=typed needs ALASKA_REFCOUNT_STORE_DESIGN=tbaa (integer stores must be counted by type)")
+  endif()
+  add_compile_definitions(ALASKA_REFCOUNT_FREE_TYPED=1)
+elseif(NOT ALASKA_REFCOUNT_FREE STREQUAL "conservative")
+  message(FATAL_ERROR "ALASKA_REFCOUNT_FREE must be conservative or typed")
+endif()
+
 # ALASKA_SIZE_BITS is the width of the in-handle offset field, which also dictates
 # the handle-table base address (see runtime/include/alaska/Configuration.hpp).
 # A service config (included below) may override it, so establish the default

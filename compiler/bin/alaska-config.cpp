@@ -87,6 +87,10 @@ void defs(void) {
 #else
   printf("-DALASKA_REFCOUNT_STORE_DESIGN_POINTER=1\n");
 #endif
+  // The free: typed walks the liballocs type of the dying object.
+#if ALASKA_REFCOUNT_FREE_TYPED
+  printf("-DALASKA_REFCOUNT_FREE_TYPED=1\n");
+#endif
 }
 
 
