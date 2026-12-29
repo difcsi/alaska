@@ -482,6 +482,10 @@ namespace alaska {
       if (!alaska::Runtime::get().handle_table.is_live_handle(m)) continue;
       if (m->get_refcount() != 0) continue;       // re-published (defensive)
       if (alaska::gc::present_test(m)) continue;   // on some thread's stack
+#if ALASKA_REFCOUNT_FREE_TYPED
+      // Its children cannot be dropped before its type is known: a later barrier's.
+      if (&alaska_typed_pending && alaska_typed_pending(m->get_pointer())) continue;
+#endif
       if (unlikely(trace)) {
         fprintf(stderr,
             "[reclaim] FREE handle=%p mapping=%p backing=%p rc=%lu pinned=%d on_nullcount=%d\n",
