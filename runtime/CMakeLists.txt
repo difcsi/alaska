@@ -371,6 +371,7 @@ if (ALASKA_ENABLE_TESTING)
 	# The cycle collector test only makes sense when cycle collection is built.
 	if(ALASKA_ENABLE_CYCLE_COLLECTION)
 		target_sources(alaska_test PRIVATE test/cycle_test.cpp)
+		target_sources(alaska_test PRIVATE test/counted_words_test.cpp)
 	endif()
 
 	# The reuse cache is gated on refcount (see ThreadCache); its test needs the same.

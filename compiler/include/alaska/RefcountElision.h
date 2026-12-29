@@ -226,40 +226,49 @@ inline bool storeMayHoldHandle(const llvm::Instruction *I, llvm::Type *t) {
 
 // The 64-bit words of `v` (a typeMayHoldHandle value) that can be handles, as pointers,
 // in a fixed order: the barriers decompose a store's new value and the slot's old value
-// alike, word for word. An integer word goes through inttoptr.
+// alike, word for word. An integer word goes through inttoptr. `offsets` gets where each is
+// from the value's address, `at` more.
 inline void handleWords(llvm::IRBuilder<> &b, llvm::Value *v,
-                        llvm::SmallVectorImpl<llvm::Value *> &out) {
+                        llvm::SmallVectorImpl<llvm::Value *> &out,
+                        llvm::SmallVectorImpl<uint64_t> *offsets = nullptr, uint64_t at = 0) {
   using namespace llvm;
   Type *t = v->getType();
   Type *i64 = b.getInt64Ty();
   Type *ptr = PointerType::getUnqual(b.getContext());
+  auto add = [&](Value *w, uint64_t off) {
+    out.push_back(w);
+    if (offsets) offsets->push_back(at + off);
+  };
+  auto &DL = b.GetInsertBlock()->getModule()->getDataLayout();
   if (t->isPointerTy()) {
-    out.push_back(v);
+    add(v, 0);
   } else if (auto *it = dyn_cast<IntegerType>(t)) {
     unsigned n = it->getBitWidth() / 64;
     for (unsigned k = 0; k < n; k++) {
       Value *w = k ? b.CreateLShr(v, k * 64) : v;
-      out.push_back(b.CreateIntToPtr(it->getBitWidth() == 64 ? w : b.CreateTrunc(w, i64), ptr));
+      add(b.CreateIntToPtr(it->getBitWidth() == 64 ? w : b.CreateTrunc(w, i64), ptr), k * 8);
     }
   } else if (auto *vt = dyn_cast<FixedVectorType>(t)) {
     unsigned lanes = vt->getNumElements();
     if (vt->getElementType()->isPointerTy()) {
-      for (unsigned k = 0; k < lanes; k++) out.push_back(b.CreateExtractElement(v, k));
+      for (unsigned k = 0; k < lanes; k++) add(b.CreateExtractElement(v, k), k * 8);
       return;
     }
     unsigned bits = vt->getElementType()->getIntegerBitWidth() * lanes;
-    if (bits % 64) return handleWords(b, b.CreateBitCast(v, b.getIntNTy(bits)), out);
+    if (bits % 64) return handleWords(b, b.CreateBitCast(v, b.getIntNTy(bits)), out, offsets, at);
     Value *w = b.CreateBitCast(v, FixedVectorType::get(i64, bits / 64));
     for (unsigned k = 0; k < bits / 64; k++)
-      out.push_back(b.CreateIntToPtr(b.CreateExtractElement(w, k), ptr));
+      add(b.CreateIntToPtr(b.CreateExtractElement(w, k), ptr), k * 8);
   } else if (auto *st = dyn_cast<StructType>(t)) {
     for (unsigned k = 0; k < st->getNumElements(); k++)
       if (typeMayHoldHandle(st->getElementType(k)))
-        handleWords(b, b.CreateExtractValue(v, k), out);
-  } else if (auto *at = dyn_cast<ArrayType>(t)) {
-    if (typeMayHoldHandle(at->getElementType()))
-      for (unsigned k = 0; k < at->getNumElements(); k++)
-        handleWords(b, b.CreateExtractValue(v, k), out);
+        handleWords(b, b.CreateExtractValue(v, k), out, offsets,
+                    at + DL.getStructLayout(st)->getElementOffset(k));
+  } else if (auto *at_ = dyn_cast<ArrayType>(t)) {
+    if (typeMayHoldHandle(at_->getElementType()))
+      for (unsigned k = 0; k < at_->getNumElements(); k++)
+        handleWords(b, b.CreateExtractValue(v, k), out, offsets,
+                    at + k * DL.getTypeAllocSize(at_->getElementType()));
   }
 }
 
@@ -336,6 +345,10 @@ inline llvm::Value *maskedStoreOld(llvm::IRBuilder<> &b, const MaskedStore &m) {
       return b.CreateMaskedLoad(t, m.ptr, m.align, lanes, zero, "old_handle");
   }
 }
+
+// With ALASKA_REFCOUNT_COUNTED a store's decrement goes before its increment, which marks the slot.
+// RefcountInc leaves an llvm.donothing there, with the same node of this kind as the store.
+static constexpr const char *kRefcountDecPointMD = "alaska.refcount.decpoint";
 
 // Metadata kind attached by RefcountInc to a store whose INCREMENT barrier it elided
 // as a redundant self-copy (Tier 2). RefcountDec elides the matching DECREMENT barrier

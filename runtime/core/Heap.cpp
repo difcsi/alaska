@@ -20,10 +20,19 @@
 #include "alaska/utils.h"
 #include <alaska/ThreadCache.hpp>
 #include <alaska/EventCounters.hpp>
+#include <alaska/CountedWords.hpp>
 #if ALASKA_ENABLE_LIBALLOCS
 #include <alaska/liballocs_allocator.h>
 #endif
 
+
+#if ALASKA_REFCOUNT_COUNTED
+uintptr_t alaska_counted_heap = 1UL << 63;
+static_assert(alaska::counted::heap_bytes == alaska::heap_size);
+static constexpr size_t heap_map_bytes = alaska::counted::map_bytes;
+#else
+static constexpr size_t heap_map_bytes = 0;
+#endif
 
 namespace alaska {
 
@@ -31,9 +40,12 @@ namespace alaska {
   PageManager::PageManager(void) {
     auto prot = PROT_READ | PROT_WRITE;
     auto flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
-    this->heap = mmap(NULL, alaska::heap_size, prot, flags, -1, 0);
+    this->heap = mmap(NULL, alaska::heap_size + heap_map_bytes, prot, flags, -1, 0);
     ALASKA_ASSERT(
         this->heap != MAP_FAILED, "Failed to allocate the heap's backing memory. Aborting.");
+#if ALASKA_REFCOUNT_COUNTED
+    alaska_counted_heap = (uintptr_t)this->heap;
+#endif
 #if ALASKA_ENABLE_LIBALLOCS
     // The whole heap is one bigalloc that alaska's allocator answers for.
     if (&alaska_liballocs_register_heap) alaska_liballocs_register_heap(this->heap, alaska::heap_size);
@@ -55,7 +67,10 @@ namespace alaska {
     // Our bigalloc goes first: at the munmap liballocs drops the mapping's.
     if (&alaska_liballocs_unregister_heap) alaska_liballocs_unregister_heap(this->heap);
 #endif
-    munmap(this->heap, alaska::heap_size);
+#if ALASKA_REFCOUNT_COUNTED
+    if (alaska_counted_heap == (uintptr_t)this->heap) alaska_counted_heap = 1UL << 63;
+#endif
+    munmap(this->heap, alaska::heap_size + heap_map_bytes);
   }
 
 

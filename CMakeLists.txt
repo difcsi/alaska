@@ -115,6 +115,19 @@ if(_store_header AND NOT EXISTS "${CMAKE_SOURCE_DIR}/compiler/include/alaska/${_
   message(FATAL_ERROR "ALASKA_REFCOUNT_STORE_DESIGN=${ALASKA_REFCOUNT_STORE_DESIGN}: that design "
     "is not merged here (no compiler/include/alaska/${_store_header})")
 endif()
+# Which words of an object a free and the cycle collector take for references: any that looks
+# like a live handle (conservative), or those the store barriers counted (counted, see
+# runtime/include/alaska/CountedWords.hpp).
+alaska_option_nodef(ALASKA_REFCOUNT_FREE conservative)
+set_property(CACHE ALASKA_REFCOUNT_FREE PROPERTY STRINGS conservative counted)
+if(ALASKA_REFCOUNT_FREE STREQUAL "counted")
+  add_compile_definitions(ALASKA_REFCOUNT_COUNTED=1)
+elseif(ALASKA_REFCOUNT_FREE STREQUAL "conservative")
+  add_compile_definitions(ALASKA_REFCOUNT_COUNTED=0)
+else()
+  message(FATAL_ERROR "ALASKA_REFCOUNT_FREE must be conservative or counted")
+endif()
+
 string(TOUPPER "${ALASKA_REFCOUNT_STORE_DESIGN}" _store_design)
 add_compile_definitions(ALASKA_REFCOUNT_STORE_DESIGN_${_store_design}=1)
 

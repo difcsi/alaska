@@ -10,6 +10,7 @@
  */
 
 #include <alaska/LocalityPage.hpp>
+#include <alaska/CountedWords.hpp>
 
 // The liballocs trailer reserve, as in core/ThreadCache.cpp.
 #ifndef ALASKA_LIBALLOCS_INSERT_RESERVE
@@ -142,6 +143,7 @@ namespace alaska {
       ALASKA_ASSERT(this->contains(dst), "huh 2");
 
       memmove(dst, src, r->size);
+      counted::copy(dst, src, right_size);
 
 
 

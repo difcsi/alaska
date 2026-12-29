@@ -47,6 +47,9 @@ jobs:
       fail-fast: false
       matrix:
         design: [pointer, tbaa, a]
+        free: [conservative]
+        include:
+          - { design: pointer, free: counted }
     env:
       PRESET: refcount-gc-anchorage
       DESIGN: ${{ matrix.design }}
@@ -72,7 +75,7 @@ jobs:
 
       - name: Configure
         if: steps.design.outputs.skip != 'true'
-        run: cmake --preset $PRESET -DALASKA_ENABLE_TESTING=ON -DALASKA_REFCOUNT_STORE_DESIGN=$DESIGN
+        run: cmake --preset $PRESET -DALASKA_ENABLE_TESTING=ON -DALASKA_REFCOUNT_STORE_DESIGN=$DESIGN -DALASKA_REFCOUNT_FREE=${{ matrix.free }}
 
       - name: Compile
         if: steps.design.outputs.skip != 'true'

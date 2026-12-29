@@ -215,19 +215,27 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
 
     // Insert a call to alaska_inc_refcount_slot before the store, one per word that can be
     // a handle.
-    for (auto [storeInst, value] : toInstrument)
+    for (auto [storeInst, value] : toInstrument) {
+      if (!storeInst->isAtomic()) decPoint(storeInst);
       incWords(storeInst, value, incRefcountFunc, storeInst->getPointerOperand());
+    }
 
     for (auto &[inst, m] : maskedToInstrument) {
+      decPoint(inst);
       IRBuilder<> builder(inst);
       Value *lanes = alaska::maskedStoreLanes(builder, m);
       Value *written = builder.CreateSelect(lanes, m.val, Constant::getNullValue(m.val->getType()));
-      incWords(inst, written, incRefcountFunc, m.ptr);
+      bool packs = m.id == Intrinsic::masked_compressstore && M->getDataLayout().getTypeSizeInBits(m.val->getType()->getScalarType()) == 64;
+      incWords(inst, written, incRefcountFunc, m.ptr, packs ? lanes : nullptr);
     }
 
     if (!copiesToInstrument.empty()) {
+#if ALASKA_REFCOUNT_COUNTED
+      auto countCopy = M->getOrInsertFunction("alaska_count_copy", FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false));
+#else
       Function *incRangeFunc = getGridScan(/*inc=*/true);
       Function *decRangeFunc = getGridScan(/*inc=*/false);
+#endif
       auto keepType = FunctionType::get(voidTy, {ptrTy}, false);
       auto keep = InlineAsm::get(keepType, "", "r", /*hasSideEffects=*/true);
 
@@ -247,8 +255,12 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
           src = builder.CreateCall(translate, {src});
           dst = builder.CreateCall(translate, {dst});
         }
+#if ALASKA_REFCOUNT_COUNTED
+        builder.CreateCall(countCopy, {dst, src, len});
+#else
         builder.CreateCall(incRangeFunc, {dst, src, len});
         builder.CreateCall(decRangeFunc, {dst, dst, len});
+#endif
         // Keep both ends' handles live past the copy.
         builder.SetInsertPoint(c.inst->getNextNode());
         for (Value *end : {c.dst, c.src}) {
@@ -285,11 +297,21 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     }
   }
 
+  // Where RefcountDec puts the decrement of what `store` overwrites (see kRefcountDecPointMD).
+  void decPoint(Instruction *store) {
+#if ALASKA_REFCOUNT_COUNTED
+    auto *node = MDNode::getDistinct(M->getContext(), {});
+    IRBuilder<> b(store);
+    b.CreateIntrinsic(Intrinsic::donothing, {}, {})->setMetadata(alaska::kRefcountDecPointMD, node);
+    store->setMetadata(alaska::kRefcountDecPointMD, node);
+#endif
+  }
+
   // Increment the words of `v` that can be handles, stored into `slot`, before `at`. An
   // integer vector of two or more such words tests them once, its lanes against the
   // handle prefilter, and increments them (the runtime tests each again) only if one may
   // be a handle: a copy of integer data takes a compare and a branch, not a call per word.
-  void incWords(Instruction *at, Value *v, FunctionCallee inc, Value *slot) {
+  void incWords(Instruction *at, Value *v, FunctionCallee inc, Value *slot, Value *packed = nullptr) {
     auto &DL = M->getDataLayout();
     IRBuilder<> b(at);
     auto *vt = dyn_cast<FixedVectorType>(v->getType());
@@ -308,9 +330,24 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
       }
     }
     SmallVector<Value *, 8> words;
-    alaska::handleWords(b, v, words);
-    for (auto *w : words)
-      if (!alaska::wordFailsHandlePrefilter(w, DL)) b.CreateCall(inc, {w, slot});
+    SmallVector<uint64_t, 8> offsets;
+    alaska::handleWords(b, v, words, &offsets);
+    for (unsigned k = 0; k < words.size(); k++)
+      if (!alaska::wordFailsHandlePrefilter(words[k], DL)) {
+        // A compress-store packs the lanes it writes.
+        Value *at = packed ? b.CreateGEP(b.getPtrTy(), slot, lanesBelow(b, packed, k))
+            : offsets[k] ? b.CreateConstInBoundsGEP1_64(b.getInt8Ty(), slot, offsets[k]) : slot;
+        b.CreateCall(inc, {words[k], at});
+      }
+  }
+
+  // How many lanes of `mask` below `k` are on.
+  static Value *lanesBelow(IRBuilder<> &b, Value *mask, unsigned k) {
+    unsigned n = cast<FixedVectorType>(mask->getType())->getNumElements();
+    auto *t = b.getIntNTy(std::max(n, 8u));
+    Value *bits = b.CreateZExt(b.CreateBitCast(mask, b.getIntNTy(n)), t);
+    bits = b.CreateAnd(bits, ConstantInt::get(t, APInt::getLowBitsSet(t->getBitWidth(), k)));
+    return b.CreateZExtOrTrunc(b.CreateUnaryIntrinsic(Intrinsic::ctpop, bits), b.getInt64Ty());
   }
 
   // The handle a (translated) copy operand points into: the alaska_translate under

@@ -29,9 +29,9 @@ int main(void) {
 // An integer store of a handle: ALASKA_REFCOUNT_STORE_DESIGN a counts it (an integer store
 // increments what it stores), the other designs do not, so there it is counted by hand.
 #if ALASKA_REFCOUNT_STORE_DESIGN_A
-#define COUNT_INT_STORE(h) ((void)(h))
+#define COUNT_INT_STORE(h, slot) ((void)(h))
 #else
-#define COUNT_INT_STORE(h) alaska_inc_refcount(h)
+#define COUNT_INT_STORE(h, slot) alaska_inc_refcount_slot(h, (void *)(slot))
 #endif
 
 static unsigned long now_ms(void) { return alaska_timestamp() / 1000000UL; }
@@ -47,8 +47,8 @@ __attribute__((noinline)) static void *build_garbage_cycle(void) {
   volatile uintptr_t *bb = (volatile uintptr_t *)alaska_translate(b);
   ba[0] = (uintptr_t)b;
   bb[0] = (uintptr_t)a;
-  COUNT_INT_STORE(b);
-  COUNT_INT_STORE(a);
+  COUNT_INT_STORE(b, &ba[0]);
+  COUNT_INT_STORE(a, &bb[0]);
   alaska_inc_refcount(a); alaska_dec_refcount(a);
   alaska_inc_refcount(b); alaska_dec_refcount(b);
   return a;
