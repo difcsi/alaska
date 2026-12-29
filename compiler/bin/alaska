@@ -142,6 +142,7 @@ do
       -shared)
         COLLECT_CLANG_ARGS+=("$1")
         LINK_FLAGS+=("$1")
+        OPT_ARGS+=(--shared)
         shift
         ;;
 			-b|--baseline)
