@@ -111,9 +111,8 @@ EscapeInfo analyzeEscape(Value *root, const std::set<std::string> *hints,
       }
 
       // Conservatively, an object accessed by an atomic read-modify-write is neither
-      // promoted (StackPromote) nor kept raw (Replacement): the refcount barriers do
-      // not count a handle it stores, and the collector scans the stack for handles but
-      // not a promoted object.
+      // promoted (StackPromote) nor kept raw (Replacement): it may store a handle, which
+      // the refcount barriers do not count in a region kept raw.
       if (auto *rmw = dyn_cast<AtomicRMWInst>(I)) {
         if (rmw->getPointerOperand() == V) info.unsafe = true;
         else info.taken = true;

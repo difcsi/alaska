@@ -220,6 +220,30 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
     maskedToInstrument.push_back({&I, *m});
   }
 
+  // Exchanges, whose returned value is dec'd, and compare-and-swaps: the old value is dec'd if
+  // they succeed (with the full barrier), and the new one, inc'd before, if they fail.
+  std::vector<std::pair<Instruction *, Value *>> atomicsToInstrument;
+
+  void recordAtomic(Instruction &I, Value *slot) {
+    auto *underlying = underlyingThroughTranslate(slot);
+    if (isa<AllocaInst>(underlying)) return;
+    if (auto *arg = dyn_cast<Argument>(underlying))
+      if (arg->hasStructRetAttr()) return;
+    if (alaska::mayBeKeptRaw(slot)) return;
+    atomicsToInstrument.push_back({&I, slot});
+  }
+
+  void visitAtomicRMWInst(llvm::AtomicRMWInst &I) {
+    if (I.getOperation() == AtomicRMWInst::Xchg &&
+        alaska::storeBarrier(&I, I.getType()) == alaska::StoreBarrier::Full)
+      recordAtomic(I, I.getPointerOperand());
+  }
+
+  void visitAtomicCmpXchgInst(llvm::AtomicCmpXchgInst &I) {
+    if (alaska::storeMayHoldHandle(&I, I.getNewValOperand()->getType()))
+      recordAtomic(I, I.getPointerOperand());
+  }
+
   void visitStoreInst(llvm::StoreInst &I) {
     auto valueOperand = I.getValueOperand();
     auto pointerOperand = I.getPointerOperand();
@@ -291,7 +315,7 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
   }
 
   void instrument() {
-    if (toInstrument.empty() && maskedToInstrument.empty()) return;
+    if (toInstrument.empty() && maskedToInstrument.empty() && atomicsToInstrument.empty()) return;
 
     // Get or insert the runtime function: void alaska_dec_refcount_slot(void *handle, void *slot).
     // It skips a slot on the thread's stack (an out-parameter's), which the checks above can't see.
@@ -306,6 +330,20 @@ class RefcountDecVisitor : public llvm::InstVisitor<RefcountDecVisitor> {
       SmallVector<Value *, 8> words;
       alaska::handleWords(builder, alaska::maskedStoreOld(builder, m), words);
       for (auto *w : words) builder.CreateCall(decRefcountFunc, {w, m.ptr});
+    }
+
+    for (auto [inst, slot] : atomicsToInstrument) {
+      IRBuilder<> builder(inst->getNextNode());
+      Value *dropped = inst;
+      if (auto *cx = dyn_cast<AtomicCmpXchgInst>(inst)) {
+        Value *old = cx->getCompareOperand(), *val = cx->getNewValOperand();
+        if (alaska::storeBarrier(cx, val->getType()) != alaska::StoreBarrier::Full)
+          old = Constant::getNullValue(val->getType());
+        dropped = builder.CreateSelect(builder.CreateExtractValue(cx, 1), old, val);
+      }
+      SmallVector<Value *, 4> words;
+      alaska::handleWords(builder, dropped, words);
+      for (auto *w : words) builder.CreateCall(decRefcountFunc, {w, slot});
     }
 
     for (auto [storeInst, pointer] : toInstrument) {
@@ -354,6 +392,7 @@ llvm::PreservedAnalyses RefcountDecPass::run(llvm::Module &M, llvm::ModuleAnalys
     }
     // A copy function's calls are counted where they are made (see RefcountInc).
     if (alaska::copyCallArgs(F.getName())) continue;
+    if (alaska::isRefcountBarrier(F.getName())) continue;
 
     // Per-function analyses for the first-store-into-fresh-allocation elision.
     llvm::DominatorTree DT(F);
