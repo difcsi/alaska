@@ -334,13 +334,14 @@ namespace alaska {
       memset((char *)data + copy_size, 0, slot - copy_size);
     };
 
-    // liballocs' insert ends the slot of an object with a handle, and is just past the bytes of a
-    // huge one (a malloc-backed one has none).
+    // liballocs' insert ends the slot of an object with a handle, and is past the bytes of a huge
+    // one, aligned (a malloc-backed one has none).
     auto copy_insert = [&] {
       if (ALASKA_LIBALLOCS_INSERT_RESERVE == 0) return;
       if ((not old_was_handle or new_data_is_huge) and not this->runtime.heap.huge_allocator.has_reserve()) return;
-      size_t from = old_was_handle ? original_size - ALASKA_LIBALLOCS_INSERT_RESERVE : original_size;
-      size_t to = new_data_is_huge ? new_size
+      size_t from = old_was_handle ? original_size - ALASKA_LIBALLOCS_INSERT_RESERVE
+          : HugeObjectAllocator::reserve_offset(original_size);
+      size_t to = new_data_is_huge ? HugeObjectAllocator::reserve_offset(new_size)
           : this->runtime.heap.pt.get_unaligned(new_data)->size_of(new_data) - ALASKA_LIBALLOCS_INSERT_RESERVE;
       memcpy((char *)new_data + to, (char *)original_data + from, ALASKA_LIBALLOCS_INSERT_RESERVE);
     };
