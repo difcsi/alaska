@@ -96,14 +96,24 @@ jobs:
   # brings liballocs' build dependencies, opam's OCaml 5.1.0 and a musl mirror. The checkout lives
   # beside the workspace, which other jobs and branches share and actions/checkout cleans, and its
   # build is kept while its commit, tools/liballocs.sh and the toolchain stay the same and the last
-  # run passed; otherwise it is cleaned out and rebuilt.
+  # run passed; otherwise it is cleaned out and rebuilt. Once per free (ALASKA_REFCOUNT_FREE):
+  # conservative, and typed (by the liballocs type of the object, with the tbaa store design).
+  # The legs run one after the other (max-parallel 1): they share that checkout and its cache,
+  # and the second leg keeps the build the first one left.
   liballocs:
     needs: runtime
     runs-on: [self-hosted, alaska]
     container: localhost:5000/alaska-ci:liballocs-2
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        free: [conservative, typed]
     env:
       PRESET: refcount-gc-anchorage
+      BUILD: build/refcount-gc-anchorage-${{ matrix.free }}
+      FREE: ${{ matrix.free }}
     steps:
       - uses: actions/checkout@v5
 
@@ -129,18 +139,19 @@ jobs:
           echo "CI_CACHE=$cache" >> "$GITHUB_ENV"; echo "LIBALLOCS_SRC=$la" >> "$GITHUB_ENV"
 
       - name: Configure
-        run: >
-          cmake --preset $PRESET -DALASKA_ENABLE_TESTING=ON -DALASKA_ENABLE_LIBALLOCS=ON
-          -DALASKA_LIBALLOCS_SOURCE="$LIBALLOCS_SRC" -DLIBALLOCS_BUILD_JOBS=$(nproc)
+        run: |
+          typed=; [ "$FREE" = typed ] && typed="-DALASKA_REFCOUNT_STORE_DESIGN=tbaa -DALASKA_REFCOUNT_FREE=typed"
+          cmake --preset $PRESET -B $BUILD -DALASKA_ENABLE_TESTING=ON -DALASKA_ENABLE_LIBALLOCS=ON \
+            -DALASKA_LIBALLOCS_SOURCE="$LIBALLOCS_SRC" -DLIBALLOCS_BUILD_JOBS=$(nproc) $typed
 
       - name: Compile
-        run: cmake --build --preset $PRESET --target install -j $(nproc)
+        run: cmake --build $BUILD --target install -j $(nproc)
 
       - name: Run Tests
-        run: ctest --test-dir build/$PRESET/runtime --output-on-failure --no-tests=error -j $(nproc)
+        run: ctest --test-dir $BUILD/runtime --output-on-failure --no-tests=error -j $(nproc)
 
       - name: Run Compiled Tests
-        run: cmake --build --preset $PRESET --target compiled-tests
+        run: cmake --build $BUILD --target compiled-tests
 
       # Only a build that passed is kept for the next run.
       - name: Keep the liballocs build

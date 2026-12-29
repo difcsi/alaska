@@ -29,6 +29,14 @@ int main(void) {
 #define POLL_MS 20
 #define MASK 0x5a5a5a5a5a5a5a5aUL
 
+// The plain driver's objects are untyped: under the typed free the collector sees no edge
+// between them, and must keep the cycle, each member's count as it was.
+#if ALASKA_REFCOUNT_FREE_TYPED
+#define FREED 0
+#else
+#define FREED CYCLE_LEN
+#endif
+
 // An integer store of a handle: ALASKA_REFCOUNT_STORE_DESIGN a counts it (an integer store
 // increments what it stores), the other designs do not, so there it is counted by hand.
 #if ALASKA_REFCOUNT_STORE_DESIGN_A
@@ -39,6 +47,7 @@ int main(void) {
 
 static volatile uintptr_t g_h;
 static uintptr_t g_target;  // the held object's handle ^ MASK
+static uintptr_t g_cycle[CYCLE_LEN];  // the cycle's, ^ MASK
 static volatile int g_listed;
 
 static unsigned long now_ms(void) { return alaska_timestamp() / 1000000UL; }
@@ -57,6 +66,8 @@ __attribute__((noinline)) static void build(void) {
   at(h)[0] = (uintptr_t)a;
   COUNT_INT_STORE(a);
   g_h = (uintptr_t)h;
+  g_cycle[0] = (uintptr_t)a ^ MASK;
+  g_cycle[1] = (uintptr_t)b ^ MASK;
 }
 
 __attribute__((noinline)) static unsigned long count_of_a(void) {
@@ -126,20 +137,28 @@ int main(void) {
   unsigned long freed = 0;
   int bad = collect_holding(&freed);
   unsigned long proved = alaska_cycles_collected() - before;
-  if (freed != CYCLE_LEN) {
+  if (freed != FREED) {
     fprintf(stderr,
-        "[forced_collect] FAIL: the call freed %lu of the cycle's %d members (%lu proved "
+        "[forced_collect] FAIL: the call freed %lu of the cycle's %d members, not %d (%lu proved "
         "garbage)\n",
-        freed, CYCLE_LEN, proved);
+        freed, CYCLE_LEN, FREED, proved);
     return 1;
   }
+#if ALASKA_REFCOUNT_FREE_TYPED
+  for (int i = 0; i < CYCLE_LEN; i++) {
+    unsigned long count = alaska_get_refcount((void *)(g_cycle[i] ^ MASK));
+    if (count == 1) continue;
+    fprintf(stderr, "[forced_collect] FAIL: member %d of the untyped cycle: count %lu, not 1\n", i, count);
+    return 1;
+  }
+#endif
   if (bad) {
     fprintf(stderr,
         "[forced_collect] FAIL: the call reclaimed an object at refcount 0 that the caller's "
         "stack held\n");
     return 1;
   }
-  printf("[forced_collect] PASS: the call freed the %d-member cycle\n", CYCLE_LEN);
+  printf("[forced_collect] PASS: the call freed %d of the %d-member cycle\n", FREED, CYCLE_LEN);
   return 0;
 }
 
