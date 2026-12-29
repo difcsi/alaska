@@ -28,8 +28,7 @@ static inline void *backing_base(void *result) {
 }
 
 void alaska_liballocs_allocated(void *handle) {
-  // The trailer is written through the base after a site cache miss has asked liballocs:
-  // hold the object there.
+  // The trailer is written through the base: hold the object there.
   alaska::Hold hold(handle);
   alaska_liballocs_type_object(backing_base(handle), 0);
 }
@@ -37,7 +36,7 @@ void alaska_liballocs_allocated(void *handle) {
 void alaska_liballocs_reallocated(void *handle, int was_handle) {
   // hrealloc carries the trailer across, if there is one (a malloc-backed huge object has none).
   bool had_trailer = was_handle || alaska::Runtime::get().heap.huge_allocator.has_reserve();
-  // The realloc site's type, if it has one; else the type the trailer carried across.
+  // Its site is the realloc's now; who holds it came across in the trailer.
   alaska::Hold hold(handle);
   alaska_liballocs_type_object(backing_base(handle), had_trailer);
 }
