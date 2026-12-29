@@ -47,7 +47,8 @@ namespace alaska {
   // ck::set chains a node per entry, so every insert -- and every entry again on
   // each rehash -- was an internal allocation, whose first-fit search slows as
   // such nodes pile up: buffering N candidates cost O(N^2). This allocates only
-  // when it grows.
+  // when it grows. An entry can carry a tag of up to 7, in the low bits a Mapping's
+  // address leaves clear.
   class CandidateSet {
    public:
     CandidateSet() = default;
@@ -55,16 +56,26 @@ namespace alaska {
     CandidateSet(const CandidateSet &) = delete;
     CandidateSet &operator=(const CandidateSet &) = delete;
 
-    bool add(alaska::Mapping *m);  // false if already present
+    bool add(alaska::Mapping *m, unsigned tag = 0);  // false if already present
+    void set(alaska::Mapping *m, unsigned tag);      // add it, or change its tag
+    unsigned tag(alaska::Mapping *m) const;          // 0 if absent
     bool contains(alaska::Mapping *m) const;
     bool remove(alaska::Mapping *m);  // false if absent
     void clear(void);
     size_t size(void) const { return live; }
+    template <typename F>
+    void each(F f) const {
+      for (size_t i = 0; i < cap; i++)
+        if (is_entry(slots[i])) f(entry(slots[i]));
+    }
 
    private:
+    static constexpr uintptr_t kTombstone = 1;
+    static alaska::Mapping *entry(uintptr_t s) { return (alaska::Mapping *)(s & ~7UL); }
+    static bool is_entry(uintptr_t s) { return entry(s) != nullptr; }
     size_t probe(alaska::Mapping *m) const;
     void grow(void);
-    alaska::Mapping **slots = nullptr;  // nullptr: empty; kTombstone: removed
+    uintptr_t *slots = nullptr;         // 0: empty; kTombstone: removed
     size_t cap = 0;                     // a power of two
     size_t used = 0;                    // live + tombstones; < cap, so probes end
     size_t live = 0;
@@ -194,7 +205,7 @@ namespace alaska {
     // (empty between collections).
     ck::vec<alaska::Mapping *> roots;       // drained candidate roots
     CandidateSet buffered;                  // membership test for `roots`
-    ck::map<alaska::Mapping *, Color> colors;  // only ever holds non-Black entries
+    CandidateSet colors;                    // tagged with the color; never Black
 
     // Scratch buffers reused by every collect() traversal so trial deletion
     // allocates nothing per node (vs. a fresh work-stack per root and a heap-boxed
@@ -208,7 +219,7 @@ namespace alaska {
 
     size_t num_collected = 0;
     ck::vec<alaska::Mapping *> uncounted_roots;  // kept live by is_root alone
-    ck::set<alaska::Mapping *> watched_roots;    // see recheck_roots
+    CandidateSet watched_roots;                  // see recheck_roots
   };
 
 }  // namespace alaska

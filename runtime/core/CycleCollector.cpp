@@ -42,17 +42,15 @@ namespace alaska {
 
   using Color = CycleCollector::Color;
 
-  static alaska::Mapping *const kTombstone = (alaska::Mapping *)1;
-
   // Index of m's slot, else of the first reusable slot on its probe path.
   size_t CandidateSet::probe(alaska::Mapping *m) const {
     size_t mask = cap - 1;
     size_t i = (size_t)((((uintptr_t)m >> 3) * 0x9E3779B97F4A7C15ULL) >> 32) & mask;
     size_t reuse = cap;
     while (true) {
-      auto *s = slots[i];
-      if (s == m) return i;
-      if (s == nullptr) return reuse != cap ? reuse : i;
+      auto s = slots[i];
+      if (entry(s) == m) return i;
+      if (s == 0) return reuse != cap ? reuse : i;
       if (s == kTombstone && reuse == cap) reuse = i;
       i = (i + 1) & mask;
     }
@@ -62,36 +60,42 @@ namespace alaska {
   void CandidateSet::grow(void) {
     size_t n = 16;
     while (n < (live + 1) * 2) n *= 2;
-    auto **old = slots;
+    auto *old = slots;
     size_t old_cap = cap;
-    slots = (alaska::Mapping **)alaska_internal_calloc(n, sizeof(alaska::Mapping *));
+    slots = (uintptr_t *)alaska_internal_calloc(n, sizeof(uintptr_t));
     cap = n;
     used = live;
-    for (size_t j = 0; j < old_cap; j++) {
-      auto *s = old[j];
-      if (s == nullptr || s == kTombstone) continue;
-      size_t i = probe(s);
-      slots[i] = s;
-    }
+    for (size_t j = 0; j < old_cap; j++)
+      if (is_entry(old[j])) slots[probe(entry(old[j]))] = old[j];
     if (old) alaska_internal_free(old);
   }
 
-  bool CandidateSet::add(alaska::Mapping *m) {
+  bool CandidateSet::add(alaska::Mapping *m, unsigned tag) {
     if ((used + 1) * 4 > cap * 3) grow();
     size_t i = probe(m);
-    if (slots[i] == m) return false;
-    if (slots[i] == nullptr) used++;
-    slots[i] = m;
+    if (is_entry(slots[i])) return false;
+    if (slots[i] == 0) used++;
+    slots[i] = (uintptr_t)m | tag;
     live++;
     return true;
   }
 
-  bool CandidateSet::contains(alaska::Mapping *m) const { return cap != 0 && slots[probe(m)] == m; }
+  void CandidateSet::set(alaska::Mapping *m, unsigned tag) {
+    if (not add(m, tag)) slots[probe(m)] = (uintptr_t)m | tag;
+  }
+
+  unsigned CandidateSet::tag(alaska::Mapping *m) const {
+    if (live == 0) return 0;
+    auto s = slots[probe(m)];
+    return entry(s) == m ? s & 7 : 0;
+  }
+
+  bool CandidateSet::contains(alaska::Mapping *m) const { return live != 0 && entry(slots[probe(m)]) == m; }
 
   bool CandidateSet::remove(alaska::Mapping *m) {
-    if (cap == 0) return false;
+    if (live == 0) return false;
     size_t i = probe(m);
-    if (slots[i] != m) return false;
+    if (entry(slots[i]) != m) return false;
     slots[i] = kTombstone;
     live--;
     return true;
@@ -110,9 +114,7 @@ namespace alaska {
   }
 
   Color CycleCollector::color_of(alaska::Mapping *m) const {
-    auto it = colors.find(m);
-    if (it == colors.end()) return Color::Black;
-    return (*it).value;
+    return (Color)colors.tag(m);
   }
 
   void CycleCollector::set_color(alaska::Mapping *m, Color c) {
@@ -121,7 +123,7 @@ namespace alaska {
     if (c == Color::Black) {
       colors.remove(m);
     } else {
-      colors.set(m, c);
+      colors.set(m, (unsigned)c);
     }
   }
 
@@ -291,7 +293,7 @@ namespace alaska {
 
   void CycleCollector::recheck_roots(void) {
     ck::vec<alaska::Mapping *> gone;
-    for (auto *s : watched_roots) {
+    watched_roots.each([&](alaska::Mapping *s) {
       // Freed, recycled or at 0 (the zero-refcount set has it then), or still a
       // root: done with it, or not yet. A recycled slot made a candidate is only
       // a wasted trace.
@@ -300,7 +302,7 @@ namespace alaska {
       } else if (!is_root(s) && try_register_candidate(s)) {
         gone.push(s);
       }
-    }
+    });
     for (auto *s : gone)
       watched_roots.remove(s);
   }
@@ -399,6 +401,8 @@ namespace alaska {
         collect_white(tc, s, to_free);
       }
     }
+
+    if (colors.size() == 0) colors.clear();
 
     // A cycle that only a pin or a global kept alive this time is garbage once it goes,
     // with no count changing to make it a candidate again: watch its root.

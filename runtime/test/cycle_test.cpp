@@ -360,6 +360,44 @@ TEST_F(CycleTest, HeapGarbageCycleIsCollected) {
 }
 
 
+// The collector's table against a std::map: entries, their tags, removal, growth.
+TEST(CandidateSetTest, MatchesAMap) {
+  static alaska::Mapping pool[3000];
+  alaska::CandidateSet set;
+  std::map<alaska::Mapping *, unsigned> model;
+  unsigned long x = 1;
+  auto next = [&](unsigned long n) { x = x * 6364136223846793005UL + 1442695040888963407UL; return (x >> 33) % n; };
+  for (int step = 0; step < 200000; step++) {
+    auto *m = &pool[next(3000)];
+    unsigned tag = next(8);
+    switch (next(8)) {
+      case 0:
+        ASSERT_EQ(set.add(m, tag), model.emplace(m, tag).second);
+        break;
+      case 1:
+      case 2:
+        set.set(m, tag);
+        model[m] = tag;
+        break;
+      case 3:
+      case 4:
+        ASSERT_EQ(set.remove(m), model.erase(m) == 1);
+        break;
+      case 5:
+        if (next(20000) == 0) set.clear(), model.clear();
+        break;
+      default:
+        ASSERT_EQ(set.contains(m), model.count(m) == 1);
+        ASSERT_EQ(set.tag(m), model.count(m) ? model[m] : 0u);
+    }
+    ASSERT_EQ(set.size(), model.size());
+  }
+  std::map<alaska::Mapping *, unsigned> seen;
+  set.each([&](alaska::Mapping *m) { seen[m] = set.tag(m); });
+  ASSERT_EQ(seen, model);
+}
+
+
 // A handle that is forgotten (freed through the normal path) before collection
 // must not be treated as a candidate.
 TEST_F(CycleTest, ForgottenHandleIsDropped) {
