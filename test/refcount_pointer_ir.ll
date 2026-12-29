@@ -1,5 +1,6 @@
 ; Input to refcount_tbaa_ir.sh: in the pointer store design no integer store takes a
-; barrier, whatever its !tbaa (plain_*); under --refcount-int-stores, in every design,
+; barrier, whatever its !tbaa (plain_*), but an atomic one that may be of a pointer
+; (full_*atomic*); under --refcount-int-stores, in every design,
 ; each integer store into the heap that can hold a handle takes both, but the increment
 ; of a word whose known bits fail the handle prefilter (elide_*).
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -58,9 +59,23 @@ define void @plain_atomic_long(ptr %d, i64 %v) {
   ret void
 }
 
-define void @plain_atomic_self_copy(ptr %d) {
+define void @full_atomic_self_copy(ptr %d) {
   %v = load atomic i64, ptr %d seq_cst, align 8
   store atomic i64 %v, ptr %d seq_cst, align 8
+  ret void
+}
+
+; Integer data: loaded as a long, and a sum with it.
+define void @plain_atomic_xchg_long(ptr %d, ptr %s) {
+  %v = load i64, ptr %s, align 8, !tbaa !10
+  %o = atomicrmw xchg ptr %d, i64 %v seq_cst, align 8
+  ret void
+}
+
+define void @plain_atomic_cas_long(ptr %d) {
+  %e = load i64, ptr %d, align 8, !tbaa !10
+  %v = add i64 %e, 1
+  %o = cmpxchg ptr %d, i64 %e, i64 %v seq_cst seq_cst, align 8
   ret void
 }
 

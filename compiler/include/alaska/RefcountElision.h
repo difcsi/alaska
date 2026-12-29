@@ -184,14 +184,38 @@ inline bool builtFromNonHandles(const llvm::Value *v,
 // pointer-sized struct as an i64, the vectorisers pointers as <N x i64>): which barrier
 // it takes is the rule of the store design the build is configured with
 // (ALASKA_REFCOUNT_STORE_DESIGN), intStoreBarrier; under countIntStores the full barrier.
-// The value is a store's, or a masked store's first argument.
+// The value is a store's, a masked store's first argument, or the new value of an exchange or a
+// compare-and-swap. An atomic one takes the full barrier in every design if it may be of a
+// pointer (atomicMayHoldPointer).
 enum class StoreBarrier { None, IncOnly, Full };
 
-// The value a store or masked store `I` writes.
+// The value a store, masked store, exchange or compare-and-swap `I` writes.
 inline const llvm::Value *storedValue(const llvm::Instruction *I) {
   using namespace llvm;
   if (auto *st = dyn_cast<StoreInst>(I)) return st->getValueOperand();
+  if (auto *rmw = dyn_cast<AtomicRMWInst>(I)) return rmw->getValOperand();
+  if (auto *cx = dyn_cast<AtomicCmpXchgInst>(I)) return cx->getNewValOperand();
   return cast<CallBase>(I)->getArgOperand(0);
+}
+
+// Can the atomic store, exchange or compare-and-swap `I` of an integer be one of a pointer?
+// clang writes both alike, and the builtins without !tbaa: judged by the values then. A null
+// may clear a pointer slot; a compare-and-swap to null has the pointer it compares with.
+inline bool atomicMayHoldPointer(const llvm::Instruction *I) {
+  using namespace llvm;
+  if (!I->isAtomic() || tbaaKind(I) == TbaaKind::Scalar) return false;
+  if (tbaaKind(I) == TbaaKind::Pointer) return true;
+  auto *v = storedValue(I);
+  auto *cx = dyn_cast<AtomicCmpXchgInst>(I);
+  if (!cx && isa<Constant>(v) && cast<Constant>(v)->isNullValue()) return true;
+  SmallPtrSet<const Value *, 16> seen;
+  return !builtFromNonHandles(v, seen) || (cx && !builtFromNonHandles(cx->getCompareOperand(), seen));
+}
+
+// The runtime's own increment and decrement, linked into the module before the barrier passes
+// (runtime/core/translate.cpp): their compare-and-swaps are of counts.
+inline bool isRefcountBarrier(llvm::StringRef n) {
+  return n.startswith("alaska_inc_refcount") || n.startswith("alaska_dec_refcount");
 }
 
 }  // namespace alaska
@@ -206,13 +230,14 @@ inline const llvm::Value *storedValue(const llvm::Instruction *I) {
 namespace alaska {
 
 #if !ALASKA_REFCOUNT_STORE_DESIGN_TBAA && !ALASKA_REFCOUNT_STORE_DESIGN_A
-// ALASKA_REFCOUNT_STORE_DESIGN=pointer: only stores of pointers are counted.
+// ALASKA_REFCOUNT_STORE_DESIGN=pointer: no other integer store is counted.
 inline StoreBarrier intStoreBarrier(const llvm::Instruction *) { return StoreBarrier::None; }
 #endif
 
 inline StoreBarrier storeBarrier(const llvm::Instruction *I, llvm::Type *t) {
   if (!typeMayHoldHandle(t)) return StoreBarrier::None;
-  if (t->isPtrOrPtrVectorTy() || countIntStores()) return StoreBarrier::Full;
+  if (t->isPtrOrPtrVectorTy() || countIntStores() || atomicMayHoldPointer(I))
+    return StoreBarrier::Full;
   return intStoreBarrier(I);
 }
 

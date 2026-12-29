@@ -56,7 +56,25 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
   // barrier kind).
   std::vector<std::pair<Instruction *, alaska::MaskedStore>> maskedToInstrument;
 
+  // Exchanges and compare-and-swaps: the new value is inc'd before them, so that no barrier
+  // finds it uncounted in the slot. RefcountDec gives it back where a compare-and-swap fails.
+  std::vector<std::pair<Instruction *, Value *>> atomicsToInstrument;
+
   RefcountIncVisitor(llvm::Module *M) : M(M) {}
+
+  void recordAtomic(Instruction &I, Value *slot, Value *val) {
+    if (!alaska::storeMayHoldHandle(&I, val->getType()) || skipSlot(slot)) return;
+    atomicsToInstrument.push_back({&I, slot});
+  }
+
+  void visitAtomicRMWInst(llvm::AtomicRMWInst &I) {
+    if (I.getOperation() == AtomicRMWInst::Xchg)
+      recordAtomic(I, I.getPointerOperand(), I.getValOperand());
+  }
+
+  void visitAtomicCmpXchgInst(llvm::AtomicCmpXchgInst &I) {
+    recordAtomic(I, I.getPointerOperand(), I.getNewValOperand());
+  }
 
   // PinTracking has replaced sret on a statepoint's arguments with the slot's size.
   void recordSret(CallBase &I) {
@@ -201,7 +219,7 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
 
   void instrument() {
     if (toInstrument.empty() && copiesToInstrument.empty() && sretsToInstrument.empty() &&
-        maskedToInstrument.empty()) return;
+        maskedToInstrument.empty() && atomicsToInstrument.empty()) return;
 
     auto &ctx = M->getContext();
     auto voidTy = Type::getVoidTy(ctx);
@@ -217,6 +235,9 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     // a handle.
     for (auto [storeInst, value] : toInstrument)
       incWords(storeInst, value, incRefcountFunc, storeInst->getPointerOperand());
+
+    for (auto [inst, slot] : atomicsToInstrument)
+      incWords(inst, const_cast<Value *>(alaska::storedValue(inst)), incRefcountFunc, slot);
 
     for (auto &[inst, m] : maskedToInstrument) {
       IRBuilder<> builder(inst);
@@ -390,6 +411,7 @@ llvm::PreservedAnalyses RefcountIncPass::run(llvm::Module &M, llvm::ModuleAnalys
     // A copy function's calls are counted where they are made (visitCallInst); its
     // own stores would count the copy again.
     if (alaska::copyCallArgs(F.getName())) continue;
+    if (alaska::isRefcountBarrier(F.getName())) continue;
 
     RefcountIncVisitor visitor(&M);
     visitor.visit(F);
