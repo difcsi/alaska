@@ -26,3 +26,11 @@ int escape_vfill(int n, ...) {
 }
 
 long escape_fill(char *p, int n) { return fill_raw(p, n); }
+
+// Shims that take handles: 1 for a handle, 0 for an address.
+int escape_shim(void *p) { return (intptr_t)p < 0; }
+int escape_plain(void *p) { return (intptr_t)p < 0; }
+
+struct escape_big { long v[8]; };
+// The struct is copied to the stack, the pointer is not touched.
+long escape_shim_byval(struct escape_big b, void *p) { return (intptr_t)p < 0 ? b.v[0] + b.v[7] : -1; }

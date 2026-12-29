@@ -70,6 +70,10 @@ struct alaska_blob_config {
 void alaska_blob_init(struct alaska_blob_config *cfg);
 void alaska_blob_fini(struct alaska_blob_config *cfg);
 
+// On the declaration of a function alaska does not compile: calls to it by name pass handles,
+// not addresses. The function must translate what it dereferences.
+#define ALASKA_TAKES_HANDLES __attribute__((section(".text.alaska.takes_handles")))
+
 // Not a good function to call. This is always an external function in the compiler's eyes
 extern void *__alaska_leak(void *);
 
