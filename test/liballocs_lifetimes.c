@@ -211,14 +211,19 @@ static void collected_held(const char *form, int policy) {
   report(form, ok && freed());
 }
 
-// Freed by the program but still counted, as by a proxy: the collector's, once it is not.
+// Freed by the program though still counted: freed, or as soon as the last client lets go.
 static void counted(void) {
   make(SMALL);
   ref();
   program_free();
+  report("counted", freed());
+  make(SMALL);
+  ref();
+  attach(client);
+  program_free();
   int ok = kept();
-  unref();
-  report("counted", ok && freed());
+  detach(client);
+  report("counted, held", ok && freed());
 }
 
 // A counted heap slot holding the object's handle, as p in p = realloc(p, n).
@@ -239,8 +244,7 @@ __attribute__((noinline)) static void free_stored(void) {
   hfree(s);
 }
 
-// Held, moved, and the slot the program had it in still counts it: the collector's, once the
-// client lets go.
+// Held, and moved out of a counted slot: freed once the client lets go.
 static void held_moved_stored(void) {
   make(SMALL);
   attach(client);

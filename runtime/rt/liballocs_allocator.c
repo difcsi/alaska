@@ -52,8 +52,6 @@ extern int alaska_stopped_the_world(void);
 extern void *alaska_handle_for(void *backing);
 /* rt/halloc.cpp */
 extern void alaska_hfree_now(void *ptr);
-/* rt/liballocs_halloc.cpp */
-extern int alaska_leave_to_collector(void *ptr);
 /* liballocs', newer than the rest */
 extern _Bool __liballocs_register_file_unload_callback(void (*fn)(const void *begin, const void *end));
 extern _Bool __liballocs_allocsite_file_is_known(const void *allocsite);
@@ -490,12 +488,10 @@ static unsigned long in_trailer(unsigned char policies)
 	return word;
 }
 
-int alaska_liballocs_let_go(void *backing_base, int referenced)
+int alaska_liballocs_let_go(void *backing_base)
 {
 	struct insert *ins = trailer_at(backing_base);
 	if (!ins) return 1;
-	/* The collector's, and the hold stays for it. */
-	if (referenced) return 0;
 	unsigned long manual = in_trailer(MANUAL_DEALLOCATION_FLAG);
 	unsigned long old = __atomic_fetch_and((unsigned long *) ins, ~manual,
 		__ATOMIC_ACQ_REL);
@@ -521,13 +517,6 @@ void alaska_liballocs_copy_type(void *new_base, void *old_base)
 static void free_unheld(struct allocated_chunk *start)
 {
 	void *handle = alaska_handle_for(start);
-	if (handle && alaska_leave_to_collector(handle))
-	{
-		/* Stored again since. */
-		__atomic_fetch_or((unsigned long *) trailer(start), in_trailer(MANUAL_DEALLOCATION_FLAG),
-			__ATOMIC_ACQ_REL);
-		return;
-	}
 	alaska_hfree_now(handle ? handle : start);
 }
 
