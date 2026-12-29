@@ -211,6 +211,7 @@ extern "C" LLVM_ATTRIBUTE_WEAK ::llvm::PassPluginLibraryInfo llvmGetPassPluginIn
 #if ALASKA_ENABLE_REFCOUNT
           REGISTER("alaska-refcount-inc", RefcountIncPass);
           REGISTER("alaska-refcount-dec", RefcountDecPass);
+          REGISTER("alaska-whole-pointers", AlaskaWholePointersPass);
 #endif
 
 

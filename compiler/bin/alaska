@@ -384,6 +384,9 @@ else
 	fi
 
   alaska-type-infer "${TMPFILE}"
+	if [[ " ${ALASKA_CFG_FLAGS[*]} " == *" -DALASKA_ENABLE_REFCOUNT=1 "* ]]; then
+		"${OPT_BIN}" --load-pass-plugin="${PFX}/lib/Alaska.so" --passes=alaska-whole-pointers "${TMPFILE}" -o "${TMPFILE}"
+	fi
 	"${OPT_BIN}" $OPT "${TBAA_FLAGS[@]}" "${TMPFILE}" -o "${TMPFILE}"
 
 	if [ "$BASELINE" == "true" ]; then

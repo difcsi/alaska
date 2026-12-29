@@ -149,6 +149,13 @@ class AlaskaArgumentTracePass : public llvm::PassInfoMixin<AlaskaArgumentTracePa
 
 
 #if ALASKA_ENABLE_REFCOUNT
+// Before the optimiser: copies a word that may be a pointer whole, as one, for RefcountInc to see.
+class AlaskaWholePointersPass : public llvm::PassInfoMixin<AlaskaWholePointersPass> {
+ public:
+  llvm::PreservedAnalyses run(llvm::Module &M, llvm::ModuleAnalysisManager &AM);
+  static bool isRequired() { return true; }
+};
+
 /**
  * RefcountIncPass - Increment refcount when a handle is written to memory.
  * This pass instruments stores of pointer values to insert calls to

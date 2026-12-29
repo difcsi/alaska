@@ -74,9 +74,8 @@ inline bool typeMayHoldHandle(llvm::Type *t) {
 // {parent, size, name, ...} in the new format.
 enum class TbaaKind { Pointer, Scalar, Unknown };
 
-inline TbaaKind tbaaKind(const llvm::Instruction *I) {
+inline TbaaKind tbaaKind(const llvm::MDNode *tag) {
   using namespace llvm;
-  auto *tag = I->getMetadata(LLVMContext::MD_tbaa);
   if (!tag || tag->getNumOperands() < 2) return TbaaKind::Unknown;
   auto *t = isa<MDNode>(tag->getOperand(0)) ? dyn_cast<MDNode>(tag->getOperand(1)) : tag;
   auto parent = [](const MDNode *n) -> const MDNode * {
@@ -94,6 +93,10 @@ inline TbaaKind tbaaKind(const llvm::Instruction *I) {
   for (const MDNode *n = t; n; n = parent(n))
     if (name(n) == "any pointer") return TbaaKind::Pointer;
   return TbaaKind::Scalar;
+}
+
+inline TbaaKind tbaaKind(const llvm::Instruction *I) {
+  return tbaaKind(I->getMetadata(llvm::LLVMContext::MD_tbaa));
 }
 
 // ALASKA_REFCOUNT_INT_STORES (alaska --refcount-int-stores) counts every integer store
