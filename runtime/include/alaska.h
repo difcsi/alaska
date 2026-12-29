@@ -39,6 +39,11 @@ extern size_t alaska_usable_size(void *ptr);
 // handles in the application as to avoid corrupting program state.
 extern void alaska_barrier(void);
 
+// Have barriers stop and scan the calling thread, until it ends. Threads made with pthread_create
+// after alaska is loaded are; another must call this before it runs code alaska compiled, or uses
+// the address of an object, as a language runtime's that loads alaska later. More than once is once.
+extern void alaska_join_thread(void);
+
 // Grab the current resident set size in kilobytes from the kernel
 extern long alaska_translate_rss_kb(void);
 
