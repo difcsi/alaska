@@ -78,33 +78,12 @@ void *alaska_liballocs_copy(void *handle, unsigned long new_size) {
   return copy;
 }
 
-// Is the object still referenced by a count, and so for the collector to free? A count that
-// drops to 0 brings it there by itself; one that never does may be a cycle's.
-extern "C" int alaska_leave_to_collector(void *ptr) {
-#if ALASKA_ENABLE_CYCLE_COLLECTION
-#if ALASKA_ENABLE_DEFER_RC
-  get_tc()->drain_inc();  // the count lacks this thread's logged increments
-#endif
-  // As alaska_dec_refcount_slow: no barrier frees the handle in between.
-  alaska::NoStopRegion ns;
-  auto *m = alaska::Mapping::from_handle_safe(ptr);
-  if (m == nullptr || !alaska::Runtime::get().handle_table.is_live_handle(m)) return 0;
-  if (m->get_refcount() == 0) return 0;
-  alaska::Runtime::get().cycle_collector.register_candidate(m);
-  return 1;
-#else
-  (void)ptr;
-  return 0;
-#endif
-}
-
 // The program's free. With liballocs loaded an object may have other holders, its lifetime
 // policies: then this only lets go of it, and whoever lets go last frees it.
 void hfree(void *ptr) {
   if (ptr != NULL && alaska_liballocs_lifetimes()) {
     alaska::Hold hold(ptr);
-    int referenced = alaska_leave_to_collector(ptr);
-    if (!alaska_liballocs_let_go(backing_base(ptr), referenced)) return;
+    if (!alaska_liballocs_let_go(backing_base(ptr))) return;
   }
   alaska_hfree_now(ptr);
 }
