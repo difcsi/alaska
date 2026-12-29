@@ -13,7 +13,8 @@ include_directories(
 if(ALASKA_ENABLE_REFCOUNT)
   set(ALASKA_REFCOUNT_PASS_SOURCES
     passes/RefcountInc.cpp
-    passes/RefcountDec.cpp)
+    passes/RefcountDec.cpp
+    passes/WholePointers.cpp)
 else()
   set(ALASKA_REFCOUNT_PASS_SOURCES "")
 endif()
