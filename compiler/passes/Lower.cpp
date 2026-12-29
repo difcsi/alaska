@@ -158,6 +158,14 @@ llvm::PreservedAnalyses AlaskaLowerPass::run(llvm::Module &M, llvm::ModuleAnalys
 
 
 
+  // Lower alaska.takes_handles
+  if (auto func = M.getFunction("alaska.takes_handles")) {
+    auto takesFunc = M.getOrInsertFunction("alaska_takes_handles", func->getFunctionType());
+    for (auto *call : collectCalls(M, "alaska.takes_handles")) {
+      call->setCalledFunction(takesFunc);
+    }
+  }
+
   // Lower alaska.release
   for (auto call : collectCalls(M, "alaska.release")) {
     to_delete.insert(call);

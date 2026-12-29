@@ -18,6 +18,7 @@
 #include <alaska/alaska.hpp>
 #include <alaska/rt/barrier.hpp>
 #include <alaska/EventCounters.hpp>
+#include <alaska/HandleCallees.hpp>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -334,12 +335,14 @@ static void fork_prepare(void) {
 #endif
   rt.fork_lock_thread_caches();
   alaska::barrier::fork_prepare();
+  alaska::handle_callees_lock();
   rt.fork_lock_allocators();
 }
 
 static void fork_parent(void) {
   auto &rt = alaska::Runtime::get();
   rt.fork_unlock_allocators();
+  alaska::handle_callees_unlock();
   alaska::barrier::fork_parent();
   rt.fork_unlock_thread_caches();
 #if ALASKA_BARRIER_THREAD_ENABLED
@@ -350,6 +353,7 @@ static void fork_parent(void) {
 static void fork_child(void) {
   auto &rt = alaska::Runtime::get();
   rt.fork_unlock_allocators();
+  alaska::handle_callees_unlock();
   alaska::barrier::fork_child();
   rt.fork_unlock_thread_caches();
 #if ALASKA_BARRIER_THREAD_ENABLED

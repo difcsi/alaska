@@ -70,6 +70,16 @@ struct alaska_blob_config {
 void alaska_blob_init(struct alaska_blob_config *cfg);
 void alaska_blob_fini(struct alaska_blob_config *cfg);
 
+// On the declaration of a function alaska does not compile: calls to it by name pass handles,
+// not addresses. The function must translate what it dereferences.
+#define ALASKA_TAKES_HANDLES __attribute__((section(".text.alaska.takes_handles")))
+
+// The same for calls through a function pointer, from when fn is added until it is removed (as it
+// must be before its code goes away). Adding it twice counts once.
+extern void alaska_add_handle_callee(void *fn);
+extern void alaska_remove_handle_callee(void *fn);
+extern int alaska_handle_callees;  // how many are registered
+
 // Not a good function to call. This is always an external function in the compiler's eyes
 extern void *__alaska_leak(void *);
 

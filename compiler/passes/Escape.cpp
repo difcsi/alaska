@@ -185,6 +185,11 @@ static bool mightBlock(llvm::Function &F) {
   return true;
 }
 
+// Declared ALASKA_TAKES_HANDLES (alaska.h)?
+static bool takesHandles(const llvm::Function &F) {
+  return F.getSection() == ".text.alaska.takes_handles";
+}
+
 llvm::PreservedAnalyses AlaskaEscapePass::run(llvm::Module &M, llvm::ModuleAnalysisManager &AM) {
   std::set<std::string> functions_to_ignore = {
       "__alaska_leak",
@@ -343,7 +348,7 @@ llvm::PreservedAnalyses AlaskaEscapePass::run(llvm::Module &M, llvm::ModuleAnaly
   // the tracked ones (see compiler/ldscripts). Code in other modules is a library to this one, as
   // it is to a direct call.
   for (auto &F : M) {
-    if (!F.empty() && !F.hasSection()) F.setSection(".text.alaska.untracked");
+    if (!F.empty() && (!F.hasSection() || takesHandles(F))) F.setSection(".text.alaska.untracked");
   }
   auto textBound = [&](const char *name) {
     auto *gv = cast<llvm::GlobalVariable>(M.getOrInsertGlobal(name, Type::getInt8Ty(M.getContext())));
@@ -462,6 +467,13 @@ llvm::PreservedAnalyses AlaskaEscapePass::run(llvm::Module &M, llvm::ModuleAnaly
       if (toLock.empty()) continue;
 
       auto releases = releasePoints(call);
+      // An unmanaged callee may be registered to take handles (alaska_add_handle_callee).
+      llvm::Value *registered = nullptr;
+      if (unmanagedCalls.find(call) != unmanagedCalls.end()) {
+        IRBuilder<> b(call);
+        auto takes = M.getOrInsertFunction("alaska.takes_handles", b.getInt32Ty(), b.getPtrTy());
+        registered = b.CreateIsNotNull(b.CreateCall(takes, {call->getCalledOperand()}));
+      }
       for (auto i : toLock) {
         auto arg = call->getArgOperand(i);
 
@@ -480,7 +492,14 @@ llvm::PreservedAnalyses AlaskaEscapePass::run(llvm::Module &M, llvm::ModuleAnaly
         for (auto *at : releases) {
           alaska::insertReleaseBefore(at, val);
         }
-        call->setArgOperand(i, translated);
+        // The translation holds the object during the call even if the callee gets the handle.
+        auto *callee = dyn_cast<llvm::Function>(call->getCalledOperand());
+        llvm::Value *passed = translated;
+        if (!call->isByValArgument(i) && i < call->getFunctionType()->getNumParams()) {
+          if (callee && takesHandles(*callee)) passed = val;
+          if (registered) passed = IRBuilder<>(call).CreateSelect(registered, val, translated);
+        }
+        call->setArgOperand(i, passed);
       }
     }
   }
