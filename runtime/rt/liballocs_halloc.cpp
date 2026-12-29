@@ -27,10 +27,13 @@ static inline void *backing_base(void *result) {
   return m->is_free() ? nullptr : m->get_pointer();
 }
 
-void alaska_liballocs_allocated(void *handle) {
+void alaska_liballocs_allocated(void *handle, unsigned long size) {
   // The trailer is written through the base: hold the object there.
   alaska::Hold hold(handle);
-  alaska_liballocs_type_object(backing_base(handle), 0);
+  if (auto *m = alaska::Mapping::from_handle_safe(handle))
+    alaska_liballocs_type_new(m->get_pointer(), alaska::AlignedSize(size + ALASKA_LIBALLOCS_INSERT_RESERVE));
+  else
+    alaska_liballocs_type_object(handle, 0);
 }
 
 void alaska_liballocs_reallocated(void *handle, int was_handle) {

@@ -350,6 +350,14 @@ static _Bool has_trailer(void *base)
 	return base && alaska_object_size(base) >= sizeof (struct insert);
 }
 
+/* The trailer, or NULL if there is none: one lookup of the size. */
+static struct insert *trailer_at(void *base)
+{
+	unsigned long size = base ? alaska_object_size(base) : 0;
+	return size < sizeof (struct insert) ? NULL : insert_for_chunk_and_caller_usable_size(base,
+		caller_usable_size_for_chunk_and_usable_size(base, size));
+}
+
 /* `now` but for its policies, which stay as they are: another thread may attach or detach one. */
 static void store_keeping_policies(struct insert *ins, struct insert now)
 {
@@ -388,16 +396,30 @@ static struct uniqtype *type_of(struct insert *ins)
 	}
 }
 
-void alaska_liballocs_type_object(void *backing_base, int is_realloc)
+static struct insert initial_insert(void)
 {
-	if (!live || !has_trailer(backing_base)) return;
-	struct insert *ins = trailer(backing_base);
-	/* A new object's slot may be recycled: its former occupant's policies are gone. */
-	struct insert now = { .initial = {
+	return (struct insert) { .initial = {
 		.alloc_site = (uintptr_t) __current_allocsite,
 		.unused = __atomic_load_n(&unloads, __ATOMIC_RELAXED),
 		.lifetime_policies = lifetimes ? MANUAL_DEALLOCATION_FLAG : 0
 	} };
+}
+
+void alaska_liballocs_type_new(void *backing_base, unsigned long size)
+{
+	if (!live) return;
+	struct insert *ins = insert_for_chunk_and_caller_usable_size(backing_base,
+		caller_usable_size_for_chunk_and_usable_size(backing_base, size));
+	*ins = initial_insert();
+	if (__builtin_expect(eager(), 0)) (void) type_of(ins);
+}
+
+void alaska_liballocs_type_object(void *backing_base, int is_realloc)
+{
+	struct insert *ins = live ? trailer_at(backing_base) : NULL;
+	if (!ins) return;
+	/* A new object's slot may be recycled: its former occupant's policies are gone. */
+	struct insert now = initial_insert();
 	if (is_realloc) store_keeping_policies(ins, now);
 	else *ins = now;
 	if (__builtin_expect(eager(), 0)) (void) type_of(ins);
@@ -470,11 +492,12 @@ static unsigned long in_trailer(unsigned char policies)
 
 int alaska_liballocs_let_go(void *backing_base, int referenced)
 {
-	if (!has_trailer(backing_base)) return 1;
+	struct insert *ins = trailer_at(backing_base);
+	if (!ins) return 1;
 	/* The collector's, and the hold stays for it. */
 	if (referenced) return 0;
 	unsigned long manual = in_trailer(MANUAL_DEALLOCATION_FLAG);
-	unsigned long old = __atomic_fetch_and((unsigned long *) trailer(backing_base), ~manual,
+	unsigned long old = __atomic_fetch_and((unsigned long *) ins, ~manual,
 		__ATOMIC_ACQ_REL);
 	/* Without the hold it was let go of before, and its last holder frees it. */
 	return (old & in_trailer(0xf)) == manual;
@@ -482,8 +505,8 @@ int alaska_liballocs_let_go(void *backing_base, int referenced)
 
 int alaska_liballocs_held(void *backing_base)
 {
-	if (!lifetimes || !has_trailer(backing_base)) return 0;
-	return trailer(backing_base)->common.lifetime_policies != MANUAL_DEALLOCATION_FLAG;
+	struct insert *ins = lifetimes ? trailer_at(backing_base) : NULL;
+	return ins && ins->common.lifetime_policies != MANUAL_DEALLOCATION_FLAG;
 }
 
 void alaska_liballocs_copy_type(void *new_base, void *old_base)

@@ -27,6 +27,8 @@ void alaska_liballocs_unregister_huge(void *base) __attribute__((weak));
 // be looked up when asked for, and that its owner holds it (liballocs' manual policy). A
 // realloc keeps who holds it; its type is then the realloc's, as with liballocs' own malloc.
 void alaska_liballocs_type_object(void *backing_base, int is_realloc) __attribute__((weak));
+// The same for a new object of the sized heap, whose slot's size (trailer included) the caller has.
+void alaska_liballocs_type_new(void *backing_base, unsigned long size) __attribute__((weak));
 // Whether objects have lifetime policies: liballocs is loaded, and was built with them.
 int alaska_liballocs_lifetimes(void) __attribute__((weak));
 // The program frees the object: unless a count still references it (it is then the
@@ -39,8 +41,8 @@ int alaska_liballocs_held(void *backing_base) __attribute__((weak));
 // Give hrealloc's copy of an object the old one's type, held by the owner alone.
 void alaska_liballocs_copy_type(void *new_base, void *old_base) __attribute__((weak));
 
-// halloc or hcalloc is about to return this new object.
-void alaska_liballocs_allocated(void *handle);
+// halloc or hcalloc is about to return this new object of `size` bytes.
+void alaska_liballocs_allocated(void *handle, unsigned long size);
 // hrealloc is about to return this object; whether the one it was given had a handle.
 void alaska_liballocs_reallocated(void *handle, int was_handle);
 // Whether an hrealloc that would change this object's address must leave it where it is,
