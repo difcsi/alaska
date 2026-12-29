@@ -1,6 +1,6 @@
 // Integration test: who frees an alaska object that has liballocs lifetime policies. Run under the
-// liballocs preload. An object is held by alaska (for the program and the collector) and by any
-// policy a client attached through liballocs: the manual one, or a GC policy it registered, as a
+// liballocs preload. An object is held by its owner, liballocs' manual policy (for the program and
+// the collector), and by any GC policy a client registered and attached through liballocs, as a
 // language runtime does for the objects it has proxies of. It must be freed once the last of them
 // lets go, and not before. One PASS/FAIL line per form; exits non-zero on any FAIL.
 #include <alaska.h>
@@ -18,7 +18,6 @@ int main(void) {
 
 #else
 
-#define MANUAL 0
 #define MASK 0x5a5a5a5a5a5a5a5aUL
 #define SMALL 48
 #define HUGE (1 << 20)
@@ -32,7 +31,7 @@ extern void __liballocs_attach_lifetime_policy(int policy, const void *obj) __at
 extern void __liballocs_detach_lifetime_policy(int policy, const void *obj) __attribute__((weak));
 extern void *alaska_object_base(void *backing);
 
-static int failed, client;
+static int failed, client, clients[3];
 static void no_ref(const void *target, const void **from) {}
 
 static void report(const char *form, int ok) {
@@ -121,12 +120,15 @@ static void client_first(const char *form, size_t size) {
   report(form, ok && freed());
 }
 
-// hfree is what detaches the manual policy.
-static void manual(const char *form, size_t size) {
-  make(size);
-  attach(MANUAL);
-  int ok = kept();
+// Three clients hold it: freed by the last to let go, whatever the order.
+static void held_by_three(const char *form, int first, int second, int third) {
+  make(SMALL);
+  attach(clients[0]); attach(clients[1]); attach(clients[2]);
   program_free();
+  detach(clients[first]);
+  detach(clients[second]);
+  int ok = kept();
+  detach(clients[third]);
   report(form, ok && freed());
 }
 
@@ -167,11 +169,14 @@ static void counted(void) {
 
 int main(void) {
   setvbuf(stdout, NULL, _IOLBF, 0);
-  if (&__liballocs_register_gc_policy) client = __liballocs_register_gc_policy(no_ref, no_ref);
-  if (client <= 0) {
-    printf("[liballocs-lifetimes] FAIL: no gc policy (%d): not under the liballocs preload?\n", client);
-    return 1;
+  for (int i = 0; i < 3; i++) {
+    if (&__liballocs_register_gc_policy) clients[i] = __liballocs_register_gc_policy(no_ref, no_ref);
+    if (clients[i] <= 0) {
+      printf("[liballocs-lifetimes] FAIL: no gc policy (%d): not under the liballocs preload?\n", clients[i]);
+      return 1;
+    }
   }
+  client = clients[0];
   unheld("unheld", SMALL);
   unheld("unheld huge", HUGE);
   held("held", SMALL, 0);
@@ -181,12 +186,11 @@ int main(void) {
   held("held huge, resized to small", HUGE, SMALL);
   client_first("client first", SMALL);
   client_first("client first, huge", HUGE);
-  manual("manual", SMALL);
-  manual("manual huge", HUGE);
+  held_by_three("held by three", 0, 1, 2);
+  held_by_three("held by three, reversed", 2, 1, 0);
 #if ALASKA_ENABLE_CYCLE_COLLECTION
   collected();
   collected_held("collected, held", client);
-  collected_held("collected, held manually", MANUAL);
   counted();
 #endif
   return failed;
