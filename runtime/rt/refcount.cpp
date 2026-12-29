@@ -5,9 +5,6 @@
 #include <alaska/gc_bitmaps.hpp>
 #include <alaska/EventCounters.hpp>
 #include <alaska/NoStop.h>
-#if ALASKA_ENABLE_LIBALLOCS
-#include <alaska/liballocs_allocator.h>
-#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -377,17 +374,6 @@ unsigned long alaska_cycles_collected(void) {
 
 
 #if ALASKA_ENABLE_CYCLE_COLLECTION
-// A lifetime policy of liballocs' other than the owner's holds the object: the GC must NOT
-// reclaim it (see alaska/liballocs_allocator.h).
-static inline bool held_by_policy(alaska::Mapping *m) {
-#if ALASKA_ENABLE_LIBALLOCS
-  return &alaska_liballocs_held && alaska_liballocs_held(m->get_pointer());
-#else
-  (void)m;
-  return false;
-#endif
-}
-
 namespace alaska {
 
   // Stackscan reclamation, run from barrier_thread_func INSIDE with_barrier (world
@@ -431,7 +417,7 @@ namespace alaska {
     bool keep = false;
     for (auto *m : cc.proven) {
       if (!alaska::Runtime::get().handle_table.is_live_handle(m) || m->get_refcount() != 0 ||
-          alaska::gc::present_test(m) || held_by_policy(m)) {
+          alaska::gc::present_test(m)) {
         keep = true;
         break;
       }
@@ -465,10 +451,6 @@ namespace alaska {
       if (!alaska::Runtime::get().handle_table.is_live_handle(m)) continue;
       if (m->get_refcount() != 0) continue;       // re-published (defensive)
       if (alaska::gc::present_test(m)) continue;   // on some thread's stack
-      // Any other lifetime policy overrides the GC: a held handle is kept alive even
-      // at refcount 0 and stack-unreachable. Its bit stays set and it is reconsidered
-      // on later barriers, becoming reclaimable once the policy is detached.
-      if (held_by_policy(m)) continue;
       if (unlikely(trace)) {
         fprintf(stderr,
             "[reclaim] FREE handle=%p mapping=%p backing=%p rc=%lu pinned=%d on_nullcount=%d\n",

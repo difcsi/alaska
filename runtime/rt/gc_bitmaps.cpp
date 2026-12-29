@@ -17,6 +17,9 @@
 #include <alaska/HandleTable.hpp>
 #include <alaska/liballoc.h>
 #include <alaska/NoStop.h>
+#if ALASKA_ENABLE_LIBALLOCS
+#include <alaska/liballocs_allocator.h>
+#endif
 #include <ck/lock.h>
 #include <stdint.h>
 #include <string.h>
@@ -99,7 +102,14 @@ namespace alaska::gc {
 
   void present_clear(void) { clear(g_present); }
   void present_mark(alaska::Mapping *m) { mark(g_present, m); }
-  bool present_test(alaska::Mapping *m) { return test(g_present, m); }
+  bool present_test(alaska::Mapping *m) {
+    if (test(g_present, m)) return true;
+#if ALASKA_ENABLE_LIBALLOCS
+    return &alaska_liballocs_held && alaska_liballocs_held(m->get_pointer());
+#else
+    return false;
+#endif
+  }
 
   // --- Nullcount bitmap -------------------------------------------------------
   // Unlike g_present (resized + zeroed every barrier on the barrier thread), this
