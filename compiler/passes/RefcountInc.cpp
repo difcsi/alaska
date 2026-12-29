@@ -33,7 +33,11 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
   // 8-byte grid, the words dec-on-free sees, wherever the copy starts (a copy from
   // offset 4 moves the handle at offset 8). Both ends' handles are kept
   // live past the copy, so a barrier during it finds them on the stack or in
-  // registers and frees neither object under the scan or the copy.
+  // registers and frees neither object under the scan or the copy. Under the typed
+  // free the dec is the runtime's alaska_typed_dec_handles_in_range(dst, bytes): only
+  // the old words the destination object's type marks; the inc stays as it is. The
+  // module's __alaska_typed_dec_handles_in_range calls it only if a destination word
+  // passes the handle prefilter.
   struct Copy {
     Instruction *inst;
     Value *dst, *src, *len;
@@ -227,7 +231,11 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
 
     if (!copiesToInstrument.empty()) {
       Function *incRangeFunc = getGridScan(/*inc=*/true);
+#if ALASKA_REFCOUNT_FREE_TYPED
+      Function *typedDecFunc = getTypedDecScan();
+#else
       Function *decRangeFunc = getGridScan(/*inc=*/false);
+#endif
       auto keepType = FunctionType::get(voidTy, {ptrTy}, false);
       auto keep = InlineAsm::get(keepType, "", "r", /*hasSideEffects=*/true);
 
@@ -248,7 +256,11 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
           dst = builder.CreateCall(translate, {dst});
         }
         builder.CreateCall(incRangeFunc, {dst, src, len});
+#if ALASKA_REFCOUNT_FREE_TYPED
+        builder.CreateCall(typedDecFunc, {dst, len});
+#else
         builder.CreateCall(decRangeFunc, {dst, dst, len});
+#endif
         // Keep both ends' handles live past the copy.
         builder.SetInsertPoint(c.inst->getNextNode());
         for (Value *end : {c.dst, c.src}) {
@@ -330,9 +342,9 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     return p;
   }
 
-  // The copy scans, defined here, internal to the module (the runtime has none that
-  // takes the destination's grid). Both walk the 8-byte-aligned words of [dst, dst +
-  // bytes), those dec-on-free sees:
+  // The copy scans, defined here, internal to the module (under the typed free the dec is
+  // the runtime's, which walks the same grid by the destination's type). Both walk the
+  // 8-byte-aligned words of [dst, dst + bytes), those dec-on-free sees:
   //   void __alaska_inc_copied_handles(void *dst, void *src, size_t bytes)
   //     incs the source word that will land on each (alaska_inc_refcount_slot);
   //   void __alaska_dec_handles_in_range(void *dst, void *dst_again, size_t bytes)
@@ -376,6 +388,55 @@ class RefcountIncVisitor : public llvm::InstVisitor<RefcountIncVisitor> {
     b.CreateRetVoid();
     return f;
   }
+
+#if ALASKA_REFCOUNT_FREE_TYPED
+  // Under the typed free, internal to the module:
+  //   void __alaska_typed_dec_handles_in_range(void *dst, size_t bytes)
+  // calls the runtime's alaska_typed_dec_handles_in_range(dst, bytes) only if a word on the
+  // 8-byte grid of [dst, dst + bytes) passes the handle prefilter: the runtime decrements
+  // only live handles, which all pass it, so a copy over none (integer data, nulls) skips
+  // the call and its object and type lookups.
+  Function *getTypedDecScan() {
+    const char *name = "__alaska_typed_dec_handles_in_range";
+    if (auto *f = M->getFunction(name)) return f;
+    auto &ctx = M->getContext();
+    auto ptrTy = PointerType::getUnqual(ctx);
+    auto i64Ty = Type::getInt64Ty(ctx);
+    auto voidTy = Type::getVoidTy(ctx);
+    auto *f = Function::Create(FunctionType::get(voidTy, {ptrTy, i64Ty}, false),
+                               GlobalValue::InternalLinkage, name, M);
+    auto dec = M->getOrInsertFunction("alaska_typed_dec_handles_in_range",
+                                      FunctionType::get(voidTy, {ptrTy, i64Ty}, false));
+    auto *entry = BasicBlock::Create(ctx, "entry", f);
+    auto *loop = BasicBlock::Create(ctx, "loop", f);
+    auto *next = BasicBlock::Create(ctx, "next", f);
+    auto *call = BasicBlock::Create(ctx, "call", f);
+    auto *exit = BasicBlock::Create(ctx, "exit", f);
+    IRBuilder<> b(entry);
+    Value *dst = b.CreatePtrToInt(f->getArg(0), i64Ty);
+    Value *first = b.CreateAnd(b.CreateAdd(dst, b.getInt64(7)), b.getInt64(~7ULL));
+    Value *last = b.CreateAnd(b.CreateAdd(dst, f->getArg(1)), b.getInt64(~7ULL));
+    Value *dstBase = b.CreateGEP(b.getInt8Ty(), f->getArg(0), b.CreateSub(first, dst));
+    b.CreateCondBr(b.CreateICmpULT(first, last), loop, exit);
+    b.SetInsertPoint(loop);
+    auto *i = b.CreatePHI(i64Ty, 2);
+    i->addIncoming(b.getInt64(0), entry);
+    Value *w = b.CreateAlignedLoad(i64Ty, b.CreateGEP(i64Ty, dstBase, i), Align(8));
+    Value *handle = b.CreateICmpEQ(b.CreateAnd(w, b.getInt64(alaska::handlePrefilterMask())),
+                                   b.getInt64(1ULL << 63));
+    b.CreateCondBr(handle, call, next);
+    b.SetInsertPoint(next);
+    Value *n = b.CreateAdd(i, b.getInt64(1));
+    i->addIncoming(n, next);
+    b.CreateCondBr(b.CreateICmpULT(b.CreateAdd(first, b.CreateShl(n, 3)), last), loop, exit);
+    b.SetInsertPoint(call);
+    b.CreateCall(dec, {f->getArg(0), f->getArg(1)});
+    b.CreateBr(exit);
+    b.SetInsertPoint(exit);
+    b.CreateRetVoid();
+    return f;
+  }
+#endif
 };
 
 llvm::PreservedAnalyses RefcountIncPass::run(llvm::Module &M, llvm::ModuleAnalysisManager &AM) {
