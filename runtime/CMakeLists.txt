@@ -186,7 +186,7 @@ endif(ALASKA_HTLB_SIM)
   # The rest of what liballocs.h includes is where liballocs.pc says, in the tree as installed;
   # system includes, so their warnings are not ours.
   if(ALASKA_ENABLE_LIBALLOCS)
-    list(APPEND SOURCES rt/liballocs_allocator.c)
+    list(APPEND SOURCES rt/liballocs_allocator.c rt/liballocs_halloc.cpp)
     set_source_files_properties(rt/liballocs_allocator.c PROPERTIES
       INCLUDE_DIRECTORIES "${ALASKA_LIBALLOCS_PREFIX}/include"
       COMPILE_OPTIONS "-isystem;${ALASKA_LIBALLOCS_PREFIX}/contrib/libsystrap/contrib/librunt/include;-isystem;${ALASKA_LIBALLOCS_PREFIX}/contrib/libmallochooks/include;-isystem;${ALASKA_LIBALLOCS_PREFIX}/contrib/liballocstool/include")

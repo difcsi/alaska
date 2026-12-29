@@ -49,6 +49,7 @@ extern int alaska_stopped_the_world(void);
 extern void *alaska_handle_for(void *backing);
 /* rt/halloc.cpp */
 extern void alaska_hfree_now(void *ptr);
+/* rt/liballocs_halloc.cpp */
 extern int alaska_leave_to_collector(void *ptr);
 
 /* As Heap.hpp. The heap is one bigalloc; liballocs' are at most BIGGEST_SANE_BIGALLOC
