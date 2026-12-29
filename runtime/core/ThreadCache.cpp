@@ -334,6 +334,17 @@ namespace alaska {
       memset((char *)data + copy_size, 0, slot - copy_size);
     };
 
+    // liballocs' insert ends the slot of an object with a handle, and is just past the bytes of a
+    // huge one (a malloc-backed one has none).
+    auto copy_insert = [&] {
+      if (ALASKA_LIBALLOCS_INSERT_RESERVE == 0) return;
+      if ((not old_was_handle or new_data_is_huge) and not this->runtime.heap.huge_allocator.has_reserve()) return;
+      size_t from = old_was_handle ? original_size - ALASKA_LIBALLOCS_INSERT_RESERVE : original_size;
+      size_t to = new_data_is_huge ? new_size
+          : this->runtime.heap.pt.get_unaligned(new_data)->size_of(new_data) - ALASKA_LIBALLOCS_INSERT_RESERVE;
+      memcpy((char *)new_data + to, (char *)original_data + from, ALASKA_LIBALLOCS_INSERT_RESERVE);
+    };
+
     // A shrink frees the part it cuts off: drop the references held there, as dec-on-free would.
     // Before the old data goes. A handle cut in two is dropped too: what is left of it isn't one.
     auto drop_cut = [&] {
@@ -352,12 +363,7 @@ namespace alaska {
       new_data = this->runtime.heap.huge_allocator.allocate(new_size);  // Allocate
       if (new_data == nullptr) return nullptr;                          // Old one untouched
       memcpy(new_data, original_data, copy_size);                       // Copy
-      // The insert too, as in case 3. A huge object's is just past its bytes (if it is
-      // not malloc-backed).
-      if (ALASKA_LIBALLOCS_INSERT_RESERVE && this->runtime.heap.huge_allocator.has_reserve())
-        memcpy((char *)new_data + new_size,
-               (char *)original_data + (original_size - ALASKA_LIBALLOCS_INSERT_RESERVE),
-               ALASKA_LIBALLOCS_INSERT_RESERVE);
+      copy_insert();
       // Free the handle, but hold its slot for a barrier epoch: a parent queued for
       // deferred dec-on-free may have recorded it, and its replayed dec must not land
       // on a reused slot (see hfree_impl / quarantine_rotate).
@@ -368,10 +374,7 @@ namespace alaska {
       new_data = this->runtime.heap.huge_allocator.allocate(new_size);  // Allocate
       if (new_data == nullptr) return nullptr;                          // Old one untouched
       memcpy(new_data, original_data, copy_size);                       // Copy
-      // The insert too (a malloc-backed huge object has none).
-      if (ALASKA_LIBALLOCS_INSERT_RESERVE && this->runtime.heap.huge_allocator.has_reserve())
-        memcpy((char *)new_data + new_size, (char *)original_data + original_size,
-               ALASKA_LIBALLOCS_INSERT_RESERVE);
+      copy_insert();
       drop_cut();                                                       // Drop what was cut off
       this->runtime.heap.huge_allocator.free(original_data);            // Free the original
       return_value = new_data;
@@ -381,25 +384,7 @@ namespace alaska {
       if (new_data == nullptr) return nullptr;               // Old one untouched
       memcpy(new_data, original_data, copy_size);            // Copy
       zero_rest(new_data);                                   // Zero the rest
-      // Relocate liballocs' trailing insert (the per-object lifetime-policy mask)
-      // to its NEW trailing position. The size changed, so the front copy above
-      // leaves the insert out and the end of the new slot
-      // zero -- which loses the lifetime policy, so a still-referenced
-      // object (e.g. one a pycallocs proxy keeps alive) could be reclaimed by the
-      // GC after the move. original_size == size_of() includes the reserve, so the
-      // old insert is at [original_size - reserve, original_size), and the new one
-      // belongs in the same place in the new slot: at the end of ITS size_of().
-      // That is not new_size. size_of() is the padded request rounded up to 16
-      // (AlignedSize), and the end of that is where liballocs looks; new_size is
-      // only the same offset when new_size + reserve happens to be a multiple of
-      // 16, and otherwise the mask was copied short of where it is read.
-      if (ALASKA_LIBALLOCS_INSERT_RESERVE) {
-        auto *new_page = this->runtime.heap.pt.get_unaligned(new_data);
-        size_t new_slot = new_page->size_of(new_data);
-        memcpy((char *) new_data + (new_slot - ALASKA_LIBALLOCS_INSERT_RESERVE),
-               (char *) original_data + (original_size - ALASKA_LIBALLOCS_INSERT_RESERVE),
-               ALASKA_LIBALLOCS_INSERT_RESERVE);
-      }
+      copy_insert();
       drop_cut();                                            // Drop what was cut off
       free_allocation(*m);                                   // Free the original allocation
       m->set_pointer(new_data);                              // Update the handle
@@ -416,12 +401,7 @@ namespace alaska {
       }
       memcpy(new_data, original_data, copy_size);             // Copy
       zero_rest(new_data);                                    // Zero the rest
-      // The insert too, if the huge object had one.
-      if (ALASKA_LIBALLOCS_INSERT_RESERVE && this->runtime.heap.huge_allocator.has_reserve()) {
-        auto *new_page = this->runtime.heap.pt.get_unaligned(new_data);
-        memcpy((char *)new_data + (new_page->size_of(new_data) - ALASKA_LIBALLOCS_INSERT_RESERVE),
-               (char *)original_data + original_size, ALASKA_LIBALLOCS_INSERT_RESERVE);
-      }
+      copy_insert();
       m->set_pointer(new_data);                               // Update the handle
       drop_cut();                                             // Drop what was cut off
       this->runtime.heap.huge_allocator.free(original_data);  // Free the original huge object
