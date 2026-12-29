@@ -428,17 +428,18 @@ namespace alaska {
   }
 #endif
 
-  void ThreadCache::hfree(void *handle) { this->hfree_impl(handle, /*quarantine_slot=*/false); }
+  bool ThreadCache::hfree(void *handle) {
+    return this->hfree_impl(handle, /*quarantine_slot=*/false);
+  }
 
-  void ThreadCache::hfree_impl(void *handle, bool quarantine_slot, bool allow_reuse) {
+  bool ThreadCache::hfree_impl(void *handle, bool quarantine_slot, bool allow_reuse) {
     (void)quarantine_slot;  // unused unless ALASKA_ENABLE_REFCOUNT (deferred-drain path)
     (void)allow_reuse;      // ditto -- only gates the refcount-only reuse-cache stash below
     alaska::Mapping *m = alaska::Mapping::from_handle_safe(handle);
     if (unlikely(m == nullptr)) {
-      bool worked = this->runtime.heap.huge_allocator.free(handle);
-      (void)worked;
-      // ALASKA_ASSERT(worked, "huge free failed");
-      return;
+      // An object's own address, as a library returns it, is not libc's either.
+      if (this->runtime.heap.pt.get_unaligned(handle) != nullptr) return true;
+      return this->runtime.heap.huge_allocator.free(handle);
     }
 
 #if ALASKA_ENABLE_REFCOUNT
@@ -500,7 +501,7 @@ namespace alaska {
           // Leave the refcount as-is; it is zeroed at reuse (in halloc) so any spurious
           // inc/dec a conservative scanner makes during the stash window is wiped.
           reuse_cache[cls] = ReuseEntry{m, ptr, size_classes[cls]};
-          return;
+          return true;
         }
       }
     }
@@ -520,11 +521,12 @@ namespace alaska {
       // for one barrier epoch -- quarantine_rotate releases it once every same-burst parent
       // has drained and harmlessly skipped this null-backing slot.
       quarantine_cur.push(m);
-      return;
+      return true;
     }
 #endif
     // Return the handle to the handle table.
     this->runtime.handle_table.put(m, this);
+    return true;
   }
 
 
@@ -577,7 +579,7 @@ namespace alaska {
   // (cycle_collector.forget + nullcount_forget). Otherwise a queued handle whose own
   // refcount is already 0 lingers in the nullcount set and the barrier's reclaim_dead_handles
   // frees it while it still sits in our queue -> double free.
-  void ThreadCache::defer_free(void *handle) {
+  bool ThreadCache::defer_free(void *handle) {
     alaska::Mapping *m = alaska::Mapping::from_handle_safe(handle);
 
     // Huge objects have no mapping and hold a lot of memory: never queue them, free inline.
@@ -592,12 +594,11 @@ namespace alaska {
       // no-op when deferral is off / the log is empty.
       this->drain_inc();
       if (&alaska_hfree_dec_children) alaska_hfree_dec_children(handle);
-      this->hfree(handle);
-      return;
+      return this->hfree(handle);
     }
     // Lenient skip for an already-freed handle. (Double free of a not-yet-drained handle is
     // UB, as for malloc; this only catches the easy is_free() case.)
-    if (unlikely(m->is_free())) return;
+    if (unlikely(m->is_free())) return true;
 
     // Take the handle out of the GC's view immediately (mirrors ThreadCache::hfree).
 #if ALASKA_ENABLE_CYCLE_COLLECTION
@@ -615,7 +616,7 @@ namespace alaska {
 #else
       this->hfree(handle);
 #endif
-      return;
+      return true;
     }
 
     // RECORD mode (B): decide WHAT to decrement now, while `handle` is still coherent and no
@@ -659,6 +660,7 @@ namespace alaska {
       this->drain_inc();
       this->drain_deferred(/*outside_barrier=*/true);
     }
+    return true;
   }
 
   // Drain every queued handle: decrement its children then free its backing. The mapping
